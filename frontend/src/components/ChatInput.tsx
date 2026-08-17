@@ -812,7 +812,7 @@ export function ChatInput({
                         </span>
                       </>
                     ) : (
-                      <span className="truncate">{`${getProviderDisplayName(currentProvider)} / ${currentModel}`}</span>
+                      <span className="truncate">{currentReasoningEffort ? `${currentModel}-${currentReasoningEffort}` : currentModel}</span>
                     )}
                   </span>
                 )

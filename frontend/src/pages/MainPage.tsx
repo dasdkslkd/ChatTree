@@ -216,6 +216,7 @@ export default function ChatPage() {
   const [resizingSidebar, setResizingSidebar] = useState<SidebarResizeSide | null>(null);
   const [scrollPositions, setScrollPositions] = useState<Record<string, number>>({});
   const [isScrolling, setIsScrolling] = useState(false);
+  const [composerHeight, setComposerHeight] = useState(0);
   const [editValue, setEditValue] = useState<string | null>(null);
   const [editTargetNodeId, setEditTargetNodeId] = useState<string | null>(null);
   const [editToolPermissionMode, setEditToolPermissionMode] = useState<ToolPermissionMode | null>(null);
@@ -274,6 +275,20 @@ export default function ChatPage() {
   const pendingImageUrlsRef = useRef(new Map<string, string>());
   const scrollTimeoutRef = useRef<number | null>(null);
   const historyRef = useRef<HTMLDivElement>(null);
+  const composerObserverRef = useRef<ResizeObserver | null>(null);
+  // 监听底部输入框高度变化，动态调整对话列表底部留白，避免长输入增高后遮挡最后一条消息
+  const composerRef = useCallback((node: HTMLElement | null) => {
+    composerObserverRef.current?.disconnect();
+    composerObserverRef.current = null;
+    if (node) {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (entry) setComposerHeight(entry.contentRect.height);
+      });
+      observer.observe(node);
+      composerObserverRef.current = observer;
+    }
+  }, []);
   const conversationSearchInputRef = useRef<HTMLInputElement>(null);
   const pendingScrollId = useRef<string | null>(null);
   const sidebarResizeRef = useRef<SidebarResizeSession | null>(null);
@@ -1824,6 +1839,13 @@ export default function ChatPage() {
     return () => observer.disconnect();
   }, [currentConversation?.id]);
 
+  // 输入框高度变化后若处于底部则继续贴底，避免增高后遮挡最后一条消息
+  useLayoutEffect(() => {
+    if (autoScrollRef.current) {
+      scrollToBottom();
+    }
+  }, [composerHeight, scrollToBottom]);
+
   useEffect(() => {
     loadConversations();
   }, [loadConversations]);
@@ -3046,9 +3068,10 @@ export default function ChatPage() {
               <div
                 ref={historyRef}
                 className={cn(
-                  'chat-history-scroll w-full flex-1 overflow-y-scroll pt-4 pb-[140px] flex flex-col items-center custom-scrollbar',
+                  'chat-history-scroll w-full flex-1 overflow-y-scroll pt-4 flex flex-col items-center custom-scrollbar',
                   isScrolling && 'scrollbar-visible'
                 )}
+                style={{ paddingBottom: Math.max(composerHeight + 40, 140) }}
                 onScroll={handleScroll}
               >
                 <div
@@ -3085,7 +3108,7 @@ export default function ChatPage() {
                   background: 'linear-gradient(180deg, color-mix(in srgb, var(--bg-surface) 0%, transparent), var(--bg-surface) 72%)',
                 }}
               />
-              <footer className="absolute bottom-4 left-1/2 -translate-x-1/2 max-w-[calc(100%-48px)] z-10" style={{ width: 'min(var(--content-max-width), 100%)' }}>
+              <footer ref={composerRef} className="absolute bottom-4 left-1/2 -translate-x-1/2 max-w-[calc(100%-48px)] z-10" style={{ width: 'min(var(--content-max-width), 100%)' }}>
                 <ChatInput
                   key={`${currentConversation?.id ?? 'new'}:${editTargetNodeId ?? ''}:${editValue ?? ''}`}
                   onSend={handleSend}
