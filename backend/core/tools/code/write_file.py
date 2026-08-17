@@ -48,7 +48,7 @@ class WriteFileTool(common._CodeTool):
             before = ""
             if mode == "create":
                 try:
-                    with target.open("x", encoding="utf-8") as handle:
+                    with target.open("x", encoding="utf-8", newline="\n") as handle:
                         handle.write(content)
                 except FileExistsError:
                     return common._error("file_exists", "file already exists; read it completely before overwriting, or use exact replacement edit", path=self.workspace.relative(target))
@@ -61,7 +61,7 @@ class WriteFileTool(common._CodeTool):
                     before = target.read_text(encoding="utf-8")
                 except UnicodeDecodeError:
                     return common._error("not_utf8", "file is not valid UTF-8 text", path=self.workspace.relative(target))
-                target.write_text(content, encoding="utf-8")
+                target.write_text(content, encoding="utf-8", newline="\n")
             observations[key] = patch._file_version(target)
         return common._json({
             "path": self.workspace.relative(target),
