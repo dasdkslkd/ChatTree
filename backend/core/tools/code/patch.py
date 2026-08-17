@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .common import CodeWorkspace
+from .common import CodeWorkspace, _file_newline
 
 
 @dataclass(frozen=True)
@@ -192,6 +192,7 @@ def _parse_unified_patch(patch: str) -> List[_FilePatch]:
 
 def _apply_file_patch_streaming(target: Path, file_patch: _FilePatch) -> None:
     resolved_hunks = _resolve_patch_hunk_offsets(target, file_patch)
+    eol = _file_newline(target)
     temp_name: Optional[str] = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -202,7 +203,7 @@ def _apply_file_patch_streaming(target: Path, file_patch: _FilePatch) -> None:
             delete=False,
         ) as output:
             temp_name = output.name
-            _rewrite_patch_stream(target, output, resolved_hunks, file_patch.path)
+            _rewrite_patch_stream(target, output, resolved_hunks, file_patch.path, eol)
         os.replace(temp_name, target)
     except Exception:
         if temp_name:
@@ -278,7 +279,7 @@ def _find_unique_hunk_offset_streaming(target: Path, expected: List[str], path: 
     )
 
 
-def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: str) -> None:
+def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: str, eol: str) -> None:
     hunk_index = 0
     current_index = 0
     with target.open("r", encoding="utf-8") as source:
@@ -287,7 +288,7 @@ def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: s
             if next_hunk is not None and current_index == next_hunk.old_index:
                 _consume_expected_lines(source, next_hunk.remove, path, next_hunk.header)
                 for line in next_hunk.add:
-                    output.write(line + "\n")
+                    output.write(line + eol)
                 current_index += len(next_hunk.remove)
                 hunk_index += 1
                 continue
@@ -295,7 +296,7 @@ def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: s
             raw_line = source.readline()
             if raw_line == "":
                 break
-            output.write(_strip_line_ending(raw_line) + "\n")
+            output.write(_strip_line_ending(raw_line) + eol)
             current_index += 1
 
         while hunk_index < len(hunks):
@@ -303,7 +304,7 @@ def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: s
             if hunk.old_index > current_index or hunk.remove:
                 raise ValueError(f"hunk does not match target file: {path}; {hunk.header}")
             for line in hunk.add:
-                output.write(line + "\n")
+                output.write(line + eol)
             hunk_index += 1
 
 

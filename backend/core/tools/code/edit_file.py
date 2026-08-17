@@ -106,7 +106,7 @@ class EditFileTool(common._CodeTool):
                     )
                 updated = updated.replace(old_string, new_string, -1 if replace_all else 1)
                 applied += occurrences if replace_all else 1
-            target.write_text(updated, encoding="utf-8", newline="\n")
+            target.write_text(updated, encoding="utf-8", newline=common._file_newline(target))
             common._file_observations(kwargs).pop(str(target), None)
         return common._json({
             "path": self.workspace.relative(target),

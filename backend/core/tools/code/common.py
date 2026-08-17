@@ -73,6 +73,16 @@ def _path_locks(paths: List[Path]) -> ExitStack:
     return stack
 
 
+def _file_newline(path: Path) -> str:
+    """Detect an existing file's line ending ("\r\n" or "\n"); new files default to "\n"."""
+    try:
+        with path.open("rb") as handle:
+            sample = handle.read(8192)
+    except OSError:
+        return "\n"
+    return "\r\n" if b"\r\n" in sample else "\n"
+
+
 def _emit_tool_observation(
     sink: Optional[Callable[[Dict[str, Any]], None]],
     event_type: str,

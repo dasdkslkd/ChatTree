@@ -61,7 +61,7 @@ class WriteFileTool(common._CodeTool):
                     before = target.read_text(encoding="utf-8")
                 except UnicodeDecodeError:
                     return common._error("not_utf8", "file is not valid UTF-8 text", path=self.workspace.relative(target))
-                target.write_text(content, encoding="utf-8", newline="\n")
+                target.write_text(content, encoding="utf-8", newline=common._file_newline(target))
             observations[key] = patch._file_version(target)
         return common._json({
             "path": self.workspace.relative(target),
