@@ -15,14 +15,62 @@ interface DiffEntry {
   after?: string;
 }
 
-function DiffHunk({ before, after }: { before: string; after: string }) {
+const CONTEXT_LINES = 3;
+
+interface DiffRow {
+  kind: 'ctx' | 'add' | 'del' | 'gap';
+  text: string;
+}
+
+function buildDiffRows(before: string, after: string): { rows: DiffRow[]; added: number; removed: number } {
   const parts = diffLines(before, after);
   let added = 0;
   let removed = 0;
+  const flat: DiffRow[] = [];
   for (const part of parts) {
     if (part.added) added += part.value.split('\n').filter((line) => line).length;
     if (part.removed) removed += part.value.split('\n').filter((line) => line).length;
+    const kind: DiffRow['kind'] = part.added ? 'add' : part.removed ? 'del' : 'ctx';
+    const lines = part.value.replace(/\n$/, '').split('\n');
+    for (const text of lines) flat.push({ kind, text });
   }
+
+  const changed = flat.flatMap((row, index) => (row.kind === 'ctx' ? [] : [index]));
+  if (changed.length === 0) return { rows: flat, added, removed };
+
+  // 以每个变更行为中心保留 CONTEXT_LINES 行上下文，相邻窗口合并为一个 hunk
+  const hunks: Array<[number, number]> = [];
+  let start = -1;
+  let end = -1;
+  for (const index of changed) {
+    const hunkStart = Math.max(0, index - CONTEXT_LINES);
+    const hunkEnd = Math.min(flat.length - 1, index + CONTEXT_LINES);
+    if (start === -1) {
+      start = hunkStart;
+      end = hunkEnd;
+    } else if (hunkStart <= end + 1) {
+      end = Math.max(end, hunkEnd);
+    } else {
+      hunks.push([start, end]);
+      start = hunkStart;
+      end = hunkEnd;
+    }
+  }
+  if (start !== -1) hunks.push([start, end]);
+
+  const rows: DiffRow[] = [];
+  let cursor = 0;
+  for (const [hunkStart, hunkEnd] of hunks) {
+    if (hunkStart > cursor) rows.push({ kind: 'gap', text: `⋯ ${hunkStart - cursor} 行` });
+    for (let index = hunkStart; index <= hunkEnd; index += 1) rows.push(flat[index]);
+    cursor = hunkEnd + 1;
+  }
+  if (cursor < flat.length) rows.push({ kind: 'gap', text: `⋯ ${flat.length - cursor} 行` });
+  return { rows, added, removed };
+}
+
+function DiffHunk({ before, after }: { before: string; after: string }) {
+  const { rows, added, removed } = buildDiffRows(before, after);
   return (
     <div className="tc-diff">
       <div className="tc-diff-meta">
@@ -30,30 +78,27 @@ function DiffHunk({ before, after }: { before: string; after: string }) {
         <span className="tc-diff-del">-{removed}</span>
       </div>
       <div className="tc-diff-body">
-        {parts.map((part, index) => {
-          const lines = part.value.replace(/\n$/, '').split('\n');
-          if (part.added) {
-            return lines.map((line, lineIndex) => (
-              <div key={`${index}:${lineIndex}`} className="tc-diff-line tc-diff-line-add">
-                <span className="tc-diff-mark">+</span>
-                <span className="tc-diff-text">{line}</span>
+        {rows.map((row, index) => {
+          if (row.kind === 'gap') {
+            return (
+              <div key={index} className="tc-diff-line tc-diff-line-gap">
+                <span className="tc-diff-mark" />
+                <span className="tc-diff-text">{row.text}</span>
               </div>
-            ));
+            );
           }
-          if (part.removed) {
-            return lines.map((line, lineIndex) => (
-              <div key={`${index}:${lineIndex}`} className="tc-diff-line tc-diff-line-del">
-                <span className="tc-diff-mark">-</span>
-                <span className="tc-diff-text">{line}</span>
-              </div>
-            ));
-          }
-          return lines.map((line, lineIndex) => (
-            <div key={`${index}:${lineIndex}`} className="tc-diff-line tc-diff-line-ctx">
-              <span className="tc-diff-mark"> </span>
-              <span className="tc-diff-text">{line}</span>
+          const mark = row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : '';
+          const className = row.kind === 'add'
+            ? 'tc-diff-line tc-diff-line-add'
+            : row.kind === 'del'
+              ? 'tc-diff-line tc-diff-line-del'
+              : 'tc-diff-line tc-diff-line-ctx';
+          return (
+            <div key={index} className={className}>
+              <span className="tc-diff-mark">{mark}</span>
+              <span className="tc-diff-text">{row.text}</span>
             </div>
-          ));
+          );
         })}
       </div>
     </div>

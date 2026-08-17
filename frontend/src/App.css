@@ -676,6 +676,13 @@
 .tc-diff-line-del .tc-diff-mark { color: #f87171; }
 .tc-diff-line-ctx { color: var(--fg-secondary, rgba(251,247,244,0.72)); }
 
+.tc-diff-line-gap {
+  justify-content: center;
+  color: var(--fg-tertiary, rgba(251,247,244,0.40));
+  font-size: 10px;
+  user-select: none;
+}
+
 .tc-file-list,
 .tc-match-list,
 .tc-result-list {
