@@ -302,7 +302,8 @@
   display: block;
   border-collapse: separate;
   border-spacing: 0;
-  width: 100%;
+  width: max-content;
+  max-width: 100%;
   color: var(--fg-secondary, rgba(251,247,244,0.72));
   margin: 0.75rem 0 1rem;
   border: 0.5px solid var(--border-light, rgba(255,247,240,0.05));
