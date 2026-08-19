@@ -132,6 +132,11 @@
   background: color-mix(in srgb, var(--bg-editor, #221f1c) 10%, transparent);
 }
 
+/* 消息气泡含代码块时占满最大宽度：流式输出时宽度不再随内容自适应跳动 */
+.prose:has(.code-block-wrapper) {
+  width: 100%;
+}
+
 /* Code block toolbar — sticky */
 .code-toolbar-wrapper {
   position: sticky;
