@@ -80,7 +80,7 @@
     --codex-chat-font-size: 14.5px;
     --codex-chat-code-font-size: 13px;
     --text-xs: 11.5px;
-    --conversation-block-gap: 14px;
+    --conversation-block-gap: 8px;
 
     /* Light theme (default for :root, overridden by .dark) */
     --background: #f6f2ee;
@@ -724,13 +724,9 @@
   flex-shrink: 0;
 }
 
-/* 消息块间距：默认 --conversation-block-gap，紧凑模式在 .compact-ui 覆盖为 8px */
+/* 消息块间距：--conversation-block-gap 统一控制 transcript item 间距（紧凑 8px） */
 .transcript-list {
   gap: var(--conversation-block-gap);
-}
-
-.compact-ui {
-  --conversation-block-gap: 8px;
 }
 
 .compact-ui .msg-action-bar {
