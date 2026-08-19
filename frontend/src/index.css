@@ -64,7 +64,7 @@
     /* Spacing & sizing tokens */
     --spacing: 0.25rem;
     --height-statusbar: 30px;
-    --content-max-width: 40rem;
+    --content-max-width: 52rem;
 
     /* Transitions */
     --transition-basic: 0.15s;
