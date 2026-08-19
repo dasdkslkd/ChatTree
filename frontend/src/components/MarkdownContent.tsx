@@ -2,9 +2,13 @@ import { lazy, Suspense, memo, useMemo } from 'react';
 import { type Components } from 'react-markdown';
 import MarkdownBasic from './markdown/MarkdownBasic';
 import { fileLinkComponents } from './markdown/fileLinks';
+import { CodeBlockWrapper } from './markdown/MarkdownView';
 import { detectMarkdownFeatures } from '../utils/markdownFeatures';
 
 const MarkdownRich = lazy(() => import('./markdown/MarkdownRich'));
+
+// 默认组件：文件链接识别 + 代码块（表头/复制/语法高亮）
+const defaultComponents: Components = { ...fileLinkComponents, pre: CodeBlockWrapper };
 
 interface MarkdownContentProps {
   children: string;
@@ -16,7 +20,7 @@ function MarkdownContent({ children, components, enableMermaid = false }: Markdo
   const features = useMemo(() => detectMarkdownFeatures(children), [children]);
   const shouldLoadMermaid = enableMermaid && features.hasMermaid;
   const mergedComponents: Components = useMemo(
-    () => (components ? { ...fileLinkComponents, ...components } : fileLinkComponents),
+    () => (components ? { ...defaultComponents, ...components } : defaultComponents),
     [components],
   );
 

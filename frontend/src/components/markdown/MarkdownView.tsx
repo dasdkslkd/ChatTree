@@ -108,10 +108,6 @@ export function CodeBlockWrapper({ children, ...props }: HTMLAttributes<HTMLPreE
   );
 }
 
-const markdownComponents = {
-  pre: CodeBlockWrapper,
-};
-
 export function MarkdownFallback({ content }: { content: string }) {
   return <span className="whitespace-pre-wrap break-words">{content}</span>;
 }
@@ -119,7 +115,7 @@ export function MarkdownFallback({ content }: { content: string }) {
 export function MarkdownView({ content, enableMermaid = false }: { content: string; enableMermaid?: boolean }) {
   return (
     <Suspense fallback={<MarkdownFallback content={content} />}>
-      <MarkdownContent components={markdownComponents} enableMermaid={enableMermaid}>
+      <MarkdownContent enableMermaid={enableMermaid}>
         {content}
       </MarkdownContent>
     </Suspense>

@@ -325,7 +325,8 @@ function testFilePathLinkSendsRawPathWithoutWorkspace() {
 function testMarkdownContentMergesFileLinkComponents() {
   const source = readSource('src/components/MarkdownContent.tsx');
   assert.match(source, /fileLinkComponents/);
-  assert.match(source, /\{ \.\.\.fileLinkComponents, \.\.\.components \}/);
+  assert.match(source, /pre:\s*CodeBlockWrapper/);
+  assert.match(source, /\{ \.\.\.defaultComponents, \.\.\.components \}/);
 }
 
 function testFilesApiPostsToOpenEndpoint() {
