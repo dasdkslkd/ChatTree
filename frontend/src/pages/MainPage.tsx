@@ -1528,6 +1528,9 @@ export default function ChatPage() {
         );
         if (!targetLandedFromVisibleNode) return;
         useConversationStore.getState().setCurrentNodeIdLocal(patch.node_id);
+        // 发送消息瞬时状态：新节点尚未进入 treeData，立即重载树使新节点进入，
+        // 否则后续 run_status usage 无法写入 treeData，状态栏上下文用量/TPS 会一直为 0。
+        void useConversationStore.getState().loadTree(patch.conversation_id).catch(() => {});
         void (async () => {
           await loadTranscriptSnapshot(patch.conversation_id, patch.node_id);
           const current = getCurrentVisibleTranscriptTip();

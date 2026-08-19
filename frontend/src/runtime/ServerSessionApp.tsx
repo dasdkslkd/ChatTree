@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { TextTooltip } from '@/components/ui/text-tooltip'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { Share2, Wifi, WifiOff, Loader2, AlertCircle, History } from 'lucide-react'
+import { Gauge, Share2, Wifi, WifiOff, Loader2, AlertCircle, History } from 'lucide-react'
 import { SettingsPageView } from '../components/SettingsDialog'
 import { useNavigationStore } from '../store/navigationStore'
 import { useModelStore } from '../store/modelStore'
@@ -45,6 +45,9 @@ export default function ServerSessionApp({
   const [treeError, setTreeError] = useState<string | null>(null);
   const [errorHistoryOpen, setErrorHistoryOpen] = useState(false);
   const [errorHistory, setErrorHistory] = useState<readonly ErrorHistoryEntry[]>(getErrorHistory());
+  const [tpsHovered, setTpsHovered] = useState(false);
+  const [tpsState, setTpsState] = useState<{ key: string; instant: number; low: number; peak: number; avg: number } | null>(null);
+  const tpsRef = useRef<{ key: string; time: number; output: number; low: number; peak: number; totalOutput: number; totalTime: number } | null>(null);
   const currentConversationId = currentConversation?.id ?? null;
 
   useEffect(() => {
@@ -177,6 +180,33 @@ export default function ServerSessionApp({
       ? { color: 'color-mix(in srgb, var(--accent-green) 45%, transparent)', background: 'color-mix(in srgb, var(--accent-green) 14%, transparent)' }
       : { color: 'var(--accent-green)', background: 'color-mix(in srgb, var(--accent-green) 14%, transparent)' };
 
+  // TPS 实时速率：仅统计当前会话当前分支，基于流式 active_context_usage 的输出 token 增量
+  // 与时间增量计算瞬时速率，并累计最低/峰值/平均值；分支切换即重置，不持久化。
+  const tpsBranchKey = `${currentConversationId ?? ''}:${currentNodeId ?? ''}`;
+  useEffect(() => {
+    const output = contextUsage.usage?.output_tokens ?? 0;
+    const now = Date.now();
+    const tracker = tpsRef.current;
+    if (!tracker || tracker.key !== tpsBranchKey) {
+      tpsRef.current = { key: tpsBranchKey, time: now, output, low: Infinity, peak: 0, totalOutput: 0, totalTime: 0 };
+      return;
+    }
+    if (output > tracker.output) {
+      const dt = now - tracker.time;
+      if (dt > 0) {
+        const instant = Math.round(((output - tracker.output) * 1000) / dt);
+        const low = Math.min(tracker.low, instant);
+        const peak = Math.max(tracker.peak, instant);
+        const totalOutput = tracker.totalOutput + (output - tracker.output);
+        const totalTime = tracker.totalTime + dt;
+        tpsRef.current = { ...tracker, time: now, output, low, peak, totalOutput, totalTime };
+        setTpsState({ key: tpsBranchKey, instant, low, peak, avg: totalTime > 0 ? Math.round((totalOutput * 1000) / totalTime) : 0 });
+      }
+    }
+  }, [contextUsage.usage, tpsBranchKey]);
+  // 分支切换后旧分支的样本不再匹配当前分支，展示层据此回到“无数据”状态。
+  const tpsDisplay = tpsState && tpsState.key === tpsBranchKey ? tpsState : null;
+
   return (
     <TooltipProvider>
       <div className="flex flex-col h-screen w-screen" style={{ background: 'var(--bg-surface-under)' }}>
@@ -215,18 +245,7 @@ export default function ServerSessionApp({
               borderTop: '0.5px solid var(--border)',
             }}
           >
-            {/* Connection status */}
-            <div className="flex items-center gap-1.5 px-1.5 py-0.5 rounded" style={{ borderRadius: '6px' }}>
-              {connected ? (
-                <Wifi className="w-3 h-3" style={{ color: 'var(--accent-green)' }} />
-              ) : (
-                <WifiOff className="w-3 h-3" style={{ color: 'var(--accent-red)' }} />
-              )}
-              <span>{connected ? '已连接' : '未连接'}</span>
-            </div>
-
-            <div className="flex-1" />
-
+            {/* 错误记录 — 最左侧 */}
             <div
               className="hover-row flex items-center gap-1.5 px-1.5 py-0.5 rounded cursor-pointer"
               style={{ borderRadius: '6px' }}
@@ -245,6 +264,112 @@ export default function ServerSessionApp({
                 >
                   {errorHistory.length}
                 </span>
+              )}
+            </div>
+
+            {/* Connection status */}
+            <div className="flex items-center gap-1.5 px-1.5 py-0.5 rounded" style={{ borderRadius: '6px' }}>
+              {connected ? (
+                <Wifi className="w-3 h-3" style={{ color: 'var(--accent-green)' }} />
+              ) : (
+                <WifiOff className="w-3 h-3" style={{ color: 'var(--accent-red)' }} />
+              )}
+              <span>{connected ? '已连接' : '未连接'}</span>
+            </div>
+
+            <div className="flex-1" />
+
+            {/* TPS — 实时速率 */}
+            <div
+              className="hover-row flex items-center"
+              style={{
+                gap: '5px',
+                padding: '2px 7px',
+                borderRadius: 'var(--radius-sm)',
+                whiteSpace: 'nowrap',
+                position: 'relative',
+              }}
+              onMouseEnter={() => setTpsHovered(true)}
+              onMouseLeave={() => setTpsHovered(false)}
+            >
+              <Gauge className="w-3 h-3" style={{ color: tpsDisplay ? 'var(--accent-green)' : 'var(--fg-tertiary)' }} />
+              <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                {tpsDisplay ? `${formatTokens(tpsDisplay.instant)} · 均 ${formatTokens(tpsDisplay.avg)}` : '—'}
+              </span>
+              {tpsHovered && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    bottom: 'calc(100% + 8px)',
+                    zIndex: 90,
+                    width: '220px',
+                    padding: '12px 14px',
+                    border: '0.5px solid var(--border)',
+                    borderRadius: 'var(--radius-xl)',
+                    background: 'var(--bg-elevated)',
+                    boxShadow: 'var(--shadow-2xl)',
+                    color: 'var(--fg-secondary)',
+                    cursor: 'default',
+                    fontFamily: 'var(--font-sans)',
+                  }}
+                >
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      position: 'absolute',
+                      left: 0,
+                      right: 0,
+                      bottom: '-10px',
+                      height: '10px',
+                    }}
+                  />
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '6px',
+                      marginBottom: '10px',
+                      color: 'var(--fg-85)',
+                      fontSize: 'var(--text-sm)',
+                      fontWeight: 600,
+                    }}
+                  >
+                    <span>TPS 实时速率</span>
+                  </div>
+                  {tpsDisplay ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      {(
+                        [
+                          ['瞬时', tpsDisplay.instant],
+                          ['最低', tpsDisplay.low],
+                          ['峰值', tpsDisplay.peak],
+                          ['平均', tpsDisplay.avg],
+                        ] as const
+                      ).map(([label, value]) => (
+                        <div
+                          key={label}
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: '1fr auto',
+                            alignItems: 'center',
+                            gap: '8px',
+                            fontSize: 'var(--text-xs)',
+                          }}
+                        >
+                          <span style={{ color: 'var(--fg-secondary)' }}>{label}</span>
+                          <span style={{ color: 'var(--fg-tertiary)', fontVariantNumeric: 'tabular-nums' }}>
+                            {formatTokens(value)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ padding: '4px 0', color: 'var(--fg-tertiary)', fontSize: 'var(--text-xs)' }}>
+                      暂无速率数据
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 

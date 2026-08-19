@@ -192,7 +192,7 @@ Module._load = function loadStub(request, parent, isMain) {
   if (request === '../store/modelStore') return { useModelStore };
   if (request === '../store/conversationStore') return { useConversationStore: () => conversationStoreState };
   if (request === '../components/SettingsDialog') return { SettingsPageView: genericComponent };
-  if (request === 'lucide-react') return { Share2: genericComponent, Wifi: genericComponent, WifiOff: genericComponent, Loader2: genericComponent, AlertCircle: genericComponent, History: genericComponent };
+  if (request === 'lucide-react') return { Gauge: genericComponent, Share2: genericComponent, Wifi: genericComponent, WifiOff: genericComponent, Loader2: genericComponent, AlertCircle: genericComponent, History: genericComponent };
   if (request.startsWith('@/components/')) {
     return new Proxy({}, { get: () => genericComponent });
   }
