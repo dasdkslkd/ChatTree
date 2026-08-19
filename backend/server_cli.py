@@ -185,6 +185,15 @@ def _start(args: argparse.Namespace) -> int:
             probe_port = owner_port if owner_port is not None else requested_port
             existing = _probe_handshake(probe_host, probe_port)
             if existing is not None:
+                if not _handshake_matches_home(existing, home):
+                    print(
+                        (
+                            "ChatTree Server port is already in use by another "
+                            f"instance: {probe_host}:{probe_port}"
+                        ),
+                        file=sys.stderr,
+                    )
+                    return 1
                 print(
                     json.dumps(
                         {
@@ -217,6 +226,15 @@ def _start(args: argparse.Namespace) -> int:
     )
     existing = _probe_handshake(args.host, port)
     if existing is not None:
+        if not _handshake_matches_home(existing, home):
+            print(
+                (
+                    "ChatTree Server port is already in use by another instance: "
+                    f"{args.host}:{port}"
+                ),
+                file=sys.stderr,
+            )
+            return 1
         print(
             json.dumps(
                 {
@@ -306,6 +324,15 @@ def _probe_handshake(host: str, port: int) -> dict[str, Any] | None:
     if not isinstance(payload.get("protocol_version"), int):
         return None
     return payload
+
+
+def _handshake_matches_home(payload: dict[str, Any], home: Path) -> bool:
+    observed = payload.get("home")
+    if not isinstance(observed, str) or not observed.strip():
+        return False
+    return os.path.normcase(os.path.normpath(observed)) == os.path.normcase(
+        os.path.normpath(str(home))
+    )
 
 
 def _allocate_loopback_port(host: str) -> int:

@@ -99,8 +99,28 @@ function containsLazyBusinessTree(value) {
   return Object.values(value).some(containsLazyBusinessTree);
 }
 
+function findContextUsageText(value) {
+  if (!value || typeof value !== 'object') return null;
+  const props = value.props || {};
+  const children = Array.isArray(props.children) ? props.children : [props.children];
+  if (
+    value.type === 'span'
+    && props.style
+    && props.style.fontVariantNumeric === 'tabular-nums'
+    && children.some((child) => typeof child === 'string' && child.includes(' / '))
+  ) {
+    return children.filter((child) => typeof child === 'string').join('');
+  }
+  for (const child of children) {
+    const found = findContextUsageText(child);
+    if (found) return found;
+  }
+  return null;
+}
+
 const hookRuntime = createHookRuntime();
 const ownerInstances = [];
+let conversationStoreState = { messages: [] };
 class FakeInitializationOwner {
   constructor(options) {
     this.options = options;
@@ -170,7 +190,7 @@ Module._load = function loadStub(request, parent, isMain) {
     return { useNavigationStore: () => ({ activePage: 'chat', settingsSection: 'providers', openSettings() {} }) };
   }
   if (request === '../store/modelStore') return { useModelStore };
-  if (request === '../store/conversationStore') return { useConversationStore: () => ({ messages: [] }) };
+  if (request === '../store/conversationStore') return { useConversationStore: () => conversationStoreState };
   if (request === '../components/SettingsDialog') return { SettingsPageView: genericComponent };
   if (request === 'lucide-react') return { Share2: genericComponent, Wifi: genericComponent, WifiOff: genericComponent, Loader2: genericComponent, AlertCircle: genericComponent, History: genericComponent };
   if (request.startsWith('@/components/')) {
@@ -190,6 +210,16 @@ async function main() {
       source,
       /\{connected && \(/,
       'a recoverable disconnect must not gate the installed business subtree',
+    );
+    assert.match(
+      source,
+      /退回树当前节点的用量/,
+      'context usage must fall back to the tree current node when the tip node is missing from treeData',
+    );
+    assert.match(
+      source,
+      /treeData\.nodes\.find\(\(n\) => n\.id === treeData\.current_node_id\)/,
+      'the fallback resolves the tree current node from treeData',
     );
     globalThis.window = { name: 'page-target' };
     globalThis.document = { name: 'visibility-target' };
@@ -222,6 +252,27 @@ async function main() {
     assert.equal(lifecycleRegistrations.length, 1);
     assert.equal(lifecycleRegistrations[0].pageTarget, globalThis.window);
     assert.equal(lifecycleRegistrations[0].visibilityTarget, globalThis.document);
+
+    // 发送新消息瞬时状态：当前节点切到新节点 B（尚未进入 treeData），
+    // 上下文用量应回退到树当前节点 A 的用量，而不是归零。
+    conversationStoreState = {
+      currentConversation: { id: 'conv-1', current_node_id: 'A' },
+      treeData: {
+        root_node_id: 'root',
+        current_node_id: 'A',
+        nodes: [
+          { id: 'root', parent_id: null, children_ids: ['A'], user_content: '', assistant_content: '', model_id: null, task_context_mode: 'attached', timestamp: 0, is_current: false, is_root: true },
+          { id: 'A', parent_id: 'root', children_ids: [], user_content: 'hi', assistant_content: 'ok', model_id: null, task_context_mode: 'attached', timestamp: 0, is_current: true, is_root: false, usage: { active_context_usage: { total_tokens: 100 } } },
+        ],
+      },
+      currentNodeId: 'B',
+      loadTree: async () => {},
+    };
+    hookRuntime.beginRender();
+    const fallbackRendered = ServerSessionApp({ binding, connected: true });
+    const fallbackText = findContextUsageText(fallbackRendered);
+    assert.ok(fallbackText, 'context usage text should render when the tip node is not in treeData');
+    assert.match(fallbackText, /^100/, 'context usage falls back to the tree current node usage instead of 0');
 
     hookRuntime.unmount();
     assert.equal(ownerInstances[0].disposed, 1);

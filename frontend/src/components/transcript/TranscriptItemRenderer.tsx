@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { AlertCircle, Loader2, RotateCw, Square } from 'lucide-react';
+import { AlertCircle, Loader2, Square } from 'lucide-react';
 import type { RunStatusItem, TranscriptActionHandlers, TranscriptItem } from '../../types/transcript';
 import { AssistantAnswerItem } from './items/AssistantAnswerItem';
 import { AssistantProcessItem } from './items/AssistantProcessItem';
@@ -32,20 +32,10 @@ function UnknownTranscriptItem({ item }: { item: TranscriptItem }) {
 }
 
 function RunStatusTranscriptItem({ item }: { item: RunStatusItem }) {
-  const label = (() => {
-    if (item.status === 'stopping') return '正在停止';
-    if (item.status === 'stopped') return '已停止';
-    if (item.status === 'error') return '出错';
-    if (item.status === 'reconnecting') return '重新连接中';
-    return '运行中';
-  })();
-  const Icon = item.status === 'stopping'
-    ? Loader2
-    : item.status === 'error'
-      ? AlertCircle
-      : item.status === 'running' || item.status === 'reconnecting'
-        ? RotateCw
-        : Square;
+  // 流式进行中的临时状态不在会话底部渲染“运行中”徽标；仅保留终止/错误反馈。
+  if (item.status === 'running' || item.status === 'reconnecting') return null;
+  const label = item.status === 'stopping' ? '正在停止' : item.status === 'stopped' ? '已停止' : '出错';
+  const Icon = item.status === 'stopping' ? Loader2 : item.status === 'error' ? AlertCircle : Square;
   return (
     <div className="transcript-run-status w-full flex flex-col items-start" role="listitem">
       <div
@@ -56,7 +46,7 @@ function RunStatusTranscriptItem({ item }: { item: RunStatusItem }) {
           color: item.status === 'error' ? 'var(--destructive)' : 'var(--fg-tertiary)',
         }}
       >
-        <Icon className={`h-3.5 w-3.5 shrink-0 ${item.status === 'running' || item.status === 'stopping' || item.status === 'reconnecting' ? 'animate-spin' : ''}`} />
+        <Icon className={`h-3.5 w-3.5 shrink-0 ${item.status === 'stopping' ? 'animate-spin' : ''}`} />
         <span className="min-w-0 whitespace-pre-wrap break-words">{item.message || label}</span>
       </div>
     </div>

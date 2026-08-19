@@ -29,8 +29,8 @@ assert.match(
 );
 assert.match(
   source,
-  /view\.webContents\.loadURL\(`\$\{launcherOrigin\}\/s\//,
-  'Profile views should use the reported origin',
+  /view\.webContents\.loadURL\(\s*`\$\{launcherOrigin\}\/s\/\$\{encodeURIComponent\(profileId\)\}`,[\s\S]*extraHeaders: "Cache-Control: no-cache\\r\\nPragma: no-cache"/,
+  'Profile views should revalidate the HTML document without changing the canonical route',
 );
 assert.match(
   source,
@@ -173,4 +173,19 @@ assert.match(
   indexSource,
   /window\.electronAPI\.setTheme\(theme\);/,
   'The first-paint inline script should push the theme to the native shell',
+);
+assert.match(
+  source,
+  /input\.key === "F12"[\s\S]*webContents\.toggleDevTools\(\)/,
+  'F12 should toggle developer tools on the focused web contents',
+);
+assert.match(
+  source,
+  /\(input\.shift \|\| input\.alt\) && input\.key\.toLowerCase\(\) === "i"[\s\S]*webContents\.toggleDevTools\(\)/,
+  'Ctrl/Cmd+Shift+I should toggle developer tools on the focused web contents',
+);
+assert.match(
+  source,
+  /before-input-event", \(event, input\) =>\s*handleShortcut\(event, input, (view|shellWindow)\.webContents\)/,
+  'Shortcut listeners should pass the owning web contents explicitly (before-input-event has no event.sender)',
 );

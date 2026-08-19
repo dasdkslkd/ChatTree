@@ -78,6 +78,7 @@ def test_handshake_returns_exact_protocol_contract():
     assert payload["features"] == list(PROTOCOL_FEATURES)
     assert "error_envelope_v1" in payload["features"]
     assert "idempotency" not in payload["features"]
+    assert isinstance(payload["home"], str) and payload["home"]
     assert "lifecycle" not in payload["features"]
     assert payload["provider_configured"] is False
     UUID(payload["server_instance_id"])

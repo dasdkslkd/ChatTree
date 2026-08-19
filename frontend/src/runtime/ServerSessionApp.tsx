@@ -112,13 +112,23 @@ export default function ServerSessionApp({
     [treeData, tipNodeId],
   );
   const tipNodeUsage: NodeUsage | null = tipNode?.usage ?? null;
+  // 流式期间 active_context_usage 由后端按当前 prompt 输入 + 已生成输出估算并实时覆盖，
+  // 直接以它作为上下文用量，避免与持久化值叠加重复计算。
+  // 新节点尚未进入 treeData（发送消息瞬时状态）时，退回树当前节点的用量，避免窗口归零。
   const contextUsage = useMemo<{ used: number; usage: UsageInfo | null }>(() => {
     const active = tipNodeUsage?.active_context_usage ?? null;
-    return {
-      used: active?.total_tokens ?? 0,
-      usage: active,
-    };
-  }, [tipNodeUsage]);
+    if (active?.total_tokens) {
+      return { used: active.total_tokens, usage: active };
+    }
+    const fallbackNode = treeData
+      ? treeData.nodes.find((n) => n.id === treeData.current_node_id)
+      : undefined;
+    const fallback = fallbackNode?.usage?.active_context_usage ?? null;
+    if (fallback?.total_tokens) {
+      return { used: fallback.total_tokens, usage: fallback };
+    }
+    return { used: 0, usage: null };
+  }, [tipNodeUsage, treeData]);
   const configuredContextLimit = config?.context_window ?? null;
   const contextLimit = configuredContextLimit === null
     ? metadataContextLimit

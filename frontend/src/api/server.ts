@@ -18,6 +18,7 @@ export type HandshakeResponse = {
   platform: string;
   features: string[];
   provider_configured: boolean;
+  home: string;
 };
 
 export type LeaseGuarded<T> = Readonly<{

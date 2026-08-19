@@ -191,6 +191,7 @@ def test_start_reuses_running_server_without_spawning(tmp_path, monkeypatch, cap
         lambda host, port: {
             "server_instance_id": "server-1",
             "protocol_version": 1,
+            "home": str(tmp_path.resolve()),
         },
     )
     monkeypatch.setattr(server_cli.subprocess, "Popen", fail_popen)
@@ -207,6 +208,61 @@ def test_start_reuses_running_server_without_spawning(tmp_path, monkeypatch, cap
     assert payload["home"] == str(tmp_path.resolve())
     assert payload["port"] == 18012
     assert payload["server_instance_id"] == "server-1"
+
+
+def test_start_rejects_running_server_with_different_home(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    def fail_popen(*args, **kwargs):
+        raise AssertionError("start must not spawn when another home owns the port")
+
+    monkeypatch.delenv("CHATTREE_HOME", raising=False)
+    monkeypatch.setattr(
+        server_cli,
+        "_probe_handshake",
+        lambda host, port: {
+            "server_instance_id": "server-other",
+            "protocol_version": 1,
+            "home": str(tmp_path / "other-home"),
+        },
+    )
+    monkeypatch.setattr(server_cli.subprocess, "Popen", fail_popen)
+
+    result = server_cli.main(
+        ["start", "--home", str(tmp_path), "--port", "18012"]
+    )
+
+    assert result == 1
+    assert "in use by another instance" in capsys.readouterr().err
+
+
+def test_start_rejects_running_server_without_home_field(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    def fail_popen(*args, **kwargs):
+        raise AssertionError("start must not spawn when another home owns the port")
+
+    monkeypatch.delenv("CHATTREE_HOME", raising=False)
+    monkeypatch.setattr(
+        server_cli,
+        "_probe_handshake",
+        lambda host, port: {
+            "server_instance_id": "server-legacy",
+            "protocol_version": 1,
+        },
+    )
+    monkeypatch.setattr(server_cli.subprocess, "Popen", fail_popen)
+
+    result = server_cli.main(
+        ["start", "--home", str(tmp_path), "--port", "18012"]
+    )
+
+    assert result == 1
+    assert "in use by another instance" in capsys.readouterr().err
 
 
 def test_start_auto_reuses_locked_home_owner_port(
@@ -246,6 +302,7 @@ def test_start_auto_reuses_locked_home_owner_port(
         lambda host, port: {
             "server_instance_id": "server-2",
             "protocol_version": 1,
+            "home": str(tmp_path.resolve()),
         },
     )
     monkeypatch.setattr(server_cli.subprocess, "Popen", fail_popen)
@@ -285,6 +342,7 @@ def test_start_reuses_legacy_locked_home_with_requested_port(
         return {
             "server_instance_id": "server-legacy",
             "protocol_version": 1,
+            "home": str(tmp_path.resolve()),
         }
 
     monkeypatch.setattr(server_cli, "_probe_handshake", fake_probe)

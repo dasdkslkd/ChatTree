@@ -94,18 +94,19 @@ def _handshake(
     *,
     protocol_version: int = 1,
     server_version: str = SERVER_VERSION,
+    home: str | None = None,
 ) -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={
-            "server_instance_id": server_id,
-            "protocol_version": protocol_version,
-            "server_version": server_version,
-            "platform": "windows",
-            "features": ["conversations", "runs"],
-            "provider_configured": False,
-        },
-    )
+    payload = {
+        "server_instance_id": server_id,
+        "protocol_version": protocol_version,
+        "server_version": server_version,
+        "platform": "windows",
+        "features": ["conversations", "runs"],
+        "provider_configured": False,
+    }
+    if home is not None:
+        payload["home"] = home
+    return httpx.Response(200, json=payload)
 
 
 class FakeProcess:
@@ -187,7 +188,7 @@ def test_existing_server_is_reused_without_spawn(tmp_path: Path):
     def handler(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
         request_ids.extend(request.headers.get_list("x-request-id"))
-        return _handshake()
+        return _handshake(home=str(tmp_path / "server-home"))
 
     popen = FakePopen()
     connector = LocalServerConnector(
@@ -214,11 +215,51 @@ def test_existing_server_is_reused_without_spawn(tmp_path: Path):
     assert popen.calls == []
 
 
+def test_existing_server_with_different_home_is_rejected(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _handshake(home=str(tmp_path / "other-home"))
+
+    popen = FakePopen()
+    connector = LocalServerConnector(
+        _settings(tmp_path),
+        transport=httpx.MockTransport(handler),
+        popen_factory=popen,
+        port_available=lambda _port: False,
+    )
+
+    with pytest.raises(LocalServerResponseError) as exc_info:
+        asyncio.run(connector.connect(_profile(tmp_path), None))
+    asyncio.run(connector.close())
+
+    assert exc_info.value.code == "local_server_home_mismatch"
+    assert popen.calls == []
+
+
+def test_existing_server_without_home_field_is_rejected(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _handshake()
+
+    popen = FakePopen()
+    connector = LocalServerConnector(
+        _settings(tmp_path),
+        transport=httpx.MockTransport(handler),
+        popen_factory=popen,
+        port_available=lambda _port: False,
+    )
+
+    with pytest.raises(LocalServerResponseError) as exc_info:
+        asyncio.run(connector.connect(_profile(tmp_path), None))
+    asyncio.run(connector.close())
+
+    assert exc_info.value.code == "local_server_invalid_handshake"
+    assert popen.calls == []
+
+
 def test_existing_server_is_validated_by_handshake_without_binary_probe(
     tmp_path: Path,
 ):
     def handler(request: httpx.Request) -> httpx.Response:
-        return _handshake()
+        return _handshake(home=str(tmp_path / "server-home"))
 
     def fail_popen(*_args, **_kwargs):
         raise AssertionError("ready server must not run --version or start")
@@ -244,7 +285,7 @@ def test_connection_refusal_spawns_detached_production_server(tmp_path: Path):
         requests += 1
         if requests == 1:
             raise httpx.ConnectError("refused", request=request)
-        return _handshake()
+        return _handshake(home=str(tmp_path / "server-home"))
 
     phases: list[str] = []
     process = FakeProcess()
@@ -302,7 +343,7 @@ def test_binary_mode_spawns_chattree_server_serve_directly(
         requests += 1
         if requests == 1:
             raise httpx.ConnectError("refused", request=request)
-        return _handshake()
+        return _handshake(home=str(tmp_path / "server-home"))
 
     process = FakeProcess()
     popen = FakePopen(process)
@@ -420,7 +461,7 @@ def test_loopback_connect_timeout_still_starts_server(tmp_path: Path):
         requests += 1
         if requests == 1:
             raise httpx.ConnectTimeout("timed out", request=request)
-        return _handshake()
+        return _handshake(home=str(tmp_path / "server-home"))
 
     popen = FakePopen()
     connector = LocalServerConnector(
@@ -502,7 +543,7 @@ def test_windows_spawn_hides_console_and_keeps_process_group(
         attempts += 1
         if attempts == 1:
             raise httpx.ConnectError("refused", request=request)
-        return _handshake()
+        return _handshake(home=str(tmp_path / "server-home"))
 
     popen = FakePopen()
     connector = LocalServerConnector(
@@ -638,7 +679,7 @@ def test_handshake_identity_must_be_canonical_uuid4(tmp_path: Path):
 
 def test_profile_binding_is_left_to_session_manager(tmp_path: Path):
     def handler(request: httpx.Request) -> httpx.Response:
-        return _handshake()
+        return _handshake(home=str(tmp_path / "server-home"))
 
     connector = LocalServerConnector(
         _settings(tmp_path),
@@ -764,7 +805,7 @@ def test_startup_retries_reuse_one_canonical_parent_request_id(tmp_path: Path):
         request_ids.extend(request.headers.get_list("x-request-id"))
         if attempt in {1, 2}:
             raise httpx.ConnectError("not ready", request=request)
-        return _handshake()
+        return _handshake(home=str(tmp_path / "server-home"))
 
     clock = FakeClock()
     connector = LocalServerConnector(
@@ -806,7 +847,7 @@ def test_spawned_server_exit_is_reaped_without_termination(tmp_path: Path):
             requests += 1
             if requests == 1:
                 raise httpx.ConnectError("refused", request=request)
-            return _handshake()
+            return _handshake(home=str(tmp_path / "server-home"))
 
         process = FakeProcess([None])
         connector = LocalServerConnector(
@@ -947,7 +988,7 @@ def test_wait_stopped_requires_endpoint_down_and_home_lock_free(tmp_path: Path):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            return _handshake()
+            return _handshake(home=str(tmp_path / "server-home"))
         raise httpx.ConnectError("stopped", request=request)
 
     def home_lock_factory(_server_home: Path) -> FakeHomeLock:

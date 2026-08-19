@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.api.errors import ApiError
+from backend.core.home import resolve_chattree_home
 from backend.core.runs import ProducerRegistry
 from backend.core.server.admission import (
     MutationAdmission,
@@ -39,6 +40,7 @@ class HandshakeResponse(BaseModel):
     platform: str
     features: list[str]
     provider_configured: bool
+    home: str
 
 
 class ShutdownRequest(BaseModel):
@@ -84,6 +86,7 @@ async def get_handshake(request: Request) -> HandshakeResponse:
         platform=runtime_platform(),
         features=list(PROTOCOL_FEATURES),
         provider_configured=provider_is_configured(config_data),
+        home=str(resolve_chattree_home()),
     )
 
 

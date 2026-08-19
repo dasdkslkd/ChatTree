@@ -35,7 +35,7 @@ function testProcessedFoldTracksStreaming() {
   const source = readSource('src/components/transcript/TranscriptList.tsx');
   assert.match(source, /items\.some\(\(item\) => \(item as \{ status\?: string \}\)\.status === 'running'\)/);
   assert.match(source, /useState\(streaming\)/);
-  assert.match(source, /if \(!streaming\) setExpanded\(false\)/);
+  assert.match(source, /setExpanded\(streaming\)/);
   assert.match(source, /useEffect\(\(\) =>/);
 }
 

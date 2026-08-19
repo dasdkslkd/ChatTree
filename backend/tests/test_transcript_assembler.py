@@ -1433,6 +1433,82 @@ def test_patch_moves_text_before_tool_call_into_process_content(tmp_path):
     assert items[0]["blocks"][0]["content"] == "我先检查。"
 
 
+def test_patch_drops_whitespace_only_process_content_blocks(tmp_path):
+    """流式时模型在思考/工具调用之间输出的纯空白内容不得生成空白 content 块。"""
+    persistence, repository = _repo(tmp_path)
+    conversation_id, node_id = _conversation(repository)
+    run_id = SQLiteRunRepository(persistence).create_run(
+        conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        summary="stream",
+    )
+    session = TranscriptAssembler(persistence).patch_session(run_id)
+    session.feed({
+        "status": "content",
+        "conversation_id": conversation_id,
+        "node_id": node_id,
+        "reasoning": "先思考。",
+    })
+    session.feed({
+        "status": "content",
+        "conversation_id": conversation_id,
+        "node_id": node_id,
+        "event_type": "process_content",
+        "content": "\n",
+    })
+    session.feed({
+        "status": "content",
+        "conversation_id": conversation_id,
+        "node_id": node_id,
+        "event_type": "process_content",
+        "content": "  ",
+    })
+    patch = session.feed({
+        "status": "content",
+        "conversation_id": conversation_id,
+        "node_id": node_id,
+        "event_type": "tool_calls_committed",
+        "tool_calls": [
+            {"id": "call-files", "function": {"name": "list_files", "arguments": "{}"}},
+        ],
+    })
+
+    process = next(
+        operation["item"]
+        for operation in patch["operations"]
+        if operation["op"] == "upsert" and operation["item"]["type"] == "assistant_process"
+    )
+    assert [block["type"] for block in process["blocks"]] == ["reasoning", "tool_call"]
+
+    # 中段空白必须保留：hello + \n + world 应合并为一个 content 块
+    session2 = TranscriptAssembler(persistence).patch_session("run-whitespace-middle")
+    for part in ("hello", "\n", "world"):
+        session2.feed({
+            "status": "content",
+            "conversation_id": conversation_id,
+            "node_id": node_id,
+            "event_type": "process_content",
+            "content": part,
+        })
+    patch2 = session2.feed({
+        "status": "content",
+        "conversation_id": conversation_id,
+        "node_id": node_id,
+        "event_type": "tool_calls_committed",
+        "tool_calls": [
+            {"id": "call-shell", "function": {"name": "shell_command", "arguments": "{}"}},
+        ],
+    })
+    process2 = next(
+        operation["item"]
+        for operation in patch2["operations"]
+        if operation["op"] == "upsert" and operation["item"]["type"] == "assistant_process"
+    )
+    assert [block["type"] for block in process2["blocks"]] == ["content", "tool_call"]
+    assert process2["blocks"][0]["content"] == "hello\nworld"
+
+
 def test_patch_keeps_tool_before_later_reasoning_after_tool_update(tmp_path):
     persistence, repository = _repo(tmp_path)
     conversation_id, node_id = _conversation(repository)
@@ -2252,6 +2328,51 @@ def test_continuation_session_clears_stale_run_status_error(tmp_path):
         if operation["op"] == "remove"
     ]
     assert {operation["id"] for operation in removed} == {f"run-status:{failed_run}"}
+
+
+def test_snapshot_run_status_not_shadowed_by_later_tool_run(tmp_path):
+    """后启动的工具 run 不得遮蔽失败 chat run 的状态：快照与实时 patch 必须产出
+    同一个 run-status 错误项（回归：此前快照漏掉该项，前后列表相差一项）。"""
+    persistence, repository = _repo(tmp_path)
+    conversation_id, node_id = _conversation(repository)
+    run_repository = SQLiteRunRepository(persistence)
+    chat_run = run_repository.create_run(
+        conversation_id, kind="chat", target_node_id=node_id, summary="main"
+    )
+    tool_run = run_repository.create_run(
+        conversation_id, kind="subagent", anchor_node_id=node_id, target_node_id=None, summary="tool"
+    )
+    with persistence.connect() as conn:
+        conn.execute(
+            "UPDATE runs SET status='failed', created_at=10, metadata_json=? WHERE id=?",
+            (json.dumps({"error": "模型调用失败"}), chat_run),
+        )
+        conn.execute("UPDATE runs SET status='running', created_at=20 WHERE id=?", (tool_run,))
+
+    assembler = TranscriptAssembler(persistence)
+    patch = assembler.patch_session(chat_run).feed({
+        "type": "run_finished",
+        "run_id": chat_run,
+        "status": "failed",
+        "error": "模型调用失败",
+        "conversation_id": conversation_id,
+        "target_node_id": node_id,
+    })
+    error_item = next(
+        operation["item"] for operation in patch["operations"]
+        if operation["op"] == "upsert" and operation["item"]["type"] == "run_status"
+    )
+    assert error_item["status"] == "error"
+    assert error_item["run_id"] == chat_run
+
+    snapshot_status = [
+        item for item in _snapshot(persistence, conversation_id, node_id)["items"]
+        if item["type"] == "run_status"
+    ]
+    assert len(snapshot_status) == 1
+    assert snapshot_status[0]["id"] == error_item["id"]
+    assert snapshot_status[0]["status"] == error_item["status"] == "error"
+    assert snapshot_status[0]["message"] == error_item["message"] == "模型调用失败"
 
 
 def test_patch_reports_live_duration_for_running_process(tmp_path):

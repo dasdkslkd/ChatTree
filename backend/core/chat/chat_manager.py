@@ -170,7 +170,7 @@ def _estimate_stream_tokens(text: str) -> int:
     cjk = sum(1 for char in text if "\u3400" <= char <= "\u9fff")
     non_space = sum(1 for char in text if not char.isspace())
     latin_like = max(0, non_space - cjk)
-    estimate = cjk + int((latin_like + 3) / 4)
+    estimate = cjk + int((latin_like + 2) / 3)
     return max(1, estimate)
 
 
@@ -1156,7 +1156,8 @@ class ChatManager:
         """
         # 计算用时
         duration_ms = int((time() - start_time) * 1000)
-        if usage_info is None:
+        if usage_info is None or usage_total(usage_info) == 0:
+            tokens_used = _estimate_stream_tokens(total_content)
             usage_info = estimated_usage(tokens_used)
         tokens_used = usage_total(usage_info, tokens_used)
         self.chat_repository.record_model_usage(
@@ -1535,8 +1536,11 @@ class ChatManager:
             tool_run_context["persistence"] = chat_repository.persistence
 
         total_content = ""
+        total_reasoning = ""
         tokens_used = 0
         usage_info = None
+        # 流式用量节流：首帧立即附带，之后每 2s 附带一次估算 usage_info，供前端状态条实时预览
+        last_usage_emit_ts = -1.0
         start_time = time()  # 记录开始时间
         generation_status = "completed"  # 默认状态
         error_message = None
@@ -1584,6 +1588,8 @@ class ChatManager:
                 complete_chunk = None
                 round_tool_calls: List[Dict[str, Any]] = []
                 round_output_items: List[Dict[str, Any]] = []
+                # 每轮重估当前 prompt 输入 token（含上一轮工具结果），供流式用量实时预览
+                live_context_input_tokens = self._rough_token_count_for_messages(messages)
                 defer_round_content = await self._needs_plan_mode_nudge(
                     conversation_id,
                     new_node.get("tool_permission_mode"),
@@ -1700,6 +1706,7 @@ class ChatManager:
                                 })
                             provider_reasoning_chars += len(str(r))
                             round_reasoning += r
+                            total_reasoning += r
                         if data := chunk.get("content"):
                             if first_token_latency_ms is None:
                                 first_token_latency_ms = (perf_counter() - provider_started) * 1000.0
@@ -1789,6 +1796,11 @@ class ChatManager:
                         if defer_round_content and chunk.get("content"):
                             deferred_content_chunks.append(dict(chunk))
                         else:
+                            now = perf_counter()
+                            if now - last_usage_emit_ts >= 2.0:
+                                last_usage_emit_ts = now
+                                output_tokens = _estimate_stream_tokens(total_reasoning) + _estimate_stream_tokens(total_content)
+                                chunk["usage_info"] = estimated_usage(live_context_input_tokens + output_tokens, output_tokens)
                             yield chunk
                 finish_reason = round_finish_reason
                 if round_finish_reason == "tool_calls" and not round_tool_calls:
@@ -2682,7 +2694,7 @@ class ChatManager:
         for message in messages:
             content = str(message.get("content") or "")
             cjk = sum(1 for c in content if '\u4e00' <= c <= '\u9fff' or '\u3400' <= c <= '\u4dbf' or '\uf900' <= c <= '\ufaff')
-            total_tokens += cjk + (len(content) - cjk) // 4
+            total_tokens += cjk + (len(content) - cjk) // 3 + 4
         return max(total_tokens, len(messages))
 
     def _restore_import_file_context(
@@ -3947,6 +3959,15 @@ class ChatManager:
                 if usage_total(inherited):
                     active_context_usage = inherited
                     break
+        if active_context_usage is None and not usage_total(turn_usage):
+            # 兜底：provider 未返回真实用量（错误/重试/新对话）时，基于当前 prompt 估算，避免显示归零
+            probe = Conversation.from_dict(conversation.to_dict())
+            probe.switch_to_node(node_id)
+            active_context_usage = estimated_usage(
+                self._rough_token_count_for_messages(
+                    self._prepare_messages_for_api_with_conversation(probe)
+                )
+            )
         node["branch_usage_info"] = branch_usage
         node["total_tokens"] = usage_total(branch_usage)
         node["usage"] = self._node_usage_snapshot(

@@ -273,10 +273,11 @@ class TranscriptAssembler:
         }
         process_blocks: list[dict[str, Any]] = []
         process_sequence = 0
-        raw_status = str((stream or {}).get("status") or self._run_status(runs))
+        node_own_runs = [run for run in runs if str(run.get("target_node_id") or "") == node_id]
+        raw_status = str((stream or {}).get("status") or self._run_status(node_own_runs or runs))
         use_live_stream = stream is not None and raw_status in {"running", "stopping", "finalizing", "stopped", "error"}
         stream_run_id = str((stream or {}).get("run_id") or "") or None
-        latest_run = runs[-1] if runs else {}
+        latest_run = (node_own_runs or runs)[-1] if runs else {}
         latest_run_metadata = latest_run.get("metadata") if isinstance(latest_run.get("metadata"), dict) else {}
         error_message = str(
             (stream or {}).get("error_message")
@@ -412,7 +413,7 @@ class TranscriptAssembler:
             items.append(self._run_status_item(
                 conversation_id,
                 node_id,
-                stream_run_id or self._latest_run_id(runs),
+                stream_run_id or self._latest_run_id(node_own_runs or runs),
                 raw_status,
                 error_message,
                 stream_usage,
@@ -1189,7 +1190,8 @@ class TranscriptPatchSession:
 
         def flush_reasoning(streaming: bool) -> None:
             nonlocal reasoning
-            if not reasoning:
+            if not reasoning.strip():
+                reasoning = ""
                 return
             block = {
                 "type": "reasoning",
@@ -1202,7 +1204,8 @@ class TranscriptPatchSession:
 
         def flush_process_content(streaming: bool) -> None:
             nonlocal pending_content
-            if not pending_content:
+            if not pending_content.strip():
+                pending_content = ""
                 return
             entries.append({"type": "block", "block": {
                 "type": "content",

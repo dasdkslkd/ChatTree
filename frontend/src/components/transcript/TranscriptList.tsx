@@ -66,7 +66,7 @@ function ProcessedItemsFold({
   const [expanded, setExpanded] = useState(streaming);
   const [durationMs, setDurationMs] = useState(totalDuration);
   useEffect(() => {
-    if (!streaming) setExpanded(false);
+    setExpanded(streaming);
   }, [streaming]);
   useEffect(() => {
     if (!streaming) return;
@@ -115,12 +115,16 @@ function groupTranscriptItems(items: TranscriptItem[]): TranscriptGroup[] {
     groups.push({ kind: 'process', items: pending, duration });
     pending = [];
   };
+  const groupKey = (item: TranscriptItem) =>
+    `${(item as { node_id?: string | null }).node_id ?? ''}:${(item as { run_id?: string | null }).run_id ?? ''}`;
   for (const item of items) {
-    if (PROCESS_ITEM_TYPES.has(item.type)) {
-      pending.push(item);
+    const isProcess = PROCESS_ITEM_TYPES.has(item.type);
+    if (isProcess && (pending.length === 0 || groupKey(item) === groupKey(pending[0]))) {
+      pending.push(item);              // 过程类且与组首同 run/node → 并入当前组
     } else {
-      flush();
-      groups.push({ kind: 'single', item });
+      flush();                         // 否则结算当前组
+      if (isProcess) pending.push(item);   // 过程类 → 用它开新组
+      else groups.push({ kind: 'single', item });  // 非过程类 → 单独输出
     }
   }
   flush();
@@ -207,7 +211,7 @@ export function TranscriptList({
         }
         return (
           <ProcessedItemsFold
-            key={`fold-${index}`}
+            key={group.items[0]?.id ? `fold-${group.items[0].id}` : `fold-${index}`}
             items={group.items}
             totalDuration={group.duration}
             renderInner={renderDefault}

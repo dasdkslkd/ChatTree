@@ -7,7 +7,9 @@ const http = require("http");
 const { createInterface } = require("readline");
 
 const LAUNCHER_READY_PREFIX = "CHATTREE_LAUNCHER_READY ";
-const CLIENT_HOME = path.join(app.getPath("userData"), "client");
+const CLIENT_HOME = process.env.CHATTREE_CLIENT_HOME
+  ? path.resolve(process.env.CHATTREE_CLIENT_HOME)
+  : path.join(app.getPath("userData"), "client");
 const FRONTEND_DIST = app.isPackaged
   ? path.join(process.resourcesPath, "frontend")
   : path.join(__dirname, "..", "dist");
@@ -311,10 +313,23 @@ async function getSshHosts() {
 
 // ── Tab management ─────────────────────────────────────────────────────
 
-function handleShortcut(event, input) {
+function handleShortcut(event, input, webContents) {
   if (input.type !== "keyDown") return;
+
+  // 开发者工具：F12，或 Ctrl/Cmd+Shift+I（macOS 亦支持 Cmd+Option+I）
+  // 对当前聚焦的 webContents（壳层或标签页视图）切换 DevTools
+  if (input.key === "F12") {
+    event.preventDefault();
+    webContents.toggleDevTools();
+    return;
+  }
   const ctrl = input.control || input.meta;
   if (!ctrl) return;
+  if ((input.shift || input.alt) && input.key.toLowerCase() === "i") {
+    event.preventDefault();
+    webContents.toggleDevTools();
+    return;
+  }
 
   if (input.key === "t") {
     event.preventDefault();
@@ -347,8 +362,13 @@ function createTabView(profileId) {
       nodeIntegration: false,
     },
   });
-  view.webContents.loadURL(`${launcherOrigin}/s/${encodeURIComponent(profileId)}`);
-  view.webContents.on("before-input-event", handleShortcut);
+  view.webContents.loadURL(
+    `${launcherOrigin}/s/${encodeURIComponent(profileId)}`,
+    { extraHeaders: "Cache-Control: no-cache\r\nPragma: no-cache" },
+  );
+  view.webContents.on("before-input-event", (event, input) =>
+    handleShortcut(event, input, view.webContents),
+  );
   return view;
 }
 
@@ -490,7 +510,9 @@ async function createShellWindow() {
     },
   });
 
-  shellWindow.webContents.on("before-input-event", handleShortcut);
+  shellWindow.webContents.on("before-input-event", (event, input) =>
+    handleShortcut(event, input, shellWindow.webContents),
+  );
   shellWindow.on("resize", layoutActiveTab);
   shellWindow.on("closed", () => {
     shellWindow = null;

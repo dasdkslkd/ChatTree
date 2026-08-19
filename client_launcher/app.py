@@ -434,7 +434,10 @@ def _mount_frontend(app: FastAPI, settings: LauncherSettings) -> None:
 
     @app.get("/s/{path:path}")
     async def spa_fallback() -> FileResponse:
-        return FileResponse(str(index_path))
+        return FileResponse(
+            str(index_path),
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 def _resolve_local_server_port(profile_store: ProfileStore) -> int | None:

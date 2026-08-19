@@ -503,6 +503,7 @@ class LocalServerConnector:
             request_id=request_id,
         )
         handshake_id = self._validate_handshake(handshake)
+        self._validate_handshake_home(handshake, profile, endpoint)
 
         return ConnectedServer(
             endpoint=endpoint,
@@ -614,6 +615,43 @@ class LocalServerConnector:
             )
 
         return self._server_id(payload, "handshake")
+
+    def _validate_handshake_home(
+        self,
+        payload: Mapping[str, Any],
+        profile: ServerProfile,
+        endpoint: str,
+    ) -> None:
+        local = getattr(profile, "local", None)
+        expected = str(getattr(local, "server_home", ""))
+        observed = payload.get("home")
+        if not isinstance(observed, str) or not observed.strip():
+            raise LocalServerResponseError(
+                "local_server_invalid_handshake",
+                "Local server handshake home must be a non-empty string",
+                phase="handshake",
+                retryable=False,
+            )
+        if not expected:
+            raise LocalServerConfigurationError(
+                "invalid_local_profile",
+                "Local server home must be a non-empty path",
+                phase="handshake",
+                retryable=False,
+                status_code=400,
+            )
+        if os.path.normcase(os.path.normpath(observed)) != os.path.normcase(
+            os.path.normpath(str(Path(expected).expanduser().resolve()))
+        ):
+            raise LocalServerResponseError(
+                "local_server_home_mismatch",
+                (
+                    f"Local server at {endpoint} belongs to a different home "
+                    f"({observed}); expected {expected}"
+                ),
+                phase="handshake",
+                retryable=False,
+            )
 
     def _server_id(self, payload: Mapping[str, Any], phase: str) -> str:
         value = payload.get("server_instance_id")
