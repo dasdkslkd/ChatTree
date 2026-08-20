@@ -366,7 +366,15 @@ export class StreamManager {
     };
     this.streams.set(runId, nextState);
     this.notifyTranscriptPatch(patch, nextState);
-    this.notify(patch.conversation_id || state.conversationId, true);
+    const stateChanged = state.status !== nextStatus
+      || state.errorMessage !== nextErrorMessage
+      || state.toolPermissionMode !== nextToolPermissionMode
+      || state.reasoningActive !== false
+      || state.nodeId !== nodeId
+      || state.conversationId !== (patch.conversation_id || state.conversationId);
+    if (state.kind !== 'chat' || stateChanged) {
+      this.notify(patch.conversation_id || state.conversationId);
+    }
     return runId;
   }
 

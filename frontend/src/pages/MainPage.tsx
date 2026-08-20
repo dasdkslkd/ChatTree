@@ -1828,7 +1828,7 @@ export default function ChatPage() {
     if (currentBranchHasStreamingChat && autoScrollRef.current) {
       scrollToBottom();
     }
-  }, [currentBranchHasStreamingChat, scrollToBottom, transcriptItems]);
+  }, [currentBranchHasStreamingChat, scrollToBottom]);
 
   // 内容异步增高（懒加载 Markdown/公式/代码高亮等）时，若处于底部则继续贴底
   useEffect(() => {

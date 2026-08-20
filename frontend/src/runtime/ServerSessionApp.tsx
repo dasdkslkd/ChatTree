@@ -294,7 +294,7 @@ export default function ServerSessionApp({
             >
               <Gauge className="w-3 h-3" style={{ color: tpsDisplay ? 'var(--accent-green)' : 'var(--fg-tertiary)' }} />
               <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                {tpsDisplay ? `${formatTokens(tpsDisplay.instant)} · 均 ${formatTokens(tpsDisplay.avg)}` : '—'}
+                {tpsDisplay ? `${formatTokens(tpsDisplay.instant)} · Avg ${formatTokens(tpsDisplay.avg)}` : '—'}
               </span>
               {tpsHovered && (
                 <div
