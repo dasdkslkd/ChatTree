@@ -232,6 +232,9 @@ def _format_messages(messages: List[Dict[str, Any]]) -> str:
         if not isinstance(message, dict):
             continue
         role = str(message.get("role") or "")
+        # 系统提示词已在顶部单独完整展示，全部上下文区跳过 system 消息避免重复。
+        if role == "system":
+            continue
         header = f"--- message {index} [{role}]"
         name = message.get("name")
         tool_call_id = message.get("tool_call_id")
