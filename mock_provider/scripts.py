@@ -57,7 +57,8 @@ class Fail:
 
 @dataclass
 class Delay:
-    seconds: float = 0.0
+    # seconds 可为占位符（如 "{sleep}"），materialize 时替换为参数值。
+    seconds: Union[float, str] = 0.0
 
 
 @dataclass
@@ -154,12 +155,14 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
     },
     # 测 wait agent 等待时间：wait 秒数由参数 `wait=<秒>` 控制（默认 30）。
     # round 0 spawn 一个 subagent；round 1 用返回的 run_id 调 wait_agent 收结果。
+    # subagent 的 prompt 是另一个 mock 可解析的关键字 `test_sleep sleep=<秒>`，
+    # 使 subagent 通过 mock 运行指定时长，从而测量 wait_agent 的等待行为。
     "test_wait_agent": {
         0: [
             Reasoning("test_wait_agent 思考：spawn 一个 subagent 并等待其完成。"),
             ToolCall(
                 "agent",
-                '{"action": "spawn", "agent_name": "explorer", "task": "运行一个耗时任务以测量 wait_agent 等待时间"}',
+                '{"action": "spawn", "agent_name": "explorer", "task": "test_sleep sleep={sleep}"}',
             ),
             Finish("tool_calls"),
         ],
@@ -168,6 +171,16 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Finish("tool_calls"),
         ],
         2: [Content("test_wait_agent 已完成等待。"), Finish("stop")],
+    },
+    # 供 subagent 使用的等待场景：收到 `test_sleep sleep=<秒>` 时先等待指定时长再回复，
+    # 使 subagent 运行持续约 sleep 秒，用于测量 wait_agent 等待时间。
+    "test_sleep": {
+        0: [
+            Reasoning("test_sleep 思考：等待指定时长后回复。"),
+            Delay("{sleep}"),
+            Content("test_sleep 等待完成。"),
+            Finish("stop"),
+        ],
     },
 }
 
@@ -259,11 +272,23 @@ def _materialize_segments(
     params: Dict[str, Any],
     messages: List[Dict[str, Any]],
 ) -> List[Any]:
-    """复制段序列并替换 ToolCall 参数占位符，避免污染共享的 SCENARIOS 定义。"""
+    """复制段序列并替换占位符（ToolCall 参数、Delay 秒数），避免污染共享的 SCENARIOS 定义。"""
     out: List[Any] = []
     for segment in segments:
         if isinstance(segment, ToolCall):
             out.append(_render_tool_call(segment, params, messages))
+        elif isinstance(segment, Delay) and isinstance(segment.seconds, str):
+            placeholder = segment.seconds.strip()
+            key = (
+                placeholder[1:-1]
+                if placeholder.startswith("{") and placeholder.endswith("}")
+                else placeholder
+            )
+            try:
+                seconds = float(str(params.get(key, "0")))
+            except ValueError:
+                seconds = 0.0
+            out.append(Delay(seconds))
         else:
             out.append(segment)
     return out

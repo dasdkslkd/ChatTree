@@ -120,6 +120,33 @@ def test_resolve_scenario_echo():
     assert segments[0].text == "hi"
 
 
+def test_wait_agent_spawns_sleep_scenario_task():
+    """test_wait_agent 的 spawn task 必须是另一个 mock 可解析的关键字字符串。"""
+    keyword, params, segments = resolve_scenario(
+        [{"role": "user", "content": "test_wait_agent sleep=5 wait=60"}], {}
+    )
+    assert keyword == "test_wait_agent"
+    spawn = segments[1]
+    assert spawn.name == "agent"
+    import json
+    payload = json.loads(spawn.arguments)
+    assert payload["action"] == "spawn"
+    # task 是 mock 可解析的关键字，而非自然语言
+    assert payload["task"] == "test_sleep sleep=5"
+
+
+def test_sleep_scenario_delay_placeholder():
+    """test_sleep 场景的 Delay 秒数由参数替换，subagent 因此运行指定时长。"""
+    from mock_provider.scripts import Delay
+
+    keyword, params, segments = resolve_scenario(
+        [{"role": "user", "content": "test_sleep sleep=5"}], {}
+    )
+    assert keyword == "test_sleep"
+    delay = next(segment for segment in segments if isinstance(segment, Delay))
+    assert delay.seconds == 5.0
+
+
 def test_verify_segments_pass_and_fail():
     segments = [VerifyToolResult("MOCK_TOOL_RESULT")]
     assert (
