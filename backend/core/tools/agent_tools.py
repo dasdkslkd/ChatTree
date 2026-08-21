@@ -238,10 +238,12 @@ class WaitAgentTool(AgentRuntimeTool):
 
     @property
     def description(self) -> str:
+        timeout = self._agent_runtime.default_wait_timeout_seconds
         return (
             "Wait for one or more spawned ChatTree agent/workflow runs and read their terminal run results. "
             "This tool accepts agent/workflow run ids only; it cannot wait for shell command runs. "
-            "A wait timeout only means this wait call expired; it does not mean the run failed."
+            f"A wait timeout (default {timeout:g}s, config tools.wait_agent_timeout_seconds) only means this wait call expired; "
+            "it does not mean the run failed."
         )
 
     def parameters_schema(self) -> Dict[str, Any]:
@@ -256,7 +258,11 @@ class WaitAgentTool(AgentRuntimeTool):
                 },
                 "timeout_seconds": {
                     "type": "number",
-                    "description": "Maximum wait duration in seconds for this call. Defaults to 30.",
+                    "description": (
+                        "Maximum wait duration in seconds for this call. "
+                        f"Defaults to {self._agent_runtime.default_wait_timeout_seconds:g} "
+                        "(config tools.wait_agent_timeout_seconds)."
+                    ),
                 },
             },
             "required": ["run_ids"],

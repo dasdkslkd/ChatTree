@@ -23,7 +23,7 @@ import type {
   BuiltinWebStatus,
 } from '@/types/model';
 import type { ToolPermissionMode } from '@/types/message';
-import { normalizeToolsConfig, parseNumber } from '../constants';
+import { normalizeToolsConfig, parseNumber, DEFAULT_SHELL_INITIAL_WAIT_SECONDS, DEFAULT_WAIT_AGENT_TIMEOUT_SECONDS } from '../constants';
 
 const BUILTIN_EXPOSURE_OPTIONS: { value: BuiltinToolExposure; label: string; description: string }[] = [
   { value: 'coding', label: 'Coding', description: '代码读写、搜索、命令和网页工具' },
@@ -251,13 +251,13 @@ export function BuiltinToolsSection() {
             <div className="space-y-1">
               <Label className="text-xs">Shell 初始等待(秒)</Label>
               <TextTooltip content="shell 命令启动后等待该秒数，未结束则自动转后台运行">
-                <Input type="number" min={1} value={toolsForm.builtin?.code?.shell_initial_wait_seconds ?? 120} onChange={(e) => setShellInitialWait(parseNumber(e.target.value, 120))} />
+                <Input type="number" min={1} value={toolsForm.builtin?.code?.shell_initial_wait_seconds ?? DEFAULT_SHELL_INITIAL_WAIT_SECONDS} onChange={(e) => setShellInitialWait(parseNumber(e.target.value, DEFAULT_SHELL_INITIAL_WAIT_SECONDS))} />
               </TextTooltip>
             </div>
             <div className="space-y-1">
               <Label className="text-xs">Wait Agent 超时(秒)</Label>
               <TextTooltip content="wait_agent 工具默认等待 subagent 结果的秒数，超时后 subagent 继续在后台运行">
-                <Input type="number" min={1} value={toolsForm.wait_agent_timeout_seconds ?? 30} onChange={(e) => setWaitAgentTimeout(parseNumber(e.target.value, 30))} />
+                <Input type="number" min={1} value={toolsForm.wait_agent_timeout_seconds ?? DEFAULT_WAIT_AGENT_TIMEOUT_SECONDS} onChange={(e) => setWaitAgentTimeout(parseNumber(e.target.value, DEFAULT_WAIT_AGENT_TIMEOUT_SECONDS))} />
               </TextTooltip>
             </div>
           </div>

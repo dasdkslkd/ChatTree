@@ -176,7 +176,7 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
         workflow_manager.subagent_executor = subagent_executor
         workflow_manager.mailbox = agent_mailbox
     agent_runtime = getattr(app.state, 'agent_runtime', None)
-    wait_agent_timeout = float(config_data.get("tools", {}).get("wait_agent_timeout_seconds", 30.0))
+    wait_agent_timeout = float(config_data.get("tools", {}).get("wait_agent_timeout_seconds", 900.0))
     if (
         agent_runtime is None
         and run_manager is not None

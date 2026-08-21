@@ -38,7 +38,7 @@ class AgentRuntime:
         workflow_manager: Any = None,
         capability_registry: CapabilityRegistry,
         task_service: ActiveTaskService | None = None,
-        default_wait_timeout_seconds: float = 30.0,
+        default_wait_timeout_seconds: float = 900.0,  # 15 分钟：wait_agent 单次等待默认上限
     ) -> None:
         self.run_manager = run_manager
         self.mailbox = mailbox

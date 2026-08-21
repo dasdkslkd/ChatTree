@@ -169,7 +169,7 @@ class CodeToolConfig:
     workspace_roots: List[Path]
     protected_paths: List[Path]
     command_timeout_seconds: int = 120
-    shell_initial_wait_seconds: float = 120.0
+    shell_initial_wait_seconds: float = 900.0  # 15 分钟：命令超过此阈值未完成则自动后台化
     max_read_chars: int = 20000
     max_output_chars: int = 60000
 
@@ -182,7 +182,7 @@ class CodeToolConfig:
             workspace_roots=[Path(root).expanduser().resolve() for root in roots],
             protected_paths=[Path(path) for path in protected],
             command_timeout_seconds=int(cfg.get("command_timeout_seconds", 120)),
-            shell_initial_wait_seconds=float(cfg.get("shell_initial_wait_seconds", 120.0)),
+            shell_initial_wait_seconds=float(cfg.get("shell_initial_wait_seconds", 900.0)),
             max_read_chars=int(cfg.get("max_read_chars", 20000)),
             max_output_chars=int(cfg.get("max_output_chars", 60000)),
         )

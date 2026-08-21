@@ -1,0 +1,749 @@
+"""Mock 上游服务测试：场景引擎单测 + 真实 HTTP 端到端 + ChatManager 全链路。"""
+
+import asyncio
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, ".")
+
+from mock_provider.scripts import (
+    Reasoning,
+    VerifyToolResult,
+    parse_command,
+    resolve_scenario,
+    tool_round_count,
+    verify_segments,
+)
+from mock_provider.server import create_app
+
+from backend.core.agents.runtime import AgentRuntime
+from backend.core.agents.types import AgentSource
+from backend.core.chat.chat_manager import ChatManager
+from backend.core.command_runtime import CommandExecutor
+from backend.core.config.config import DEFAULT_MODEL_TRANSPORT, cfg
+from backend.core.config.types import Message, ModelRoute, Role, StreamStatus
+from backend.core.model.model_manager import ModelManager
+from backend.core.model.providers.openai_compatible import OpenAICompatibleProvider
+from backend.core.persistence.database import SQLitePersistence
+from backend.core.persistence.repository import ChatRepository
+from backend.core.runs import RunKind, RunManager
+from backend.core.storage.chat_storage import ChatStorage
+from backend.core.storage.prompt_storage import PromptStorage
+from backend.core.tools.code.common import CodeToolConfig
+from backend.core.tools.code.run_command import RunCommandTool
+from backend.core.tools.tool_manager import ToolManager
+
+
+# ── 场景引擎单测 ────────────────────────────────────────────────────────
+
+def test_parse_command_plain_keyword():
+    assert parse_command("test3") == ("test3", {})
+
+
+def test_parse_command_with_params():
+    assert parse_command("test3 rate=5 tool=read") == ("test3", {"rate": "5", "tool": "read"})
+
+
+def test_parse_command_echo():
+    assert parse_command("echo:hello world") == ("echo", {"text": "hello world"})
+
+
+def test_parse_command_empty():
+    assert parse_command("") == ("", {})
+    assert parse_command(None) == ("", {})
+
+
+def test_tool_round_count():
+    messages = [
+        {"role": "user", "content": "test3"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0"}]},
+        {"role": "tool", "content": "result"},
+    ]
+    assert tool_round_count(messages) == 1
+
+
+def test_tool_round_count_ignores_historical_tool_messages():
+    """新节点重发场景：最后一条 user 消息之前的历史 tool 消息不计入当前轮次。"""
+    messages = [
+        {"role": "user", "content": "test5"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_7"}]},
+        {"role": "tool", "content": "MOCK_FILE_SENTINEL_HELLO"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_8"}]},
+        {"role": "tool", "content": "MOCK_FILE_SENTINEL_WORLD"},
+        {"role": "assistant", "content": "test5 两次文件读取完成。"},
+        {"role": "user", "content": "test5"},
+    ]
+    assert tool_round_count(messages) == 0
+    keyword, params, segments = resolve_scenario(messages, {})
+    assert keyword == "test5"
+    assert [type(s).__name__ for s in segments] == ["ToolCall", "Finish"]
+    assert segments[0].name == "read"
+
+
+def test_resolve_scenario_rounds():
+    keyword, params, segments = resolve_scenario(
+        [{"role": "user", "content": "test3"}], {}
+    )
+    assert keyword == "test3"
+    assert [type(s).__name__ for s in segments] == ["Reasoning", "ToolCall", "Finish"]
+
+    messages = [
+        {"role": "user", "content": "test3"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0"}]},
+        {"role": "tool", "content": "ok"},
+    ]
+    keyword, params, segments = resolve_scenario(messages, {})
+    assert keyword == "test3"
+    assert [type(s).__name__ for s in segments] == ["Content", "Finish"]
+
+
+def test_resolve_scenario_default_fallback():
+    keyword, params, segments = resolve_scenario(
+        [{"role": "user", "content": "ping"}], {"script": "test2"}
+    )
+    assert keyword == "test2"
+    assert type(segments[0]) is Reasoning
+
+
+def test_resolve_scenario_echo():
+    keyword, params, segments = resolve_scenario(
+        [{"role": "user", "content": "echo:hi"}], {}
+    )
+    assert keyword == "echo"
+    assert segments[0].text == "hi"
+
+
+def test_verify_segments_pass_and_fail():
+    segments = [VerifyToolResult("MOCK_TOOL_RESULT")]
+    assert (
+        verify_segments(segments, [{"role": "tool", "content": "abc MOCK_TOOL_RESULT def"}])
+        is None
+    )
+    error = verify_segments(segments, [{"role": "tool", "content": "abc"}])
+    assert error and "MOCK_TOOL_RESULT" in error
+    assert verify_segments(segments, []) is not None
+    # 参数 verify 覆盖段内 contains
+    assert verify_segments([VerifyToolResult("a")], [{"role": "tool", "content": "b"}], {"verify": "b"}) is None
+
+
+# ── 控制端点（进程内 ASGI）──────────────────────────────────────────────
+
+@pytest.fixture()
+def asgi_client():
+    return TestClient(create_app())
+
+
+def test_models_endpoint(asgi_client):
+    response = asgi_client.get("/v1/models")
+    assert response.status_code == 200
+    assert response.json()["data"][0]["id"] == "mock-model"
+
+
+def test_control_endpoints(asgi_client):
+    config = asgi_client.get("/__mock__/config").json()
+    assert config["script"] == "test1"
+
+    updated = asgi_client.post("/__mock__/config", json={"script": "test2"}).json()
+    assert updated["script"] == "test2"
+
+    scripts = asgi_client.get("/__mock__/scripts").json()
+    assert "test3" in scripts and "Reasoning" in scripts["test3"]["0"]
+
+    status = asgi_client.get("/__mock__/status").json()
+    assert status["request_count"] == 0
+
+    assert asgi_client.delete("/__mock__/requests").json() == {"cleared": "true"}
+
+
+def test_chat_completions_non_stream(asgi_client):
+    response = asgi_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "test1"}],
+            "stream": False,
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["choices"][0]["message"]["content"] == "这是 test1 的固定回答。"
+    assert payload["choices"][0]["finish_reason"] == "stop"
+
+
+def test_chat_completions_stream_sse_format(asgi_client):
+    with asgi_client.stream(
+        "POST",
+        "/v1/chat/completions",
+        json={
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "test2"}],
+            "stream": True,
+        },
+    ) as response:
+        assert response.status_code == 200
+        lines = [line for line in response.iter_lines() if line]
+    sse = [line for line in lines if line.startswith("data: ")]
+    assert sse[-1] == "data: [DONE]"
+    events = [json.loads(line[6:]) for line in sse[:-1]]
+    delta_events = [event for event in events if event.get("choices")]
+    deltas = [event["choices"][0]["delta"] for event in delta_events]
+    assert any("reasoning_content" in delta for delta in deltas)
+    assert any("content" in delta for delta in deltas)
+    assert delta_events[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+def test_chat_completions_429_fail_first(asgi_client):
+    first = asgi_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "test6"}],
+            "stream": True,
+        },
+    )
+    assert first.status_code == 429
+    second = asgi_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "test6"}],
+            "stream": True,
+        },
+    )
+    assert second.status_code == 200
+
+
+def test_chat_completions_verify_failure(asgi_client):
+    response = asgi_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "mock-model",
+            "messages": [
+                {"role": "user", "content": "test4"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0"}]},
+                {"role": "tool", "content": "wrong result"},
+            ],
+            "stream": True,
+        },
+    )
+    assert response.status_code == 400
+    assert "path" in response.json()["error"]["message"]
+
+
+# ── 真实 HTTP 端到端（uvicorn 线程 + OpenAICompatibleProvider）──────────
+
+@pytest.fixture()
+def mock_server():
+    app = create_app()
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started and time.time() < deadline:
+        time.sleep(0.01)
+    assert server.started, "mock server failed to start"
+    port = server.servers[0].sockets[0].getsockname()[1]
+    yield f"http://127.0.0.1:{port}/v1", app.state.mock_state
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+def _route() -> ModelRoute:
+    return ModelRoute(
+        route_id="mock:model",
+        provider_id="mock",
+        model_id="mock-model",
+        protocol="openai_chat_completions",
+        endpoint="/chat/completions",
+        reasoning_profile={
+            "name": "none",
+            "carrier": "none",
+            "history_policy": "drop",
+            "strict": False,
+        },
+    )
+
+
+def _provider_config(base_url: str, extra: dict | None = None) -> dict:
+    config = {
+        "api_key": "mock",
+        "base_url": base_url,
+        "model_transport": {
+            **DEFAULT_MODEL_TRANSPORT,
+            "first_event_timeout_seconds": 5.0,
+            "stream_idle_timeout_seconds": 5.0,
+            "retry_base_delay_seconds": 0.0,
+            "retry_max_delay_seconds": 0.0,
+            "retry_jitter_fraction": 0.0,
+            "max_stream_retries": 1,
+        },
+    }
+    if extra:
+        config.update(extra)
+    return config
+
+
+def _stream_chunks(provider, text: str, **kwargs):
+    messages = [Message({"id": "m1", "role": Role.USER, "content": text, "timestamp": 1})]
+    return provider.generate_response_stream("mock-model", messages, **kwargs)
+
+
+async def _collect(agen):
+    return [dict(chunk) async for chunk in agen]
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _content_of(chunks) -> str:
+    return "".join(c.get("content") or "" for c in chunks)
+
+
+def _complete_of(chunks):
+    return [c for c in chunks if c["status"] == StreamStatus.COMPLETE]
+
+
+def test_provider_test1_plain_content(mock_server):
+    base_url, _state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test1")))
+    assert _content_of(chunks) == "这是 test1 的固定回答。"
+    assert not any(c.get("reasoning") for c in chunks)
+    complete = _complete_of(chunks)
+    assert complete and complete[0]["metadata"]["finish_reason"] == "stop"
+
+
+def test_provider_test2_reasoning_and_content(mock_server):
+    base_url, _state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test2")))
+    reasoning = "".join(c.get("reasoning") or "" for c in chunks)
+    assert "思考" in reasoning
+    assert _content_of(chunks) == "这是 test2 的回答。"
+    complete = _complete_of(chunks)
+    assert complete and complete[0]["metadata"]["finish_reason"] == "stop"
+
+
+def test_provider_test3_tool_calls_merged(mock_server):
+    base_url, _state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test3")))
+    tool_chunks = [c for c in chunks if c.get("tool_calls")]
+    assert tool_chunks
+    calls = tool_chunks[-1]["tool_calls"]
+    assert calls[0]["function"]["name"] == "read"
+    # 参数被拆成两段增量，provider 必须合并回完整 JSON
+    assert json.loads(calls[0]["function"]["arguments"]) == {"path": "hello.txt"}
+    complete = _complete_of(chunks)
+    assert complete and complete[0]["metadata"]["finish_reason"] == "tool_calls"
+
+
+def test_provider_test6_retry_after_429(mock_server):
+    base_url, state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test6")))
+    assert _content_of(chunks) == "test6 重试后成功。"
+    complete = _complete_of(chunks)
+    assert complete and complete[0]["metadata"]["finish_reason"] == "stop"
+    assert state.stream_request_count == 2  # 首次 429 + 重试成功
+
+
+def test_provider_test9_finish_length(mock_server):
+    base_url, _state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test9")))
+    complete = _complete_of(chunks)
+    assert complete and complete[0]["metadata"]["finish_reason"] == "length"
+
+
+def test_provider_test10_abort_mid_stream(mock_server):
+    base_url, _state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test10")))
+    assert _content_of(chunks) == "test10 部分输出。"
+    complete = _complete_of(chunks)
+    assert complete and complete[0]["metadata"]["finish_reason"] == "unknown"
+
+
+def test_provider_test11_malformed_sse_tolerated(mock_server):
+    base_url, _state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test11")))
+    assert _content_of(chunks) == "test11 正常内容。"
+    complete = _complete_of(chunks)
+    assert complete and complete[0]["metadata"]["finish_reason"] == "stop"
+
+
+def test_provider_test12_usage_fallback(mock_server):
+    base_url, state = mock_server
+    state.config["include_usage"] = False
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test12")))
+    complete = _complete_of(chunks)
+    assert complete
+    assert complete[0].get("usage_info") is not None  # 未收到 usage 时回退估算
+    assert complete[0]["tokens_used"] > 0
+
+
+def test_provider_test8_idle_timeout(mock_server):
+    base_url, _state = mock_server
+    transport = {
+        **DEFAULT_MODEL_TRANSPORT,
+        "first_event_timeout_seconds": 0.8,
+        "stream_idle_timeout_seconds": 0.8,
+        "retry_base_delay_seconds": 0.0,
+        "retry_max_delay_seconds": 0.0,
+        "retry_jitter_fraction": 0.0,
+        "max_stream_retries": 1,
+    }
+    provider = OpenAICompatibleProvider(
+        _provider_config(base_url, {"model_transport": transport}), _route()
+    )
+    chunks = _run(_collect(_stream_chunks(provider, "test8")))
+    errors = [c for c in chunks if c["status"] == StreamStatus.ERROR]
+    assert errors and "idle" in (errors[0].get("error") or "")
+
+
+def test_provider_test7_first_event_timeout(mock_server):
+    base_url, _state = mock_server
+    transport = {
+        **DEFAULT_MODEL_TRANSPORT,
+        "first_event_timeout_seconds": 0.6,
+        "stream_idle_timeout_seconds": 0.6,
+        "retry_base_delay_seconds": 0.0,
+        "retry_max_delay_seconds": 0.0,
+        "retry_jitter_fraction": 0.0,
+        "max_stream_retries": 1,
+    }
+    provider = OpenAICompatibleProvider(
+        _provider_config(base_url, {"model_transport": transport}), _route()
+    )
+    chunks = _run(_collect(_stream_chunks(provider, "test7")))
+    errors = [c for c in chunks if c["status"] == StreamStatus.ERROR]
+    assert errors and "timed out" in (errors[0].get("error") or "")
+
+
+def test_provider_rate_limited_stream(mock_server):
+    base_url, _state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    started = time.time()
+    chunks = _run(_collect(_stream_chunks(provider, "test1 rate=20")))
+    elapsed = time.time() - started
+    assert _content_of(chunks) == "这是 test1 的固定回答。"
+    assert elapsed >= 1.0  # 15 字符按 8 字符/块拆 2 块，rate=20 → 至少 2*0.4s
+
+
+# ── ChatManager 全链路（真实 read 工具执行 + 结果回传校验）─────────────
+
+@pytest.fixture()
+def mock_config(mock_server):
+    """把 cfg.data 指向 mock 提供商，测试后恢复。"""
+    base_url, state = mock_server
+    previous = cfg.data
+    cfg.data = {
+        "provider": {
+            "mock": {
+                "name": "Mock",
+                "base_url": base_url,
+                "api_key": "mock",
+                "models": ["mock-model"],
+                "enabled": True,
+            },
+        },
+        "default_provider": "mock",
+        "default_model": "mock-model",
+        "default_reasoning_effort": None,
+        "default_thinking_enabled": None,
+        "context_window": None,
+        "model_transport": {
+            **DEFAULT_MODEL_TRANSPORT,
+            "connect_timeout_seconds": 2.0,
+            "first_event_timeout_seconds": 5.0,
+            "stream_idle_timeout_seconds": 5.0,
+            "retry_base_delay_seconds": 0.0,
+            "retry_max_delay_seconds": 0.0,
+            "retry_jitter_fraction": 0.0,
+            "max_stream_retries": 1,
+        },
+        "dev_environment": {},
+        "projects": {},
+        "memory": {"enabled": True},
+    }
+    yield base_url, state
+    cfg.data = previous
+
+
+def _make_chat_manager(
+    tmp_path: Path,
+    *,
+    create_files: bool = True,
+    shell_enabled: bool = False,
+) -> ChatManager:
+    if create_files:
+        (tmp_path / "hello.txt").write_text("MOCK_FILE_SENTINEL_HELLO\n", encoding="utf-8")
+        (tmp_path / "world.txt").write_text("MOCK_FILE_SENTINEL_WORLD\n", encoding="utf-8")
+    tools = {
+        "enabled": True,
+        "web_search": {"enabled": False},
+        "code": {"enabled": True},
+        "command": {"enabled": False},
+    }
+    if shell_enabled:
+        # 把默认后台化阈值调小，让长命令在测试内必然触发自动后台化。
+        tools["code"] = {"enabled": True, "shell_initial_wait_seconds": 1.0}
+        tools["command"] = {"enabled": True}
+    tool_manager = ToolManager({"tools": tools})
+    if shell_enabled:
+        tool_manager.command_executor = CommandExecutor(RunManager())
+    persistence = SQLitePersistence(tmp_path / "sqlite")
+    persistence.initialize()
+    repository = ChatRepository(persistence)
+    return ChatManager(
+        model_manager=ModelManager(),
+        storage=ChatStorage(str(tmp_path / "conversations")),
+        prompts=PromptStorage(str(tmp_path / "prompts")),
+        tool_manager=tool_manager,
+        chat_repository=repository,
+    )
+
+
+def _create_conversation(manager: ChatManager, tmp_path: Path, title: str):
+    return manager.create_conversation(
+        title,
+        workspace={"cwd": str(tmp_path), "workspace_roots": [str(tmp_path)]},
+    )
+
+
+def _tool_results_in(state) -> list[str]:
+    results = []
+    for request in state.requests:
+        for message in request.get("messages") or []:
+            if isinstance(message, dict) and message.get("role") == "tool":
+                results.append(str(message.get("content") or ""))
+    return results
+
+
+def test_chat_manager_tool_execution_round_trip(tmp_path, mock_config):
+    base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path)
+    conversation = _create_conversation(manager, tmp_path, "mock e2e tool")
+
+    chunks = asyncio.run(_collect(manager.send_message_stream(
+        conversation.metadata["id"],
+        "test3",
+        model_id="mock-model",
+        provider_id="mock",
+        parent_node_id=conversation.current_node_id,
+    )))
+
+    content = _content_of(chunks)
+    assert "test3 read 工具执行完成。" in content
+    # 真实 read 工具执行，文件内容回传给下一轮请求
+    assert any("MOCK_FILE_SENTINEL_HELLO" in result for result in _tool_results_in(state))
+
+
+def test_chat_manager_tool_result_verified(tmp_path, mock_config):
+    base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path)
+    conversation = _create_conversation(manager, tmp_path, "mock e2e verify")
+
+    chunks = asyncio.run(_collect(manager.send_message_stream(
+        conversation.metadata["id"],
+        "test4 verify=MOCK_FILE_SENTINEL_HELLO",
+        model_id="mock-model",
+        provider_id="mock",
+        parent_node_id=conversation.current_node_id,
+    )))
+
+    content = _content_of(chunks)
+    assert "test4 工具结果校验通过。" in content
+    assert any("MOCK_FILE_SENTINEL_HELLO" in result for result in _tool_results_in(state))
+
+
+def test_chat_manager_tool_verify_default_without_file(tmp_path, mock_config):
+    """复现真实场景：workspace 无 hello.txt 时，test4 默认校验 read 结果结构（path 键）
+    仍应通过，不返回 400。"""
+    base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path, create_files=False)
+    conversation = _create_conversation(manager, tmp_path, "mock e2e verify no file")
+
+    chunks = asyncio.run(_collect(manager.send_message_stream(
+        conversation.metadata["id"],
+        "test4",
+        model_id="mock-model",
+        provider_id="mock",
+        parent_node_id=conversation.current_node_id,
+    )))
+
+    content = _content_of(chunks)
+    assert "test4 工具结果校验通过。" in content
+    # read 对不存在的文件返回含 path 键的错误 JSON，结果仍回传
+    assert any('"path"' in result for result in _tool_results_in(state))
+
+
+# ── shell 工具：长时间运行的自动后台化默认值 + 模型参数不可修改 ─────────
+
+class _FakeRunManager:
+    async def update_cancellation_parent(self, run_id, parent):
+        pass
+
+    async def update_metadata(self, run_id, metadata):
+        pass
+
+
+class _FakeCommandExecutor:
+    """模拟 managed shell：命令长时间运行，wait 必然超时。"""
+
+    def __init__(self):
+        self.wait_timeouts: list[float] = []
+
+    async def start(self, **kwargs):
+        return {"run_id": "run-1"}
+
+    async def wait(self, run_id, timeout=None):
+        self.wait_timeouts.append(timeout)
+        raise asyncio.TimeoutError
+
+    @property
+    def run_manager(self):
+        return _FakeRunManager()
+
+
+def _run_shell_tool(tmp_path, config, **kwargs) -> tuple[str, _FakeCommandExecutor]:
+    tool = RunCommandTool(config)
+    executor = _FakeCommandExecutor()
+    result = asyncio.run(tool.execute(
+        command="python -c 'import time; time.sleep(5)'",
+        _runtime_context={"command_executor": executor},
+        **kwargs,
+    ))
+    return result, executor
+
+
+def test_shell_tool_default_background_timeout(tmp_path):
+    """shell 工具自动后台化默认阈值：命令在 shell_initial_wait_seconds 内未完成
+    则自动后台化，不无限阻塞。"""
+    assert CodeToolConfig.from_dict({}).shell_initial_wait_seconds == 900.0
+    config = CodeToolConfig.from_dict({
+        "workspace_roots": [str(tmp_path)],
+        "shell_initial_wait_seconds": 1.0,
+    })
+    result, executor = _run_shell_tool(tmp_path, config)
+    assert "moved to background" in result.lower()
+    # wait 使用配置的默认阈值（非模型参数）
+    assert executor.wait_timeouts == [1.0]
+
+
+def test_shell_tool_model_timeout_ignored(tmp_path):
+    """模型传入 timeout 参数不能修改 shell 工具的自动后台化阈值：
+    schema 无 timeout 字段，参数被忽略，仍按配置阈值后台化。"""
+    config = CodeToolConfig.from_dict({
+        "workspace_roots": [str(tmp_path)],
+        "shell_initial_wait_seconds": 1.0,
+    })
+    result, executor = _run_shell_tool(
+        tmp_path,
+        config,
+        timeout_seconds=0.01,
+        timeout=0.01,
+    )
+    assert "moved to background" in result.lower()
+    # 模型传入的 timeout 被忽略：wait 仍收到配置阈值 1.0，而不是 0.01
+    assert executor.wait_timeouts == [1.0]
+
+
+def test_chat_manager_shell_long_running_background(tmp_path, mock_config):
+    """全链路：mock 发 shell 长时间运行命令，ChatManager 经真实 CommandExecutor
+    执行，超过默认后台化阈值后自动后台化，结果回传。"""
+    base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path, shell_enabled=True)
+    try:
+        conversation = _create_conversation(manager, tmp_path, "mock e2e shell")
+        chunks = asyncio.run(_collect(manager.send_message_stream(
+            conversation.metadata["id"],
+            "test_shell",
+            model_id="mock-model",
+            provider_id="mock",
+            parent_node_id=conversation.current_node_id,
+        )))
+
+        content = _content_of(chunks)
+        assert "test_shell 命令执行完成。" in content
+        # 命令超过 1s 后台化阈值，结果回传含后台化提示
+        assert any(
+            "moved to background" in result.lower()
+            for result in _tool_results_in(state)
+        )
+    finally:
+        asyncio.run(manager.tool_manager.command_executor.close(timeout=5))
+
+
+def test_command_background_time_follows_config(tmp_path, mock_config):
+    """command 推后台时间由 config 的 shell_initial_wait_seconds 决定：
+    长命令（sleep 5s）在配置阈值（1s）后自动后台化，而非等满命令自身耗时。"""
+    base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path, shell_enabled=True)  # shell_initial_wait_seconds=1.0
+    try:
+        conversation = _create_conversation(manager, tmp_path, "mock e2e shell time")
+        started = time.perf_counter()
+        chunks = asyncio.run(_collect(manager.send_message_stream(
+            conversation.metadata["id"],
+            "test_shell",
+            model_id="mock-model",
+            provider_id="mock",
+            parent_node_id=conversation.current_node_id,
+        )))
+        elapsed = time.perf_counter() - started
+
+        assert "test_shell 命令执行完成。" in _content_of(chunks)
+        assert any("moved to background" in r.lower() for r in _tool_results_in(state))
+        # 后台化在配置阈值触发：耗时 >= 阈值（1s），且远小于命令自身耗时（5s）
+        assert 1.0 <= elapsed < 5.0
+    finally:
+        asyncio.run(manager.tool_manager.command_executor.close(timeout=5))
+
+
+def test_wait_agent_timeout_follows_config():
+    """wait agent 等待时间由 config 的 wait_agent_timeout_seconds 决定：
+    等待未完成的 subagent 时，在配置阈值后返回 timeout，而非退化为默认 30s/无限等待。"""
+    async def run_case():
+        run_manager = RunManager()
+        runtime = AgentRuntime(
+            run_manager=run_manager,
+            mailbox=None,
+            subagent_executor=None,
+            capability_registry=None,
+            default_wait_timeout_seconds=0.5,  # 模拟 config tools.wait_agent_timeout_seconds
+        )
+        run = await run_manager.create_run(
+            conversation_id="conv-1",
+            kind=RunKind.SUBAGENT,
+            anchor_node_id="node-1",
+            summary="long running subagent",
+        )
+        started = time.perf_counter()
+        result = await runtime.wait_agent(
+            source=AgentSource(
+                conversation_id="conv-1",
+                run_id="parent-run",
+                run_kind=RunKind.CHAT.value,
+                anchor_node_id="node-1",
+            ),
+            run_ids=[run.run_id],
+            timeout_seconds=0.5,  # WaitAgentTool 层由 default_wait_timeout_seconds 回退
+        )
+        return result, time.perf_counter() - started
+
+    result, elapsed = asyncio.run(run_case())
+    assert result["wait_status"] == "timeout"
+    assert elapsed >= 0.4  # 等待满配置阈值
+    assert elapsed < 2.0   # 未退化为默认 30s 或无限等待
