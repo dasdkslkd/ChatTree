@@ -46,6 +46,19 @@ export function getErrorMessage(result: ToolResult): string | null {
   return typeof error === 'string' && error ? error : null;
 }
 
+export const AGENT_ACTION_LABELS: Record<string, string> = {
+  spawn: '启动子代理',
+  wait: '等待结果',
+  list: '列出子代理',
+  message: '发送消息',
+  input: '发送输入',
+  followup: '追加任务',
+  resume: '恢复运行',
+  close: '关闭运行',
+  interrupt: '中断运行',
+  workflow: '启动工作流',
+};
+
 export function summarizeToolCall(
   name: string,
   argsText: string,
@@ -137,6 +150,16 @@ export function summarizeToolCall(
       .map((line) => line.trim().replace(/^#+\s*/, ''))
       .find(Boolean) || '计划';
     return truncate(title, 80);
+  }
+
+  if (name === 'agent') {
+    const action = asString(args.action) || 'spawn';
+    const label = AGENT_ACTION_LABELS[action] || action;
+    const detail = asString(args.agent_name)
+      || asString(args.run_id)
+      || asArray(args.run_ids).map((id) => asString(id)).filter(Boolean)[0]
+      || '';
+    return detail ? `${label} · ${truncate(detail, 40)}` : label;
   }
 
   const errorMessage = getErrorMessage(result);

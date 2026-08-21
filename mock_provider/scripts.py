@@ -182,6 +182,10 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Finish("stop"),
         ],
     },
+    # 回显收到的系统提示词与全部上下文：内容由 server 端用实际请求 messages 填充。
+    "test_echo_context": {
+        0: [Content(""), Finish("stop")],
+    },
 }
 
 DEFAULT_SCENARIO = "test1"

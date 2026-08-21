@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import {
+  Bot,
   Check,
   ChevronRight,
   ClipboardList,
@@ -500,6 +501,81 @@ function exitPlanModeSpec(): ToolSpec {
   };
 }
 
+const AGENT_STATUS_LABELS: Record<string, string> = {
+  running: '运行中',
+  completed: '已完成',
+  timeout: '等待超时',
+  error: '失败',
+  missing: '不存在',
+  waiting: '等待中',
+  stopping: '停止中',
+};
+
+function agentStatusLabel(run: ToolResult): string {
+  if (asString(run?.wait_status) === 'timeout') return '等待超时';
+  const status = asString(run?.status);
+  return AGENT_STATUS_LABELS[status] || status;
+}
+
+function agentRunBlock(run: ToolResult, index: number): ReactNode {
+  const runError = getErrorMessage(run) || asString(run?.error);
+  const message = asString(run?.message) || asString(run?.content);
+  return (
+    <div key={`${asString(run?.run_id)}:${index}`} className="tc-file-block">
+      <MetaRow
+        items={[
+          { label: 'run_id', value: asString(run?.run_id), tone: 'muted' },
+          { label: 'Agent', value: asString(run?.agent_name) },
+          { label: '状态', value: agentStatusLabel(run), tone: asString(run?.status) === 'error' ? 'error' : 'default' },
+          { label: '类型', value: asString(run?.kind), tone: 'muted' },
+        ]}
+      />
+      {runError && <PreBlock variant="error">{runError}</PreBlock>}
+      {message && <PreBlock variant="output">{message}</PreBlock>}
+    </div>
+  );
+}
+
+function agentSpec(): ToolSpec {
+  return {
+    icon: Bot,
+    detail: (args, result, status) => {
+      const errorMessage = getErrorMessage(result);
+      const task = asString(args.task);
+      const timeout = asNumber(args.timeout_seconds);
+
+      const runs = asArray(result?.runs).map((item) => asObject(item)).filter(Boolean);
+      const resultMeta: Array<{ label: string; value: ReactNode; tone?: 'default' | 'error' | 'muted' }> = [];
+      if (runs.length === 0) {
+        const runIdValue = asString(result?.run_id);
+        if (runIdValue) resultMeta.push({ label: 'run_id', value: runIdValue, tone: 'muted' });
+        const statusValue = agentStatusLabel(result);
+        if (statusValue) resultMeta.push({ label: '状态', value: statusValue });
+        const message = asString(result?.message);
+        if (message) resultMeta.push({ label: '消息', value: message });
+      }
+
+      return (
+        <>
+          {task && (
+            <>
+              <CopyButton text={task} label="复制任务" />
+              <PreBlock variant="cmd">{task}</PreBlock>
+            </>
+          )}
+          {timeout !== null && (
+            <MetaRow items={[{ label: '等待时间', value: `${timeout} 秒`, tone: 'muted' }]} />
+          )}
+          {status === 'running' && !result && <EmptyState text="等待子代理返回..." />}
+          {errorMessage && <PreBlock variant="error">{errorMessage}</PreBlock>}
+          {result && !errorMessage && runs.length > 0 && runs.map(agentRunBlock)}
+          {result && !errorMessage && runs.length === 0 && <MetaRow items={resultMeta} />}
+        </>
+      );
+    },
+  };
+}
+
 function defaultSpec(): ToolSpec {
   return {
     icon: Wrench,
@@ -549,6 +625,7 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   },
   enter_plan_mode: planModeSpec(),
   exit_plan_mode: exitPlanModeSpec(),
+  agent: agentSpec(),
 };
 
 function getToolSpec(name: string): ToolSpec {

@@ -125,6 +125,10 @@ def create_app() -> FastAPI:
         messages = body.get("messages") or []
         keyword, params, segments = resolve_scenario(messages, mock_state.config)
 
+        # 回显系统提示词与全部上下文：把实际请求 messages 作为回复内容输出。
+        if keyword == "test_echo_context":
+            segments = [Content(_format_messages(messages)), Finish("stop")]
+
         if error := verify_segments(segments, messages, params):
             mock_state.errors += 1
             return JSONResponse(
@@ -210,6 +214,40 @@ def _chunk_delay(params: Dict[str, Any]) -> float:
 def _delta(delta: Dict[str, Any], finish_reason: Optional[str] = None) -> str:
     event = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+def _format_messages(messages: List[Dict[str, Any]]) -> str:
+    """把请求 messages 格式化为可读文本：系统提示词单独列出，其余按角色逐条输出。"""
+    system_parts = [
+        str(message.get("content") or "")
+        for message in messages
+        if isinstance(message, dict) and str(message.get("role") or "") == "system"
+    ]
+    lines: List[str] = []
+    lines.append("===== 系统提示词 =====")
+    lines.append("\n\n".join(part for part in system_parts if part) or "(无)")
+    lines.append("")
+    lines.append("===== 全部上下文 =====")
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "")
+        header = f"--- message {index} [{role}]"
+        name = message.get("name")
+        tool_call_id = message.get("tool_call_id")
+        if name:
+            header += f" name={name}"
+        if tool_call_id:
+            header += f" tool_call_id={tool_call_id}"
+        lines.append(header)
+        content = message.get("content")
+        if content is not None:
+            lines.append(str(content))
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            lines.append("tool_calls: " + json.dumps(tool_calls, ensure_ascii=False))
+        lines.append("")
+    return "\n".join(lines)
 
 
 async def _emit(line: str, state: MockState, delay: float) -> str:

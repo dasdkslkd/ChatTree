@@ -147,6 +147,59 @@ def test_sleep_scenario_delay_placeholder():
     assert delay.seconds == 5.0
 
 
+def test_format_messages_returns_system_and_full_context():
+    """_format_messages 格式化系统提示词与全部上下文（纯函数，中文断言）。"""
+    from mock_provider.server import _format_messages
+
+    messages = [
+        {"role": "system", "content": "系统提示词内容"},
+        {"role": "user", "content": "test_echo_context"},
+        {"role": "assistant", "content": "之前回答", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "content": "工具结果", "name": "read", "tool_call_id": "c1"},
+    ]
+    text = _format_messages(messages)
+    assert "===== 系统提示词 =====" in text
+    assert "系统提示词内容" in text
+    assert "===== 全部上下文 =====" in text
+    assert "[user]" in text and "test_echo_context" in text
+    assert "[tool] name=read tool_call_id=c1" in text
+    assert "工具结果" in text
+
+
+def test_echo_context_returns_system_and_full_context(asgi_client):
+    """test_echo_context 场景经 HTTP 回显收到的上下文（拼接 SSE content 断言）。"""
+    import json as _json
+
+    messages = [
+        {"role": "system", "content": "system prompt ABC"},
+        {"role": "user", "content": "test_echo_context"},
+        {"role": "assistant", "content": "prev", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "content": "tool result", "name": "read", "tool_call_id": "c1"},
+    ]
+    response = asgi_client.post(
+        "/v1/chat/completions",
+        json={"model": "mock-model", "messages": messages, "stream": True},
+    )
+    assert response.status_code == 200
+    body = response.content.decode("utf-8", errors="replace")
+    events = [
+        _json.loads(line[6:])
+        for line in body.splitlines()
+        if line.startswith("data: ") and line[6:] != "[DONE]"
+    ]
+    content = "".join(
+        event["choices"][0]["delta"].get("content", "")
+        for event in events
+        if event.get("choices")
+    )
+    assert "===== 系统提示词 =====" in content
+    assert "system prompt ABC" in content
+    assert "===== 全部上下文 =====" in content
+    assert "[user]" in content and "test_echo_context" in content
+    assert "[tool] name=read tool_call_id=c1" in content
+    assert "tool result" in content
+
+
 def test_verify_segments_pass_and_fail():
     segments = [VerifyToolResult("MOCK_TOOL_RESULT")]
     assert (
