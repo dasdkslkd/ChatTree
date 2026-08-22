@@ -953,6 +953,7 @@ export default function ChatPage() {
         && run.pendingUserMessage
         && (run.status === 'streaming' || run.status === 'waiting_approval')
         && shouldPatchRunIntoMainConversation(run)
+        && isRunVisibleInSelectedTranscript(run, selectedBranchTipId, currentBranchNodeIds)
         && (!run.nodeId || !landedNodeIds.has(run.nodeId)),
       )
       .map((run) => ({
