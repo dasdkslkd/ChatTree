@@ -125,9 +125,9 @@ def create_app() -> FastAPI:
         messages = body.get("messages") or []
         keyword, params, segments = resolve_scenario(messages, mock_state.config)
 
-        # 回显系统提示词与全部上下文：把实际请求 messages 作为回复内容输出。
+        # 回显系统提示词、全部上下文与工具 schema：把实际请求内容作为回复输出。
         if keyword == "test_echo_context":
-            segments = [Content(_format_messages(messages)), Finish("stop")]
+            segments = [Content(_format_messages(messages, body.get("tools"))), Finish("stop")]
 
         if error := verify_segments(segments, messages, params):
             mock_state.errors += 1
@@ -216,8 +216,15 @@ def _delta(delta: Dict[str, Any], finish_reason: Optional[str] = None) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-def _format_messages(messages: List[Dict[str, Any]]) -> str:
-    """把请求 messages 格式化为可读文本：系统提示词单独列出，其余按角色逐条输出。"""
+def _format_messages(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """把请求 messages 与工具 schema 格式化为可读文本。
+
+    系统提示词单独列出，其余消息按角色逐条输出（跳过 system 避免重复），
+    最后输出请求携带的工具 schema（ChatTree 通过 body.tools 注入）。
+    """
     system_parts = [
         str(message.get("content") or "")
         for message in messages
@@ -250,6 +257,17 @@ def _format_messages(messages: List[Dict[str, Any]]) -> str:
         if tool_calls:
             lines.append("tool_calls: " + json.dumps(tool_calls, ensure_ascii=False))
         lines.append("")
+    lines.append("===== 工具 Schema =====")
+    if not tools:
+        lines.append("(无)")
+    else:
+        for index, tool in enumerate(tools):
+            if not isinstance(tool, dict):
+                continue
+            function = tool.get("function") if isinstance(tool.get("function"), dict) else {}
+            lines.append(f"--- tool {index} [{function.get('name') or tool.get('type') or '?'}]")
+            lines.append(json.dumps(function, ensure_ascii=False, indent=1))
+            lines.append("")
     return "\n".join(lines)
 
 

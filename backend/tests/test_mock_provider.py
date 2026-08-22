@@ -200,6 +200,22 @@ def test_echo_context_returns_system_and_full_context(asgi_client):
     assert "tool result" in content
 
 
+def test_format_messages_includes_tools_schema():
+    """_format_messages 输出请求携带的工具 schema（ChatTree 经 body.tools 注入）。"""
+    from mock_provider.server import _format_messages
+
+    messages = [{"role": "user", "content": "test_echo_context"}]
+    tools = [{
+        "type": "function",
+        "function": {"name": "read", "description": "Read files.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}},
+    ]
+    text = _format_messages(messages, tools)
+    assert "===== 工具 Schema =====" in text
+    assert "--- tool 0 [read]" in text
+    assert '"name": "read"' in text
+    assert '"description": "Read files."' in text
+
+
 def test_verify_segments_pass_and_fail():
     segments = [VerifyToolResult("MOCK_TOOL_RESULT")]
     assert (
