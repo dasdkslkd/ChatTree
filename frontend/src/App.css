@@ -156,6 +156,11 @@
   font-size: var(--text-xs);
 }
 
+/* 浅色主题下 --bg-elevated 为白色半透明，表头需独立底色避免变白 */
+.light .code-toolbar {
+  background: color-mix(in srgb, var(--icon-accent) 10%, transparent);
+}
+
 .code-toolbar > span {
   min-width: 0;
   overflow: hidden;
