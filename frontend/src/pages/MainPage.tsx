@@ -2358,7 +2358,7 @@ export default function ChatPage() {
     .map((m) => {
       const clean = getUserDisplayContent(m);
       return {
-        text: clean.slice(0, 20) + (clean.length > 20 ? '...' : ''),
+        text: clean,
         messageId: m.id,
         nodeId: m.node_id,
       };
@@ -3265,7 +3265,7 @@ export default function ChatPage() {
                           nodeId: item.nodeId,
                         })}
                       >
-                        <span className="truncate text-sm">{item.text}</span>
+                        <span className="min-w-0 flex-1 truncate text-sm">{item.text}</span>
                       </div>
                     </TextTooltip>
                   ))}
