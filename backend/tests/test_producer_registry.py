@@ -159,11 +159,11 @@ def test_registry_close_retries_terminalization_that_failed_before_close():
             self.fail_run_id: str | None = None
             self.failed = False
 
-        def finish_run(self, run_id, status, error=None):
+        def finish_run(self, run_id, status, error=None, **kwargs):
             if run_id == self.fail_run_id and not self.failed:
                 self.failed = True
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error)
+            return super().finish_run(run_id, status, error, **kwargs)
 
     async def scenario() -> None:
         repository = FailFirstFinishRepository()
@@ -198,10 +198,10 @@ def test_registry_close_reports_persistent_terminalization_failure():
             super().__init__()
             self.fail_run_id: str | None = None
 
-        def finish_run(self, run_id, status, error=None):
+        def finish_run(self, run_id, status, error=None, **kwargs):
             if run_id == self.fail_run_id:
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error)
+            return super().finish_run(run_id, status, error, **kwargs)
 
     async def scenario() -> None:
         repository = FailingFinishRepository()
@@ -226,7 +226,12 @@ def test_registry_close_reports_persistent_terminalization_failure():
         assert await registry.close(timeout=0.2) == (run.run_id,)
         assert repository.get_run(run.run_id)["status"] == RunStatus.RUNNING.value
         repository.fail_run_id = None
-        await manager.finish_run(run.run_id, RunStatus.INTERRUPTED)
+        terminal = manager.journal.read_events("conv-1", run.run_id)[-1]["payload"]
+        await manager.finish_run(
+            run.run_id,
+            terminal["status"],
+            terminal.get("error"),
+        )
         await manager.close()
 
     asyncio.run(scenario())
@@ -238,10 +243,10 @@ def test_explicit_terminalization_failure_remains_owned_until_close():
             super().__init__()
             self.fail_run_id: str | None = None
 
-        def finish_run(self, run_id, status, error=None):
+        def finish_run(self, run_id, status, error=None, **kwargs):
             if run_id == self.fail_run_id:
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error)
+            return super().finish_run(run_id, status, error, **kwargs)
 
     async def scenario() -> None:
         repository = FailingFinishRepository()
@@ -262,7 +267,12 @@ def test_explicit_terminalization_failure_remains_owned_until_close():
 
         assert await registry.close(timeout=0.2) == (run.run_id,)
         repository.fail_run_id = None
-        await manager.finish_run(run.run_id, RunStatus.INTERRUPTED)
+        terminal = manager.journal.read_events("conv-1", run.run_id)[-1]["payload"]
+        await manager.finish_run(
+            run.run_id,
+            terminal["status"],
+            terminal.get("error"),
+        )
         await manager.close()
 
     asyncio.run(scenario())

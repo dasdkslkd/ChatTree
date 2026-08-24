@@ -7,6 +7,7 @@ from time import time
 from typing import Any, Protocol
 
 from .idempotency import RunIdempotencyConflictError
+from .timeline import build_terminal_snapshot, select_terminal_result
 
 
 FINISHED_STATUSES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
@@ -63,7 +64,12 @@ class RunRepository(Protocol):
         run_id: str,
         status: str,
         error: str | None = None,
+        *,
+        timeline_snapshot: dict[str, Any] | None = None,
+        terminal_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
+
+    def get_timeline_snapshot(self, run_id: str) -> dict[str, Any] | None: ...
 
     def request_stop(self, run_id: str) -> bool: ...
 
@@ -111,6 +117,7 @@ class MemoryRunRepository:
     def __init__(self) -> None:
         self._runs: dict[str, dict[str, Any]] = {}
         self._events: dict[str, list[dict[str, Any]]] = {}
+        self._timeline_snapshots: dict[str, dict[str, Any]] = {}
         self._idempotency: dict[str, str] = {}
         self._lock = threading.RLock()
 
@@ -330,34 +337,83 @@ class MemoryRunRepository:
     ) -> list[dict[str, Any]]:
         with self._lock:
             self._require_run(run_id)
-            return deepcopy(self._events[run_id][max(0, int(from_event or 0)):])
+            cursor = max(0, int(from_event or 0))
+            return deepcopy([
+                event
+                for event in self._events[run_id]
+                if int(event["event_index"]) >= cursor
+            ])
 
     def finish_run(
         self,
         run_id: str,
         status: str,
         error: str | None = None,
+        *,
+        timeline_snapshot: dict[str, Any] | None = None,
+        terminal_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             run = self._require_run(run_id)
             if run["status"] in FINISHED_STATUSES:
                 return deepcopy(run)
+            events = self._events[run_id]
+            selected_result = terminal_result or select_terminal_result(
+                str(run["kind"]), events
+            )
+            if timeline_snapshot is None:
+                timeline_snapshot, terminal_event = build_terminal_snapshot(
+                    run,
+                    events,
+                    status,
+                    error,
+                    terminal_result=selected_result,
+                )
+            else:
+                revision = int(timeline_snapshot.get("revision") or 0)
+                terminal_event = {
+                    "type": "run_finished",
+                    "run_id": run_id,
+                    "conversation_id": run["conversation_id"],
+                    "kind": run["kind"],
+                    "target_node_id": run["target_node_id"],
+                    "status": str(status),
+                    "error": error,
+                    "event_index": revision - 1,
+                }
+                if selected_result:
+                    terminal_event["terminal_result"] = deepcopy(selected_result)
+            revision = int(timeline_snapshot.get("revision") or 0)
+            if revision <= 0:
+                raise ValueError("invalid run timeline snapshot revision")
             finished_at = time()
+            terminal_event["finished_at"] = finished_at
+            event = {
+                "id": revision,
+                "run_id": run_id,
+                "conversation_id": run["conversation_id"],
+                "event_index": revision - 1,
+                "event_type": "run_finished",
+                "payload": terminal_event,
+                "payload_inline": None,
+                "payload_blob_id": None,
+                "created_at": finished_at,
+            }
             run["status"] = str(status)
             run["finished_at"] = finished_at
             run["updated_at"] = finished_at
+            run["event_count"] = revision
             if error:
                 run["metadata"] = {**run["metadata"], "error": error}
-        self.append_event(
-            run_id,
-            {
-                "type": "run_finished",
-                "status": str(status),
-                "error": error,
-                "finished_at": finished_at,
-            },
-        )
-        return self.get_run(run_id) or {}
+            self._events[run_id] = [event]
+            self._timeline_snapshots[run_id] = deepcopy(timeline_snapshot)
+            return deepcopy(run)
+
+    def get_timeline_snapshot(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            self._require_run(run_id)
+            snapshot = self._timeline_snapshots.get(run_id)
+            return deepcopy(snapshot) if snapshot is not None else None
 
     def request_stop(self, run_id: str) -> bool:
         with self._lock:
@@ -366,11 +422,7 @@ class MemoryRunRepository:
                 return False
             run["status"] = "stopping"
             run["updated_at"] = time()
-        self.append_event(
-            run_id,
-            {"type": "run_stop_requested", "status": "stopping"},
-        )
-        return True
+            return True
 
     def update_status(self, run_id: str, status: str) -> dict[str, Any]:
         with self._lock:
@@ -402,6 +454,7 @@ class MemoryRunRepository:
         with self._lock:
             run = self._runs.pop(run_id, None)
             self._events.pop(run_id, None)
+            self._timeline_snapshots.pop(run_id, None)
             if run is not None and run.get("idempotency_key") is not None:
                 self._idempotency.pop(str(run["idempotency_key"]), None)
 

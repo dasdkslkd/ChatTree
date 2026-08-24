@@ -207,11 +207,11 @@ def test_replay_retries_terminalization_that_failed_after_bootstrap():
             self.fail_run_id: str | None = None
             self.failed = False
 
-        def finish_run(self, run_id, status, error=None):
+        def finish_run(self, run_id, status, error=None, **kwargs):
             if run_id == self.fail_run_id and not self.failed:
                 self.failed = True
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error)
+            return super().finish_run(run_id, status, error, **kwargs)
 
     async def scenario() -> None:
         repository = FailFirstFinishRepository()
@@ -250,10 +250,10 @@ def test_close_reports_bootstrap_terminalization_failure_after_request_is_gone()
             super().__init__()
             self.fail_run_id: str | None = None
 
-        def finish_run(self, run_id, status, error=None):
+        def finish_run(self, run_id, status, error=None, **kwargs):
             if run_id == self.fail_run_id:
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error)
+            return super().finish_run(run_id, status, error, **kwargs)
 
     async def scenario() -> None:
         repository = FailingFinishRepository()
@@ -280,7 +280,12 @@ def test_close_reports_bootstrap_terminalization_failure_after_request_is_gone()
         assert await coordinator.close(timeout=0.2) == (run_id,)
         assert repository.get_run(run_id)["status"] == RunStatus.RUNNING.value
         repository.fail_run_id = None
-        await manager.finish_run(run_id, RunStatus.INTERRUPTED)
+        terminal = manager.journal.read_events("conv-1", run_id)[-1]["payload"]
+        await manager.finish_run(
+            run_id,
+            terminal["status"],
+            terminal.get("error"),
+        )
         assert await registry.close() == ()
         await manager.close()
 

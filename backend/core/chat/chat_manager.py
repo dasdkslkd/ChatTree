@@ -3559,18 +3559,23 @@ class ChatManager:
         conversation_id: Optional[str],
         node_id: str,
         tool_call_id: Optional[str],
+        run_context: Optional[Dict[str, Any]] = None,
     ) -> Message:
         result = str(message.get("content") or "")
         raw_result = result
         tool_result_id = None
         if conversation_id:
+            run_kind = str((run_context or {}).get("run_kind") or "")
+            run_id = str((run_context or {}).get("run_id") or "") or None
+            persistence_node_id = None if run_kind == "subagent" else node_id
             persisted = persist_model_visible_tool_result(
                 self.chat_repository,
                 raw_result=result,
                 name=name,
                 conversation_id=conversation_id,
-                node_id=node_id,
+                node_id=persistence_node_id,
                 tool_call_id=tool_call_id,
+                run_id=run_id,
             )
             result = str(persisted["content"] or "")
             tool_result_id = persisted.get("tool_result_id")
@@ -3700,6 +3705,21 @@ class ChatManager:
         if chat_repository is not None:
             call_run_context["chat_repository"] = chat_repository
             call_run_context["persistence"] = chat_repository.persistence
+        run_kind = str(call_run_context.get("run_kind") or "")
+        run_id = str(call_run_context.get("run_id") or "") or None
+        if conversation_id and chat_repository is not None and run_kind == "subagent":
+            provider_call_id = str(tool_call.get("id") or "")
+            if provider_call_id:
+                chat_repository.add_tool_call(
+                    conversation_id,
+                    None,
+                    tool_call_id=provider_call_id,
+                    name=name,
+                    arguments=fn.get("arguments"),
+                    call_index=int(tool_call.get("call_index") or 0),
+                    status="running",
+                    run_id=run_id,
+                )
         loop = asyncio.get_running_loop()
         pending_observation_futures: list[Any] = []
 
@@ -3809,6 +3829,7 @@ class ChatManager:
                     conversation_id=conversation_id,
                     node_id=node_id,
                     tool_call_id=tool_call.get("id"),
+                    run_context=call_run_context,
                 )
             else:
                 if not self.tool_manager:
@@ -3835,6 +3856,7 @@ class ChatManager:
                     conversation_id=conversation_id,
                     node_id=node_id,
                     tool_call_id=tool_call.get("id"),
+                    run_context=call_run_context,
                 )
         except Exception as exc:
             profiler.record({

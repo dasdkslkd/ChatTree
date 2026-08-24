@@ -14,6 +14,7 @@ from backend.core.runs.idempotency import (
     RunReferenceConversationMismatchError,
     RunReferenceNotFoundError,
 )
+from backend.core.runs.timeline import build_terminal_snapshot, select_terminal_result
 
 from .blob_store import BlobStore
 from .content import INLINE_TEXT_LIMIT, StoredText
@@ -21,12 +22,6 @@ from .database import SQLitePersistence
 
 
 FINISHED_STATUSES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
-TERMINAL_RESULT_EVENT_TYPES = {
-    "command": {"command_exited", "command_stopped", "command_error"},
-    "subagent": {"subagent_result", "subagent_error"},
-    "workflow_step": {"subagent_result", "subagent_error"},
-    "workflow": {"workflow_result", "workflow_error", "workflow_cancelled"},
-}
 RUN_COLUMNS = """
 id,
 conversation_id,
@@ -552,6 +547,9 @@ class SQLiteRunRepository:
         run_id: str,
         status: str,
         error: str | None = None,
+        *,
+        timeline_snapshot: dict[str, Any] | None = None,
+        terminal_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         status_value = str(status)
         with self.persistence.connect() as conn:
@@ -565,35 +563,62 @@ class SQLiteRunRepository:
             if row["status"] in FINISHED_STATUSES:
                 return self._run_from_row(row)
 
-            terminal_result = {}
-            result_event_types = TERMINAL_RESULT_EVENT_TYPES.get(
-                str(row["kind"]),
-                set(),
-            )
-            if result_event_types:
-                placeholders = ",".join("?" for _ in result_event_types)
-                result_event_row = conn.execute(
-                    f"""
-                    SELECT payload_inline, payload_blob_id
-                    FROM run_events
-                    WHERE run_id = ?
-                      AND event_type IN ({placeholders})
-                    ORDER BY event_index DESC
-                    LIMIT 1
-                    """,
-                    (run_id, *sorted(result_event_types)),
-                ).fetchone()
-            else:
-                result_event_row = None
-            if result_event_row is not None:
-                payload_text = result_event_row["payload_inline"]
-                if payload_text is None and result_event_row["payload_blob_id"]:
+            run = self._run_from_row(row)
+            event_rows = conn.execute(
+                """
+                SELECT *
+                FROM run_events
+                WHERE run_id = ?
+                ORDER BY event_index
+                """,
+                (run_id,),
+            ).fetchall()
+            stored_events: list[dict[str, Any]] = []
+            for event_row in event_rows:
+                payload_text = event_row["payload_inline"]
+                if payload_text is None and event_row["payload_blob_id"]:
                     payload_text = BlobStore(self.persistence).get_text_in_connection(
                         conn,
-                        str(result_event_row["payload_blob_id"]),
+                        str(event_row["payload_blob_id"]),
                     )
-                terminal_result = self._load_json(payload_text) or {}
-            metadata = self._load_json(row["metadata_json"]) or {}
+                stored_events.append({
+                    "event_index": int(event_row["event_index"]),
+                    "payload": self._load_json(payload_text) or {},
+                })
+            selected_result = terminal_result or select_terminal_result(
+                str(run["kind"]),
+                stored_events,
+            )
+            if timeline_snapshot is None:
+                timeline_snapshot, terminal_event = build_terminal_snapshot(
+                    run,
+                    stored_events,
+                    status_value,
+                    error,
+                    terminal_result=selected_result,
+                )
+            else:
+                revision = int(timeline_snapshot.get("revision") or 0)
+                terminal_event = {
+                    "type": "run_finished",
+                    "run_id": run_id,
+                    "conversation_id": run["conversation_id"],
+                    "kind": run["kind"],
+                    "target_node_id": run["target_node_id"],
+                    "status": status_value,
+                    "error": error,
+                    "event_index": revision - 1,
+                }
+                if selected_result:
+                    terminal_event["terminal_result"] = selected_result
+
+            revision = int(timeline_snapshot.get("revision") or 0)
+            if revision <= 0 or str(timeline_snapshot.get("run_id") or "") != run_id:
+                raise ValueError("invalid run timeline snapshot")
+            if int(terminal_event["event_index"]) != revision - 1:
+                raise ValueError("terminal event must end the timeline snapshot")
+
+            metadata = dict(run["metadata"])
             if error:
                 metadata["error"] = error
             if self.task_repository is not None:
@@ -606,16 +631,68 @@ class SQLiteRunRepository:
                 )
                 if task_outcome is not None:
                     metadata["task_outcome"] = task_outcome
+
+            finished_at = time()
+            terminal_event["finished_at"] = finished_at
+            stored_snapshot = self._store_text_content(
+                conn,
+                self._json_field(timeline_snapshot) or "{}",
+            )
+            conn.execute(
+                """
+                INSERT INTO run_timeline_snapshots (
+                  run_id,
+                  conversation_id,
+                  revision,
+                  payload_inline,
+                  payload_blob_id,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                  revision = excluded.revision,
+                  payload_inline = excluded.payload_inline,
+                  payload_blob_id = excluded.payload_blob_id,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    run_id,
+                    run["conversation_id"],
+                    revision,
+                    stored_snapshot.inline,
+                    stored_snapshot.blob_id,
+                    finished_at,
+                    finished_at,
+                ),
+            )
+            conn.execute("DELETE FROM run_events WHERE run_id = ?", (run_id,))
+            self._insert_indexed_event_in_connection(
+                conn,
+                run_id,
+                row,
+                event_index=revision - 1,
+                payload=terminal_event,
+                created_at=finished_at,
+            )
             conn.execute(
                 """
                 UPDATE runs
                 SET status = ?,
                     metadata_json = ?,
-                    finished_at = strftime('%s', 'now'),
-                    updated_at = strftime('%s', 'now')
+                    event_count = ?,
+                    finished_at = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (status_value, self._json_field(metadata), run_id),
+                (
+                    status_value,
+                    self._json_field(metadata),
+                    revision,
+                    finished_at,
+                    finished_at,
+                    run_id,
+                ),
             )
             finished_row = conn.execute(
                 f"SELECT {RUN_COLUMNS} FROM runs WHERE id = ?",
@@ -623,30 +700,30 @@ class SQLiteRunRepository:
             ).fetchone()
             if finished_row is None:
                 raise KeyError(run_id)
-            finished = self._run_from_row(finished_row)
-            conn.execute("DELETE FROM run_events WHERE run_id = ?", (run_id,))
-            terminal_event = {
-                "type": "run_finished",
-                "run_id": run_id,
-                "conversation_id": finished["conversation_id"],
-                "kind": finished["kind"],
-                "target_node_id": finished["target_node_id"],
-                "status": status_value,
-                "error": error,
-                "finished_at": finished["finished_at"],
-            }
-            if terminal_result:
-                terminal_event["terminal_result"] = terminal_result
-            self._append_event_in_connection(conn, run_id, terminal_event)
-            current_row = conn.execute(
-                f"SELECT {RUN_COLUMNS} FROM runs WHERE id = ?",
-                (run_id,),
-            ).fetchone()
-            if current_row is None:
-                raise KeyError(run_id)
-            result = self._run_from_row(current_row)
+            result = self._run_from_row(finished_row)
         self.persistence.reclaim_blobs()
         return result
+
+    def get_timeline_snapshot(self, run_id: str) -> dict[str, Any] | None:
+        with self.persistence.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT payload_inline, payload_blob_id
+                FROM run_timeline_snapshots
+                WHERE run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            payload_text = row["payload_inline"]
+            if payload_text is None and row["payload_blob_id"]:
+                payload_text = BlobStore(self.persistence).get_text_in_connection(
+                    conn,
+                    str(row["payload_blob_id"]),
+                )
+        value = self._load_json(payload_text)
+        return value if isinstance(value, dict) else None
 
     def request_stop(self, run_id: str) -> bool:
         with self.persistence.connect() as conn:
@@ -666,14 +743,6 @@ class SQLiteRunRepository:
                 (run_id,),
             )
 
-        self.append_event(
-            run_id,
-            {
-                "type": "run_stop_requested",
-                "run_id": run_id,
-                "status": "stopping",
-            },
-        )
         return True
 
     def update_status(self, run_id: str, status: str) -> dict[str, Any]:

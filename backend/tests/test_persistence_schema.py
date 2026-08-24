@@ -18,6 +18,7 @@ REQUIRED_TABLES = {
     "tool_results",
     "runs",
     "run_events",
+    "run_timeline_snapshots",
     "plans",
     "active_tasks",
     "active_task_steps",

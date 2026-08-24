@@ -34,7 +34,7 @@ from backend.core.tools.memory import MemoryTool
 from backend.core.model.model_metadata import initialize_model_metadata
 from backend.core.config.config import Config, cfg
 from backend.core.agents import AgentMailbox, AgentRuntime, SubagentExecutor
-from backend.core.runs import ProducerRegistry, RunManager, RunStartCoordinator
+from backend.core.runs import ProducerRegistry, RunJournal, RunManager, RunStartCoordinator
 from backend.core.plans import PlanLedger
 from backend.core.persistence import (
     ChatRepository,
@@ -293,6 +293,7 @@ async def _initialize_server() -> None:
         config_manager.data,
         capability_registry,
     )
+    RunManager.recover_journal_events(run_repository, RunJournal())
     interrupted_run_ids = run_repository.mark_unfinished_as_interrupted()
     model_manager = ModelManager()
     chat_storage = ChatStorage(str(persistence.home / "conversations"))

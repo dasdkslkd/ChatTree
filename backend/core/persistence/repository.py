@@ -10,6 +10,7 @@ from .blob_store import BlobStore
 from .content import store_text_content
 from .database import SQLitePersistence
 from ..chat.tool_result_format import _strip_diff_snapshot
+from ..runs.timeline import persistent_tool_call_id
 
 
 _UNSET = object()
@@ -682,6 +683,12 @@ class ChatRepository:
         with self.persistence.connect() as conn:
             node_id = self._existing_id(conn, "nodes", conversation_id, node_id)
             run_id = self._existing_id(conn, "runs", conversation_id, run_id)
+            call_id = self._tool_call_id_for_run(
+                conn,
+                conversation_id,
+                call_id,
+                run_id,
+            )
             assistant_message_id = self._existing_id(
                 conn, "messages", conversation_id, assistant_message_id
             )
@@ -742,6 +749,41 @@ class ChatRepository:
             )
         return call_id
 
+    @staticmethod
+    def _tool_call_id_for_run(
+        conn: Any,
+        conversation_id: str,
+        tool_call_id: str,
+        run_id: str | None,
+    ) -> str:
+        if not run_id:
+            return tool_call_id
+        run = conn.execute(
+            "SELECT kind FROM runs WHERE conversation_id = ? AND id = ?",
+            (conversation_id, run_id),
+        ).fetchone()
+        return str(persistent_tool_call_id(
+            tool_call_id,
+            run_id=run_id,
+            run_kind=str(run["kind"] or "") if run is not None else None,
+        ) or tool_call_id)
+
+    def resolve_tool_call_id(
+        self,
+        conversation_id: str,
+        tool_call_id: str,
+        *,
+        run_id: str | None = None,
+    ) -> str:
+        with self.persistence.connect() as conn:
+            run_id = self._existing_id(conn, "runs", conversation_id, run_id)
+            return self._tool_call_id_for_run(
+                conn,
+                conversation_id,
+                tool_call_id,
+                run_id,
+            )
+
     def tool_call_exists(self, conversation_id: str, tool_call_id: str | None) -> bool:
         if not tool_call_id:
             return False
@@ -778,6 +820,13 @@ class ChatRepository:
         with self.persistence.connect() as conn:
             node_id = self._existing_id(conn, "nodes", conversation_id, node_id)
             run_id = self._existing_id(conn, "runs", conversation_id, run_id)
+            if tool_call_id:
+                tool_call_id = self._tool_call_id_for_run(
+                    conn,
+                    conversation_id,
+                    str(tool_call_id),
+                    run_id,
+                )
             conn.execute(
                 """
                 INSERT INTO tool_results (

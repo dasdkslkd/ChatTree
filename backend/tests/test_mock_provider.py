@@ -24,7 +24,10 @@ from mock_provider.scripts import (
 from mock_provider.server import create_app
 
 from backend.core.agents.runtime import AgentRuntime
+from backend.core.agents.subagent_executor import SubagentExecutor
 from backend.core.agents.types import AgentSource
+from backend.core.capabilities.registry import CapabilityRegistry
+from backend.core.capabilities.types import AgentDefinition
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.command_runtime import CommandExecutor
 from backend.core.config.config import DEFAULT_MODEL_TRANSPORT, cfg
@@ -33,12 +36,14 @@ from backend.core.model.model_manager import ModelManager
 from backend.core.model.providers.openai_compatible import OpenAICompatibleProvider
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
+from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.runs import RunKind, RunManager
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.tools.code.common import CodeToolConfig
 from backend.core.tools.code.run_command import RunCommandTool
 from backend.core.tools.tool_manager import ToolManager
+from backend.core.transcript import TranscriptAssembler
 
 
 # ── 场景引擎单测 ────────────────────────────────────────────────────────
@@ -128,11 +133,55 @@ def test_wait_agent_spawns_sleep_scenario_task():
     assert keyword == "test_wait_agent"
     spawn = segments[1]
     assert spawn.name == "agent"
-    import json
     payload = json.loads(spawn.arguments)
     assert payload["action"] == "spawn"
     # task 是 mock 可解析的关键字，而非自然语言
     assert payload["task"] == "test_sleep sleep=5"
+
+
+def test_child_timeline_has_deterministic_tool_rounds():
+    keyword, _params, segments = resolve_scenario(
+        [{
+            "role": "user",
+            "content": (
+                "test_child_timeline pause_before_tool=0.25 "
+                "pause_before_final=0.5"
+            ),
+        }],
+        {},
+    )
+    assert keyword == "test_child_timeline"
+    assert [type(segment).__name__ for segment in segments] == [
+        "Reasoning",
+        "Delay",
+        "ToolCall",
+        "Finish",
+    ]
+    assert segments[1].seconds == 0.25
+    assert segments[2].name == "read"
+    assert json.loads(segments[2].arguments) == {"path": "hello.txt"}
+
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                "test_child_timeline pause_before_tool=0.25 "
+                "pause_before_final=0.5"
+            ),
+        },
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "call_child"}]},
+        {"role": "tool", "content": "MOCK_FILE_SENTINEL_HELLO"},
+    ]
+    _keyword, params, final_segments = resolve_scenario(messages, {})
+    assert verify_segments(final_segments, messages, params) is None
+    assert [type(segment).__name__ for segment in final_segments] == [
+        "VerifyToolResult",
+        "Reasoning",
+        "Delay",
+        "Content",
+        "Finish",
+    ]
+    assert final_segments[2].seconds == 0.5
 
 
 def test_sleep_scenario_delay_placeholder():
@@ -663,6 +712,142 @@ def test_chat_manager_tool_result_verified(tmp_path, mock_config):
     content = _content_of(chunks)
     assert "test4 工具结果校验通过。" in content
     assert any("MOCK_FILE_SENTINEL_HELLO" in result for result in _tool_results_in(state))
+
+
+def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_config):
+    _base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path)
+    conversation = _create_conversation(manager, tmp_path, "mock child timeline")
+    conversation_id = conversation.metadata["id"]
+    anchor_node_id = conversation.current_node_id
+    manager.chat_repository.add_message(
+        conversation_id,
+        anchor_node_id,
+        role="user",
+        content="parent transcript sentinel",
+    )
+    manager.chat_repository.add_tool_call(
+        conversation_id,
+        anchor_node_id,
+        tool_call_id="call_0",
+        name="read",
+        arguments='{"path":"parent.txt"}',
+        status="complete",
+    )
+    manager.chat_repository.add_tool_result(
+        conversation_id,
+        anchor_node_id,
+        tool_call_id="call_0",
+        output='{"content":"parent tool result"}',
+    )
+    assembler = TranscriptAssembler(manager.chat_repository.persistence)
+    parent_before = assembler.snapshot(conversation_id, anchor_node_id)
+    run_manager = RunManager(
+        repository=SQLiteRunRepository(manager.chat_repository.persistence)
+    )
+    registry = CapabilityRegistry()
+    registry.add_agents([
+        AgentDefinition(
+            name="timeline-agent",
+            system_prompt="Execute the requested deterministic mock scenario.",
+            tools=["read"],
+            permission_mode="auto_approve",
+        )
+    ])
+    executor = SubagentExecutor(
+        chat_manager=manager,
+        run_manager=run_manager,
+        capability_registry=registry,
+    )
+
+    async def run_child():
+        run = await executor.start(
+            conversation_id=conversation_id,
+            agent_name="timeline-agent",
+            input_data="test_child_timeline",
+            parent_node_id=anchor_node_id,
+            provider_id="mock",
+            model_id="mock-model",
+            permission_mode="auto_approve",
+            workspace=conversation.metadata["workspace"],
+        )
+        producer = executor.producer_registry.task_for(run["run_id"])
+        assert producer is not None
+        await producer
+        return run["run_id"]
+
+    child_run_id = asyncio.run(run_child())
+    child_run = run_manager.get_run(child_run_id)
+    assert child_run is not None
+    assert child_run["status"] == "completed"
+    child_transcript = assembler.run_snapshot(
+        child_run,
+        run_manager.read_events(child_run_id, 0),
+    )
+    child_events = run_manager.read_events(child_run_id, 0)
+    event_types = [
+        event.get("event_type") or event.get("type") or event.get("status")
+        for event in child_events
+    ]
+    assert event_types[-1] == "run_finished"
+    assert event_types.index("reasoning") < event_types.index("tool_calls_committed")
+    assert event_types.index("tool_calls_committed") < event_types.index("tool_result")
+    assert event_types.index("tool_result") < event_types.index("run_finished")
+
+    process = next(
+        item for item in child_transcript["items"]
+        if item["type"] == "assistant_process"
+    )
+    assert [block["type"] for block in process["blocks"]] == [
+        "reasoning",
+        "tool_call",
+        "reasoning",
+    ]
+    assert "test_child_timeline 思考" in process["blocks"][0]["content"]
+    tool_blocks = [block for block in process["blocks"] if block["type"] == "tool_call"]
+    assert [block["tool_name"] for block in tool_blocks] == ["read"]
+    assert [block["status"] for block in tool_blocks] == ["complete"]
+    assert "MOCK_FILE_SENTINEL_HELLO" in tool_blocks[0]["result_preview"]
+    answer = next(
+        item for item in child_transcript["items"]
+        if item["type"] == "assistant_answer"
+    )
+    assert answer["content"] == "test_child_timeline 已验证工具结果并完成。"
+    assert child_transcript["scope"] == "run"
+    assert child_transcript["node_id"] is None
+
+    with manager.chat_repository.persistence.connect() as conn:
+        tool_calls = conn.execute(
+            "SELECT node_id, run_id, call_index FROM tool_calls WHERE run_id = ? ORDER BY call_index",
+            (child_run_id,),
+        ).fetchall()
+        tool_results = conn.execute(
+            "SELECT node_id, run_id FROM tool_results WHERE run_id = ? ORDER BY created_at, id",
+            (child_run_id,),
+        ).fetchall()
+        parent_tool_call = conn.execute(
+            "SELECT node_id, run_id FROM tool_calls WHERE id = 'call_0'",
+        ).fetchone()
+    assert [dict(row) for row in tool_calls] == [
+        {"node_id": None, "run_id": child_run_id, "call_index": 0},
+    ]
+    assert [dict(row) for row in tool_results] == [
+        {"node_id": None, "run_id": child_run_id},
+    ]
+    assert dict(parent_tool_call) == {"node_id": anchor_node_id, "run_id": None}
+    assert any("MOCK_FILE_SENTINEL_HELLO" in result for result in _tool_results_in(state))
+
+    parent_after = assembler.snapshot(conversation_id, anchor_node_id)
+    assert [item["id"] for item in parent_after["items"]] == [
+        item["id"] for item in parent_before["items"]
+    ]
+    assert [item["type"] for item in parent_after["items"]] == [
+        item["type"] for item in parent_before["items"]
+    ]
+    assert "MOCK_FILE_SENTINEL_HELLO" not in json.dumps(
+        parent_after["items"],
+        ensure_ascii=False,
+    )
 
 
 def test_chat_manager_tool_verify_default_without_file(tmp_path, mock_config):

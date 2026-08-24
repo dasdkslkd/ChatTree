@@ -141,34 +141,48 @@ def persist_model_visible_tool_result(
     raw_result: str,
     name: str,
     conversation_id: str,
-    node_id: str,
+    node_id: Optional[str],
     tool_call_id: Optional[str],
+    run_id: Optional[str] = None,
 ) -> Dict[str, Optional[str]]:
     if chat_repository is None:
         return {"content": raw_result, "tool_result_id": None}
 
-    if tool_call_id and not chat_repository.tool_call_exists(conversation_id, tool_call_id):
-        chat_repository.add_tool_call(
-            conversation_id,
-            node_id,
-            tool_call_id=tool_call_id,
-            name=name,
-            arguments=None,
-            status="running",
-        )
+    resolver = getattr(chat_repository, "resolve_tool_call_id", None)
+    persistence_tool_call_id = (
+        resolver(conversation_id, tool_call_id, run_id=run_id)
+        if tool_call_id and run_id is not None and callable(resolver)
+        else tool_call_id
+    )
+    if persistence_tool_call_id and not chat_repository.tool_call_exists(
+        conversation_id,
+        persistence_tool_call_id,
+    ):
+        call_kwargs: Dict[str, Any] = {
+            "tool_call_id": persistence_tool_call_id,
+            "name": name,
+            "arguments": None,
+            "status": "running",
+        }
+        if run_id is not None:
+            call_kwargs["run_id"] = run_id
+        chat_repository.add_tool_call(conversation_id, node_id, **call_kwargs)
     metadata: Dict[str, Any] = {"tool_name": name}
     content = raw_result
     diff_before = _extract_diff_snapshot(raw_result)
     if diff_before is not None:
         metadata["diff_before"] = diff_before
         content = _strip_diff_snapshot(raw_result)
-    tool_result_id = chat_repository.add_tool_result(
-        conversation_id=conversation_id,
-        node_id=node_id,
-        tool_call_id=tool_call_id,
-        output=content,
-        metadata=metadata,
-    )
+    result_kwargs: Dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "node_id": node_id,
+        "tool_call_id": persistence_tool_call_id,
+        "output": content,
+        "metadata": metadata,
+    }
+    if run_id is not None:
+        result_kwargs["run_id"] = run_id
+    tool_result_id = chat_repository.add_tool_result(**result_kwargs)
     return {
         "content": format_persisted_tool_result(
             raw_result=content,
@@ -184,8 +198,9 @@ def build_model_visible_tool_result(
     raw_result: str,
     name: str,
     conversation_id: str,
-    node_id: str,
+    node_id: Optional[str],
     tool_call_id: Optional[str],
+    run_id: Optional[str] = None,
 ) -> str:
     return str(
         persist_model_visible_tool_result(
@@ -195,6 +210,7 @@ def build_model_visible_tool_result(
             conversation_id=conversation_id,
             node_id=node_id,
             tool_call_id=tool_call_id,
+            run_id=run_id,
         )["content"]
     )
 

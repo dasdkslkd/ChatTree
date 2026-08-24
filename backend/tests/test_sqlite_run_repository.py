@@ -561,7 +561,18 @@ def test_run_repository_stores_large_payloads_as_blobs(tmp_path):
             "SELECT COUNT(*) FROM run_events WHERE run_id = ?",
             (run_id,),
         ).fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 0
+        snapshot_row = conn.execute(
+            "SELECT revision, payload_inline, payload_blob_id "
+            "FROM run_timeline_snapshots WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        assert snapshot_row["revision"] == runs.get_run(run_id)["event_count"]
+        assert snapshot_row["payload_inline"] is None
+        assert snapshot_row["payload_blob_id"]
+        assert conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 1
+    snapshot = runs.get_timeline_snapshot(run_id)
+    assert snapshot is not None
+    assert snapshot["state"]["answer"] == content
     assert "terminal_result" not in runs.read_events(run_id)[0]["payload"]
 
 
@@ -629,12 +640,161 @@ def test_run_repository_finish_and_stop_update_status(tmp_path):
 
     assert runs.request_stop(run_id) is True
     stopping = runs.get_run(run_id)
+    assert runs.read_events(run_id) == []
     finished = runs.finish_run(run_id, "cancelled", error="user stop")
 
     assert stopping["status"] == "stopping"
     assert finished["status"] == "cancelled"
     assert finished["metadata"]["error"] == "user stop"
     assert runs.request_stop(run_id) is False
+
+
+def test_run_manager_keeps_journal_when_snapshot_transaction_fails(tmp_path):
+    class FailingSnapshotRepository(SQLiteRunRepository):
+        def _store_text_content(self, conn, text, **kwargs):
+            raise sqlite3.OperationalError("snapshot write failed")
+
+    async def scenario():
+        persistence, _chat, _runs, conv_id, node_id = _repositories(tmp_path)
+        runs = FailingSnapshotRepository(persistence)
+        manager = RunManager(repository=runs, journal=RunJournal(tmp_path))
+        record = await manager.create_run(
+            conversation_id=conv_id,
+            kind="chat",
+            target_node_id=node_id,
+        )
+        await manager.append_event(
+            record.run_id,
+            {"status": "content", "content": "durable in journal"},
+        )
+
+        with pytest.raises(sqlite3.OperationalError, match="snapshot write failed"):
+            await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+        with pytest.raises(sqlite3.OperationalError, match="snapshot write failed"):
+            await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+
+        assert runs.get_run(record.run_id)["status"] == "running"
+        assert runs.get_timeline_snapshot(record.run_id) is None
+        assert runs.read_events(record.run_id) == []
+        journal_events = manager.journal.read_events(conv_id, record.run_id)
+        assert any(
+            event["payload"].get("content") == "durable in journal"
+            for event in journal_events
+        )
+        assert journal_events[-1]["payload"]["type"] == "run_finished"
+        assert sum(
+            event["payload"].get("type") == "run_finished"
+            for event in journal_events
+        ) == 1
+
+        recovered = SQLiteRunRepository(persistence)
+        RunManager.recover_journal_events(recovered, manager.journal)
+        restored_run = recovered.get_run(record.run_id)
+        restored_snapshot = recovered.get_timeline_snapshot(record.run_id)
+        assert restored_run["status"] == "completed"
+        assert restored_snapshot["state"]["answer"] == "durable in journal"
+        assert manager.journal.list_run_files() == []
+
+    asyncio.run(scenario())
+
+
+def test_run_manager_stop_request_stays_in_live_journal(tmp_path):
+    async def scenario():
+        _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
+        manager = RunManager(repository=runs, journal=RunJournal(tmp_path))
+        record = await manager.create_run(
+            conversation_id=conv_id,
+            kind="chat",
+            target_node_id=node_id,
+        )
+
+        assert await manager.request_stop(record.run_id) is True
+
+        assert runs.get_run(record.run_id)["status"] == "stopping"
+        assert runs.read_events(record.run_id) == []
+        assert manager.read_events(record.run_id)[-1]["type"] == (
+            "run_stop_requested"
+        )
+        assert manager.journal.read_events(conv_id, record.run_id)[-1][
+            "payload"
+        ]["type"] == "run_stop_requested"
+
+    asyncio.run(scenario())
+
+
+def test_stop_reserves_event_before_interleaved_finish(tmp_path):
+    async def scenario():
+        _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
+        manager = RunManager(repository=runs, journal=RunJournal(tmp_path))
+        record = await manager.create_run(
+            conversation_id=conv_id,
+            kind="chat",
+            target_node_id=node_id,
+        )
+        finish_tasks = []
+        append_locked = manager._append_events_locked
+
+        def schedule_finish_after_reservation(current, payloads):
+            result = append_locked(current, payloads)
+            if payloads[0].get("type") == "run_stop_requested":
+                assert manager._lock.locked()
+                finish_tasks.append(asyncio.create_task(
+                    manager.finish_run(record.run_id, RunStatus.CANCELLED)
+                ))
+            return result
+
+        manager._append_events_locked = schedule_finish_after_reservation
+
+        assert await manager.request_stop(record.run_id) is True
+        await finish_tasks[0]
+
+        events = manager.read_events(record.run_id)
+        assert [event["event_index"] for event in events] == list(range(len(events)))
+        assert events[-2]["type"] == "run_stop_requested"
+        assert events[-1]["type"] == "run_finished"
+        assert manager.get_run(record.run_id)["event_count"] == len(events)
+        assert manager.journal.list_run_files() == []
+
+    asyncio.run(scenario())
+
+
+def test_live_append_writes_journal_before_interleaved_finish(tmp_path):
+    async def scenario():
+        _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
+        manager = RunManager(repository=runs, journal=RunJournal(tmp_path))
+        record = await manager.create_run(
+            conversation_id=conv_id,
+            kind="chat",
+            target_node_id=node_id,
+        )
+        finish_tasks = []
+        append_locked = manager._append_events_locked
+
+        def schedule_finish_after_allocation(current, payloads):
+            result = append_locked(current, payloads)
+            if payloads[0].get("content") == "race-content":
+                assert manager._lock.locked()
+                finish_tasks.append(asyncio.create_task(
+                    manager.finish_run(record.run_id, RunStatus.COMPLETED)
+                ))
+            return result
+
+        manager._append_events_locked = schedule_finish_after_allocation
+
+        await manager.append_event(
+            record.run_id,
+            {"status": "content", "content": "race-content"},
+        )
+        await finish_tasks[0]
+
+        events = manager.read_events(record.run_id)
+        assert [event["event_index"] for event in events] == list(range(len(events)))
+        assert events[-2]["content"] == "race-content"
+        assert events[-1]["type"] == "run_finished"
+        assert manager.get_run(record.run_id)["event_count"] == len(events)
+        assert manager.journal.list_run_files() == []
+
+    asyncio.run(scenario())
 
 
 def test_run_manager_uses_optional_repository_backend(tmp_path):
@@ -739,7 +899,7 @@ def test_run_manager_publishes_events_before_background_flush(tmp_path):
         ]
         assert runs.read_events(record.run_id) == []
 
-        # finish 时一次性落库，SQLite 只剩终态事件，JSONL 被删除。
+        # finish 时物化 snapshot，SQLite 只剩终态事件，JSONL 被删除。
         await manager.finish_run(record.run_id, RunStatus.COMPLETED)
         stored_events = runs.read_events(record.run_id)
         assert [event["payload"].get("type") for event in stored_events] == [
@@ -767,6 +927,10 @@ def test_run_manager_flushes_pending_events_before_finish(tmp_path):
         finished = await manager.finish_run(record.run_id, RunStatus.COMPLETED)
 
         stored_events = runs.read_events(record.run_id)
+        snapshot = runs.get_timeline_snapshot(record.run_id)
+        assert snapshot is not None
+        assert snapshot["revision"] == finished.event_count
+        assert stored_events[0]["event_index"] == snapshot["revision"] - 1
         assert finished.status == RunStatus.COMPLETED
         assert [event["event_index"] for event in stored_events] == [3]
         assert [event["payload"].get("type") for event in stored_events] == [

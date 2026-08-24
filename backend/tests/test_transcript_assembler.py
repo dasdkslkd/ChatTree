@@ -2080,7 +2080,7 @@ def test_snapshot_assembles_plan_approval_from_exit_plan_mode_tool(tmp_path):
     assert approval["plan"] == "1. 改后端\n2. 跑测试"
 
 
-def test_snapshot_assembles_task_notification_from_canonical_table(tmp_path):
+def test_snapshot_assembles_bound_task_notification_from_canonical_table(tmp_path):
     persistence, repository = _repo(tmp_path)
     conversation_id, node_id = _conversation(repository)
     run_id = SQLiteRunRepository(persistence).create_run(
@@ -2100,19 +2100,21 @@ def test_snapshot_assembles_task_notification_from_canonical_table(tmp_path):
               status,
               summary,
               content,
+              delivery_node_id,
               created_at,
               updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'), strftime('%s', 'now'))
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'), strftime('%s', 'now'))
             """,
             (
                 "notification-1",
                 conversation_id,
                 run_id,
                 "workflow",
-                "unbound",
+                "bound",
                 "工作流完成",
                 "产物已生成",
+                node_id,
             ),
         )
 
@@ -2125,6 +2127,132 @@ def test_snapshot_assembles_task_notification_from_canonical_table(tmp_path):
     assert notification["source_run_kind"] == "workflow"
     assert notification["summary"] == "工作流完成"
     assert notification["content"] == "产物已生成"
+
+
+def test_snapshot_omits_unbound_task_notification(tmp_path):
+    persistence, repository = _repo(tmp_path)
+    conversation_id, node_id = _conversation(repository)
+    run_id = SQLiteRunRepository(persistence).create_run(
+        conversation_id,
+        kind="subagent",
+        anchor_node_id=node_id,
+        summary="background agent",
+    )
+    with persistence.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO task_notifications (
+              id,
+              conversation_id,
+              source_run_id,
+              source_run_kind,
+              status,
+              summary,
+              content,
+              created_at,
+              updated_at
+            )
+            VALUES (?, ?, ?, ?, 'unbound', ?, ?, strftime('%s', 'now'), strftime('%s', 'now'))
+            """,
+            (
+                "notification-unbound",
+                conversation_id,
+                run_id,
+                "subagent",
+                "agent finished",
+                "result",
+            ),
+        )
+
+    snapshot = _snapshot(persistence, conversation_id, node_id)
+
+    assert all(item["type"] != "task_notification" for item in snapshot["items"])
+
+
+def test_unbound_child_notification_does_not_shift_parent_process_patch(tmp_path):
+    persistence, repository = _repo(tmp_path)
+    conversation_id, root_id = _conversation(repository)
+    node_id = repository.create_node(
+        conversation_id,
+        parent_id=root_id,
+        child_order=0,
+    )
+    repository.add_message(conversation_id, node_id, "user", "test_wait_agent")
+    run_repository = SQLiteRunRepository(persistence)
+    parent_run_id = run_repository.create_run(
+        conversation_id,
+        kind="chat",
+        anchor_node_id=root_id,
+        target_node_id=node_id,
+        summary="test_wait_agent",
+    )
+    session = TranscriptAssembler(persistence).patch_session(parent_run_id)
+    first = session.feed({
+        "status": "content",
+        "conversation_id": conversation_id,
+        "node_id": node_id,
+        "run_id": parent_run_id,
+        "reasoning": "spawn and wait",
+    })
+    first_process = next(
+        operation
+        for operation in first["operations"]
+        if operation["op"] == "upsert"
+        and operation["item"]["type"] == "assistant_process"
+    )
+    assert first_process["index"] == 1
+
+    child_run_id = run_repository.create_run(
+        conversation_id,
+        kind="subagent",
+        created_by_run_id=parent_run_id,
+        anchor_node_id=root_id,
+        summary="slow child",
+    )
+    with persistence.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO task_notifications (
+              id,
+              conversation_id,
+              source_run_id,
+              source_run_kind,
+              status,
+              summary,
+              content,
+              created_at,
+              updated_at
+            )
+            VALUES (?, ?, ?, 'subagent', 'unbound', ?, ?, strftime('%s', 'now'), strftime('%s', 'now'))
+            """,
+            (
+                "notification-child",
+                conversation_id,
+                child_run_id,
+                "child finished",
+                "result",
+            ),
+        )
+
+    second = session.feed({
+        "status": "content",
+        "conversation_id": conversation_id,
+        "node_id": node_id,
+        "run_id": parent_run_id,
+        "content": "continue after wait",
+    })
+    second_process = next(
+        operation
+        for operation in second["operations"]
+        if operation["op"] == "upsert"
+        and operation["item"]["type"] == "assistant_process"
+    )
+
+    assert second_process["index"] == first_process["index"]
+    assert all(
+        operation.get("item", {}).get("type") != "task_notification"
+        for operation in second["operations"]
+    )
 
 
 def test_patch_on_child_node_after_error_keeps_user_message_at_branch_index(tmp_path):
@@ -2403,3 +2531,179 @@ def test_patch_reports_live_duration_for_running_process(tmp_path):
     )
     assert process["duration_ms"] is not None
     assert process["duration_ms"] >= 4000
+
+
+def test_run_transcript_approval_keeps_provider_id_and_run_scoped_storage_id(tmp_path):
+    persistence, repository = _repo(tmp_path)
+    conversation_id, node_id = _conversation(repository)
+    run_repository = SQLiteRunRepository(persistence)
+    run_id = run_repository.create_run(
+        conversation_id,
+        kind="subagent",
+        anchor_node_id=node_id,
+        summary="approval",
+    )
+    run = run_repository.get_run(run_id)
+    session = TranscriptAssembler(persistence).run_patch_session(run)
+    session.feed({
+        "event_index": 0,
+        "status": "content",
+        "event_type": "tool_calls_committed",
+        "tool_calls": [{
+            "id": "provider-call",
+            "function": {"name": "write", "arguments": '{"path":"out.txt"}'},
+        }],
+    })
+
+    waiting_patch = session.feed({
+        "event_index": 1,
+        "status": "waiting_approval",
+        "event_type": "tool_approval_request",
+        "approval": {
+            "tool_call_id": "provider-call",
+            "tool_name": "write",
+            "arguments_preview": '{"path":"out.txt"}',
+        },
+    })
+    waiting = next(
+        operation["item"]
+        for operation in waiting_patch["operations"]
+        if operation["op"] == "upsert" and operation["item"]["type"] == "tool_approval"
+    )
+    assert waiting["id"] == f"tool-approval:{run_id}:provider-call"
+    assert waiting["tool_call_id"] == "provider-call"
+    assert waiting["node_id"] == node_id
+    assert waiting["run_id"] == run_id
+    assert waiting["status"] == "awaiting_approval"
+
+    approved_patch = session.feed({
+        "event_index": 2,
+        "status": "running",
+        "event_type": "tool_approval_result",
+        "approval": {
+            "tool_call_id": "provider-call",
+            "tool_name": "write",
+            "status": "approved",
+        },
+    })
+    approved = next(
+        operation["item"]
+        for operation in approved_patch["operations"]
+        if operation["op"] == "upsert" and operation["item"]["type"] == "tool_approval"
+    )
+    assert approved["tool_call_id"] == "provider-call"
+    assert approved["status"] == "approved"
+
+
+def test_live_run_projection_omits_housekeeping_tool_entries(tmp_path):
+    persistence, repository = _repo(tmp_path)
+    conversation_id, node_id = _conversation(repository)
+    run_repository = SQLiteRunRepository(persistence)
+    run_id = run_repository.create_run(
+        conversation_id,
+        kind="subagent",
+        anchor_node_id=node_id,
+    )
+    run = run_repository.get_run(run_id)
+    session = TranscriptAssembler(persistence).run_patch_session(run)
+
+    patch = session.feed({
+        "event_index": 0,
+        "status": "content",
+        "event_type": "tool_calls_committed",
+        "tool_calls": [{
+            "id": "provider-memory",
+            "function": {"name": "memory", "arguments": "{}"},
+        }],
+    })
+
+    process_items = [
+        operation["item"]
+        for operation in patch["operations"]
+        if operation["op"] == "upsert"
+        and operation["item"]["type"] == "assistant_process"
+    ]
+    assert all(
+        block["type"] != "tool_call"
+        for item in process_items
+        for block in item["blocks"]
+    )
+
+
+def test_run_transcript_reducer_does_not_reload_storage_for_text_chunks(tmp_path, monkeypatch):
+    persistence, repository = _repo(tmp_path)
+    conversation_id, node_id = _conversation(repository)
+    run_repository = SQLiteRunRepository(persistence)
+    run_id = run_repository.create_run(
+        conversation_id,
+        kind="subagent",
+        anchor_node_id=node_id,
+        summary="long stream",
+    )
+    assembler = TranscriptAssembler(persistence)
+    session = assembler.run_patch_session(run_repository.get_run(run_id))
+    storage_reads = 0
+    original = assembler._load_run_tool_data
+
+    def counted(run):
+        nonlocal storage_reads
+        storage_reads += 1
+        return original(run)
+
+    monkeypatch.setattr(assembler, "_load_run_tool_data", counted)
+    for event_index in range(200):
+        session.feed({
+            "event_index": event_index,
+            "status": "content",
+            "content": "x",
+        })
+
+    state = session.reducer.snapshot()
+    assert storage_reads == 0
+    assert session.revision == 200
+    assert len(state["entries"]) == 1
+    assert state["entries"][0]["block"]["content"] == "x" * 200
+
+
+def test_run_transcript_projects_failed_and_stopped_terminal_states(tmp_path):
+    persistence, repository = _repo(tmp_path)
+    conversation_id, node_id = _conversation(repository)
+    run_repository = SQLiteRunRepository(persistence)
+    assembler = TranscriptAssembler(persistence)
+
+    for terminal_status, expected_status in (("failed", "error"), ("stopped", "stopped")):
+        run_id = run_repository.create_run(
+            conversation_id,
+            kind="subagent",
+            anchor_node_id=node_id,
+            summary=terminal_status,
+        )
+        run = run_repository.get_run(run_id)
+        session = assembler.run_patch_session(run)
+        session.feed({
+            "event_index": 0,
+            "status": "content",
+            "event_type": "reasoning",
+            "content": "working",
+        })
+        terminal_run = {
+            **run,
+            "status": terminal_status,
+            "event_count": 2,
+            "metadata": {"error": "mock failure"} if terminal_status == "failed" else {},
+        }
+        patch = session.feed({
+            "event_index": 1,
+            "type": "run_finished",
+            "status": terminal_status,
+            "error": "mock failure" if terminal_status == "failed" else None,
+        }, run=terminal_run)
+        items = [
+            operation["item"]
+            for operation in patch["operations"]
+            if operation["op"] == "upsert"
+        ]
+        process = next(item for item in items if item["type"] == "assistant_process")
+        status = next(item for item in items if item["type"] == "run_status")
+        assert process["status"] == expected_status
+        assert status["status"] == expected_status

@@ -652,10 +652,10 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 super().__init__()
                 self.fail_run_id = None
 
-            def finish_run(self, run_id, status, error=None):
+            def finish_run(self, run_id, status, error=None, **kwargs):
                 if run_id == self.fail_run_id:
                     raise OSError("finish persistence unavailable")
-                return super().finish_run(run_id, status, error)
+                return super().finish_run(run_id, status, error, **kwargs)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             repository = FailingFinishRepository()
@@ -690,7 +690,14 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 RunStatus.STOPPING.value,
             )
             repository.fail_run_id = None
-            await run_manager.finish_run(run_id, RunStatus.INTERRUPTED)
+            terminal = run_manager.journal.read_events("conv_1", run_id)[-1][
+                "payload"
+            ]
+            await run_manager.finish_run(
+                run_id,
+                terminal["status"],
+                terminal.get("error"),
+            )
             await run_manager.close()
 
     async def test_close_remembers_terminal_failure_after_command_task_is_gone(self):
@@ -699,10 +706,10 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 super().__init__()
                 self.fail_run_id = None
 
-            def finish_run(self, run_id, status, error=None):
+            def finish_run(self, run_id, status, error=None, **kwargs):
                 if run_id == self.fail_run_id:
                     raise OSError("finish persistence unavailable")
-                return super().finish_run(run_id, status, error)
+                return super().finish_run(run_id, status, error, **kwargs)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             repository = FailingFinishRepository()
@@ -727,7 +734,14 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 (run_id,),
             )
             repository.fail_run_id = None
-            await run_manager.finish_run(run_id, RunStatus.INTERRUPTED)
+            terminal = run_manager.journal.read_events("conv_1", run_id)[-1][
+                "payload"
+            ]
+            await run_manager.finish_run(
+                run_id,
+                terminal["status"],
+                terminal.get("error"),
+            )
             await run_manager.close()
 
     async def test_model_started_background_command_is_not_stopped_with_creator_stream(self):

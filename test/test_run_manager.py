@@ -25,11 +25,7 @@ def test_run_manager_allows_multiple_runs_and_replays_events(tmp_path):
 
         await manager.finish_run(first.run_id, RunStatus.COMPLETED)
         assert {item["run_id"] for item in manager.list_active("conv")} == {second.run_id}
-        journal_payloads = [
-            event["payload"]
-            for event in manager.journal.read_events("conv", first.run_id)
-        ]
-        assert any(payload.get("content") == "hello" for payload in journal_payloads)
+        assert manager.journal.read_events("conv", first.run_id) == []
 
     asyncio.run(run())
 
@@ -112,6 +108,36 @@ def test_run_journal_stores_events_under_conversation_runs_dir(tmp_path):
         assert payloads[-1]["event_type"] == "workflow_result"
 
     asyncio.run(run())
+
+
+def test_run_journal_rejects_conflicting_terminal_retry(tmp_path):
+    journal = RunJournal(tmp_path)
+    terminal = {
+        "run_id": "run-terminal",
+        "event_index": 0,
+        "payload": {
+            "type": "run_finished",
+            "status": "completed",
+            "error": None,
+            "terminal_result": {"result": "ok"},
+        },
+        "created_at": 1.0,
+    }
+    journal.append_terminal_event("conv", "run-terminal", terminal)
+    journal.append_terminal_event(
+        "conv",
+        "run-terminal",
+        {**terminal, "created_at": 2.0},
+    )
+
+    conflicting = {
+        **terminal,
+        "payload": {**terminal["payload"], "status": "failed"},
+    }
+    with pytest.raises(ValueError, match="conflicting terminal"):
+        journal.append_terminal_event("conv", "run-terminal", conflicting)
+
+    assert len(journal.read_events("conv", "run-terminal")) == 1
 
 
 def test_run_manager_wait_for_terminal_result_returns_terminal_result(tmp_path):

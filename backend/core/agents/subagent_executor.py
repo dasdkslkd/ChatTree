@@ -565,6 +565,7 @@ class SubagentExecutor:
             total_content = ""
             total_reasoning = ""
             tool_round = 0
+            tool_call_sequence = 0
             model_turn = 0
             while True:
                 if model_turn >= max_turns:
@@ -653,6 +654,17 @@ class SubagentExecutor:
                     raise RuntimeError(
                         "continuation_invalid: subagent 适配器未封存工具续接状态"
                     )
+                for call in round_tool_calls:
+                    call["call_index"] = tool_call_sequence
+                    tool_call_sequence += 1
+                await self.run_manager.append_event(run_id, {
+                    "status": "content",
+                    "event_type": "tool_calls_committed",
+                    "content": None,
+                    "agent_name": agent_name,
+                    "tool_calls": round_tool_calls,
+                    "tool_round": tool_round,
+                })
                 messages.append({
                     "role": "assistant",
                     "content": round_content,

@@ -182,6 +182,22 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Finish("stop"),
         ],
     },
+    # subagent timeline：占位延迟提供稳定的工具前/最终回答前暂停点。
+    "test_child_timeline": {
+        0: [
+            Reasoning("test_child_timeline 思考：先读取 hello.txt。"),
+            Delay("{pause_before_tool}"),
+            ToolCall("read", '{"path": "hello.txt"}'),
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult("MOCK_FILE_SENTINEL_HELLO"),
+            Reasoning("test_child_timeline 思考：已验证工具结果。"),
+            Delay("{pause_before_final}"),
+            Content("test_child_timeline 已验证工具结果并完成。"),
+            Finish("stop"),
+        ],
+    },
     # 回显收到的系统提示词与全部上下文：内容由 server 端用实际请求 messages 填充。
     "test_echo_context": {
         0: [Content(""), Finish("stop")],

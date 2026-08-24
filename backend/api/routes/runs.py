@@ -36,6 +36,36 @@ def _format_sse_data(payload: Dict[str, Any] | str) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+async def _subscribed_run_events(
+    run_manager: RunManager,
+    run_id: str,
+    from_event: int,
+):
+    subscription = run_manager.subscribe(run_id, from_event)
+    heartbeat_seconds = float(cfg.data["model_transport"]["sse_heartbeat_seconds"])
+    pending: asyncio.Task | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.create_task(anext(subscription))
+            done, _ = await asyncio.wait({pending}, timeout=heartbeat_seconds)
+            if not done:
+                yield None
+                continue
+            try:
+                yield pending.result()
+            except StopAsyncIteration:
+                break
+            finally:
+                pending = None
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with suppress(asyncio.CancelledError):
+                await pending
+        await subscription.aclose()
+
+
 def _public_run_payload(run: Dict[str, Any], command_executor: Any = None) -> Dict[str, Any]:
     item = public_run_dict(run)
     metadata = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
@@ -93,38 +123,19 @@ async def _subscribe_sse(
             if int(payload.get("event_index") or 0) >= max(0, int(from_event or 0)):
                 break
             patch_session.feed(payload, emit=False)
-    heartbeat_seconds = float(cfg.data["model_transport"]["sse_heartbeat_seconds"])
     with profiler.span("sse.subscribe", run_id=run_id, from_event=from_event, route="runs"):
-        subscription = run_manager.subscribe(run_id, from_event)
-        pending: asyncio.Task | None = None
-        try:
-            while True:
-                if pending is None:
-                    pending = asyncio.create_task(anext(subscription))
-                done, _ = await asyncio.wait({pending}, timeout=heartbeat_seconds)
-                if not done:
-                    yield ": keepalive\n\n"
-                    continue
-                try:
-                    payload = pending.result()
-                except StopAsyncIteration:
-                    break
-                finally:
-                    pending = None
-                if first_event:
-                    profiler.mark("sse.first_event", run_id=run_id, route="runs")
-                    first_event = False
-                patch = patch_session.feed(payload)
-                if patch is None:
-                    continue
-                emitted += 1
-                yield _format_sse_data(patch)
-        finally:
-            if pending is not None and not pending.done():
-                pending.cancel()
-                with suppress(asyncio.CancelledError):
-                    await pending
-            await subscription.aclose()
+        async for payload in _subscribed_run_events(run_manager, run_id, from_event):
+            if payload is None:
+                yield ": keepalive\n\n"
+                continue
+            if first_event:
+                profiler.mark("sse.first_event", run_id=run_id, route="runs")
+                first_event = False
+            patch = patch_session.feed(payload)
+            if patch is None:
+                continue
+            emitted += 1
+            yield _format_sse_data(patch)
     if first_event:
         run = run_manager.get_run(run_id)
         if run and run.get("status") in finished_status_values:
@@ -135,6 +146,46 @@ async def _subscribe_sse(
                 emitted += 1
                 yield _format_sse_data(patch)
     profiler.mark("sse.done", run_id=run_id, route="runs", emitted_events=emitted)
+    yield _format_sse_data("[DONE]")
+
+
+async def _subscribe_run_transcript_sse(
+    run_manager: RunManager,
+    transcript_assembler: TranscriptAssembler,
+    run_id: str,
+    from_revision: int,
+):
+    run = run_manager.get_run(run_id)
+    if run is None:
+        return
+    history = run_manager.read_events(run_id, 0)
+    session = transcript_assembler.run_patch_session(run, from_revision)
+    session.prime([
+        event
+        for event in history
+        if int(event.get("event_index") or 0) < from_revision
+    ])
+    finished_status_values = {status.value for status in FINISHED_RUN_STATUSES}
+
+    def render(payload: dict[str, Any]) -> str:
+        latest = run_manager.get_run(run_id) or run
+        if payload.get("type") == "run_finished" and payload.get("status"):
+            latest = {**latest, "status": payload["status"]}
+        return _format_sse_data(session.feed(payload, run=latest))
+
+    if run.get("status") in finished_status_values:
+        for payload in history:
+            if int(payload.get("event_index") or 0) < from_revision:
+                continue
+            yield render(payload)
+        yield _format_sse_data("[DONE]")
+        return
+
+    async for payload in _subscribed_run_events(run_manager, run_id, from_revision):
+        if payload is None:
+            yield ": keepalive\n\n"
+            continue
+        yield render(payload)
     yield _format_sse_data("[DONE]")
 
 
@@ -174,6 +225,55 @@ async def get_run(
     if not run:
         raise HTTPException(status_code=404, detail="运行不存在")
     return _public_run_payload(run, command_executor)
+
+
+@router.get("/runs/{run_id}/transcript")
+async def get_run_transcript(
+    run_id: str,
+    run_manager: RunManager = Depends(get_run_manager),
+    transcript_assembler: TranscriptAssembler = Depends(get_transcript_assembler),
+):
+    run = run_manager.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="运行不存在")
+    if run.get("kind") != "subagent":
+        raise HTTPException(status_code=400, detail="当前仅支持 subagent transcript")
+    return transcript_assembler.run_snapshot(
+        run,
+        run_manager.read_events(run_id, 0),
+    )
+
+
+@router.get("/runs/{run_id}/transcript/events")
+async def stream_run_transcript_events(
+    run_id: str,
+    from_revision: int = 0,
+    run_manager: RunManager = Depends(get_run_manager),
+    transcript_assembler: TranscriptAssembler = Depends(get_transcript_assembler),
+):
+    run = run_manager.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="运行不存在")
+    if run.get("kind") != "subagent":
+        raise HTTPException(status_code=400, detail="当前仅支持 subagent transcript")
+    revision = max(0, int(from_revision or 0))
+    event_count = int(run.get("event_count") or 0)
+    if revision > event_count:
+        raise HTTPException(status_code=409, detail="transcript revision 超出当前运行前沿")
+    return StreamingResponse(
+        _subscribe_run_transcript_sse(
+            run_manager,
+            transcript_assembler,
+            run_id,
+            revision,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/runs/{run_id}/observe", response_model=Dict[str, Any])

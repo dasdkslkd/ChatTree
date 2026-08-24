@@ -16,14 +16,23 @@ class FlakyFinishRepository:
         self.run = dict(run)
         self.calls = 0
 
-    def finish_run(self, run_id: str, status: str, error=None):
+    def finish_run(
+        self,
+        run_id: str,
+        status: str,
+        error=None,
+        *,
+        timeline_snapshot=None,
+        terminal_result=None,
+    ):
         self.calls += 1
         if self.calls == 1:
             raise RuntimeError("database write failed")
+        revision = int(timeline_snapshot["revision"])
         self.run.update({
             "run_id": run_id,
             "status": status,
-            "event_count": 2,
+            "event_count": revision,
             "finished_at": 20.0,
             "updated_at": 20.0,
             "metadata": {},
@@ -31,10 +40,11 @@ class FlakyFinishRepository:
         return dict(self.run)
 
     def read_events(self, run_id: str, from_event: int):
-        if self.calls < 2 or from_event > 1:
+        terminal_index = int(self.run.get("event_count") or 0) - 1
+        if self.calls < 2 or from_event > terminal_index:
             return []
         return [{
-            "event_index": 1,
+            "event_index": terminal_index,
             "payload": {
                 "type": "run_finished",
                 "run_id": run_id,
@@ -196,21 +206,15 @@ def test_create_run_hydration_failure_terminalizes_committed_row():
     asyncio.run(scenario())
 
 
-def test_event_writer_failure_isolated_and_failed_run_can_terminalize(caplog):
+def test_finish_does_not_bulk_persist_live_events():
     class FailOneRunOnceRepository(MemoryRunRepository):
         def __init__(self) -> None:
             super().__init__()
-            self.fail_run_id: str | None = None
-            self.failed = False
+            self.bulk_append_calls = 0
 
         def append_indexed_events(self, run_id, events):
-            if run_id == self.fail_run_id and not self.failed:
-                self.failed = True
-                raise OSError("transient event write failure")
-            return super().append_events(
-                run_id,
-                [dict(event["payload"]) for event in events],
-            )
+            self.bulk_append_calls += 1
+            raise AssertionError("finish must materialize a snapshot, not bulk events")
 
     async def scenario() -> None:
         repository = FailOneRunOnceRepository()
@@ -223,8 +227,6 @@ def test_event_writer_failure_isolated_and_failed_run_can_terminalize(caplog):
             conversation_id="conv-1",
             kind=RunKind.SUBAGENT,
         )
-        repository.fail_run_id = failed_run.run_id
-
         await manager.append_event(
             failed_run.run_id,
             {"status": "content", "content": "not persisted"},
@@ -240,25 +242,16 @@ def test_event_writer_failure_isolated_and_failed_run_can_terminalize(caplog):
         )
 
         assert healthy.status is RunStatus.COMPLETED
-        assert recovered.status is RunStatus.FAILED
+        assert recovered.status is RunStatus.COMPLETED
         assert repository.get_run(healthy_run.run_id)["status"] == "completed"
         persisted_failed = repository.get_run(failed_run.run_id)
-        assert persisted_failed["status"] == "failed"
-        assert persisted_failed["metadata"]["error"] == (
-            "run event persistence failed"
-        )
+        assert persisted_failed["status"] == "completed"
+        assert repository.bulk_append_calls == 0
         assert [
             event["payload"]["status"]
             for event in repository.read_events(failed_run.run_id, 0)
             if event["payload"].get("type") == "run_finished"
-        ] == ["failed"]
-        assert sum(
-            1
-            for record in caplog.records
-            if record.name == "backend.core.runs.run_manager"
-            and failed_run.run_id in record.getMessage()
-        ) == 1
+        ] == ["completed"]
         await manager.close()
 
-    caplog.set_level("ERROR")
     asyncio.run(scenario())

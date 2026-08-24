@@ -97,6 +97,8 @@ class SQLitePersistence:
                     UNION
                     SELECT payload_blob_id FROM run_events WHERE payload_blob_id IS NOT NULL
                     UNION
+                    SELECT payload_blob_id FROM run_timeline_snapshots WHERE payload_blob_id IS NOT NULL
+                    UNION
                     SELECT detail_blob_id FROM active_tasks WHERE detail_blob_id IS NOT NULL
                     UNION
                     SELECT detail_blob_id FROM active_task_steps WHERE detail_blob_id IS NOT NULL

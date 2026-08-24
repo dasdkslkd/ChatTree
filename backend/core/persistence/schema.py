@@ -213,6 +213,22 @@ CREATE TABLE IF NOT EXISTS run_events (
   FOREIGN KEY (conversation_id, run_id) REFERENCES runs(conversation_id, id)
 );
 
+CREATE TABLE IF NOT EXISTS run_timeline_snapshots (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL CHECK (revision > 0),
+  payload_inline TEXT,
+  payload_blob_id TEXT REFERENCES blobs(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  FOREIGN KEY (conversation_id, run_id) REFERENCES runs(conversation_id, id),
+  CHECK (
+    (payload_inline IS NOT NULL AND payload_blob_id IS NULL)
+    OR
+    (payload_inline IS NULL AND payload_blob_id IS NOT NULL)
+  )
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency_key
   ON runs(idempotency_key)
   WHERE idempotency_key IS NOT NULL;

@@ -5,6 +5,8 @@ import fnmatch
 import re
 from typing import Any, Iterable, Optional
 
+from backend.core.tool_visibility import is_housekeeping_tool
+
 from .base import BaseTool
 
 
@@ -282,15 +284,11 @@ def descriptor_for_tool_name(name: str) -> ToolDescriptor:
         return ToolDescriptor(name=name, category="web", capabilities=frozenset({"network_read"}), exposure_tags=frozenset({"coding", "plan_safe"}))
     if name == "tools":
         return ToolDescriptor(name=name, category="utility", capabilities=frozenset({"read"}), exposure_tags=frozenset({"discovery"}))
-    if name == "memory":
+    if is_housekeeping_tool(name):
         return ToolDescriptor(name=name, category="housekeeping", capabilities=frozenset({"write"}), exposure_tags=frozenset({"housekeeping"}))
     if name in INTERNAL_MODEL_TOOL_NAMES:
         return ToolDescriptor(name=name, internal=True, model_visible=False)
     return ToolDescriptor(name=name)
-
-
-def is_housekeeping_tool(name: str) -> bool:
-    return descriptor_for_tool_name(name).category == "housekeeping"
 
 
 def _optional_tuple(value: Any) -> Optional[tuple[str, ...]]:

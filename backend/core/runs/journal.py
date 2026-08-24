@@ -26,6 +26,29 @@ class RunJournal:
             fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
             fh.write("\n")
 
+    def append_terminal_event(
+        self,
+        conversation_id: str,
+        run_id: str,
+        event: Dict[str, Any],
+    ) -> None:
+        """Idempotently append the real terminal event as the journal tail."""
+        event_index = int(event["event_index"])
+        existing = self.read_events(conversation_id, run_id)
+        if existing:
+            tail = existing[-1]
+            tail_index = int(tail["event_index"])
+            tail_payload = tail.get("payload") or {}
+            terminal_payload = event.get("payload") or {}
+            tail_type = str(tail_payload.get("type") or "")
+            if tail_index == event_index and tail_type == "run_finished":
+                if tail_payload == terminal_payload:
+                    return
+                raise ValueError("conflicting terminal journal event")
+            if tail_index >= event_index:
+                raise ValueError("terminal journal event must be the final event")
+        self.append_event(conversation_id, run_id, event)
+
     def read_events(self, conversation_id: str, run_id: str) -> List[Dict[str, Any]]:
         path = self._path_for(conversation_id, run_id)
         if not path.exists():

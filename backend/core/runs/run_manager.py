@@ -12,6 +12,7 @@ from .idempotency import RunIdempotencyConflictError
 from .journal import RunJournal
 from .public import public_run_dict, public_run_event
 from .repository import MemoryRunRepository, RunRepository
+from .timeline import build_terminal_snapshot, select_terminal_result
 from .types import FINISHED_RUN_STATUSES, RunKind, RunRecord, RunStatus
 
 
@@ -41,8 +42,7 @@ class RunManager:
         self.journal = journal or RunJournal()
         self.repository: RunRepository = repository or MemoryRunRepository()
         self.task_service: Any = None
-        # 流式期间仅把事件写入内存 + JSONL journal（实时兜底），
-        # SQLite（append_indexed_events）只在 finish/request_stop 时一次性落库。
+        # 流式期间仅把事件写入内存 + JSONL journal；完成态由 SQL snapshot 接管。
         self._uses_indexed_persistence = hasattr(self.repository, "append_indexed_events")
         self._runs: Dict[str, RunRecord] = {}
         self._events: Dict[str, list[Dict[str, Any]]] = {}
@@ -50,6 +50,7 @@ class RunManager:
         self._writers_by_node: Dict[str, str] = {}
         self._stop_events: Dict[str, asyncio.Event] = {}
         self._finish_listeners: list[Callable[[Dict[str, Any]], None]] = []
+        self._terminal_journal_indexes: Dict[str, int] = {}
         self._lock = asyncio.Lock()
         self._closing = False
         self._close_task: Optional[asyncio.Task[None]] = None
@@ -58,6 +59,11 @@ class RunManager:
 
     def add_finish_listener(self, listener: Callable[[Dict[str, Any]], None]) -> None:
         self._finish_listeners.append(listener)
+
+    def _mirrors_run_journal(self) -> bool:
+        return self._uses_indexed_persistence or bool(
+            getattr(self.repository, "mirrors_to_journal", False)
+        )
 
     async def create_run(
         self,
@@ -184,6 +190,7 @@ class RunManager:
         for signal in self._subscribers.pop(run_id, set()):
             signal.set()
         self._stop_events.pop(run_id, None)
+        self._terminal_journal_indexes.pop(run_id, None)
         for target_node_id, writer_run_id in list(self._writers_by_node.items()):
             if writer_run_id == run_id:
                 self._writers_by_node.pop(target_node_id, None)
@@ -358,7 +365,6 @@ class RunManager:
             run_id,
             RunStatus.INTERRUPTED,
             reason,
-            _skip_event_flush=True,
         )
 
     async def _finish_unhydrated_creation(
@@ -422,7 +428,11 @@ class RunManager:
                 listener(snapshot_dict)
 
     async def _append_child_started_event(self, created_by_run_id: str, child: RunRecord) -> None:
-        if not self.get_run(created_by_run_id):
+        parent = self.get_run(created_by_run_id)
+        if (
+            not parent
+            or RunStatus(str(parent["status"])) in FINISHED_RUN_STATUSES
+        ):
             return
         await self.append_event(created_by_run_id, {
             "type": "child_run_started",
@@ -519,50 +529,8 @@ class RunManager:
 
     async def flush_run_events(self, run_id: str) -> None:
         # 流式期间事件已同步写入内存（供实时订阅）与 JSONL（供兜底），
-        # SQLite 一次性落库发生在 finish_run/request_stop，这里无需额外冲刷。
+        # 完成时 SQLite 直接物化语义 snapshot，这里无需额外冲刷。
         return None
-
-    async def _persist_streamed_events(self, run_id: str, record: RunRecord) -> bool:
-        """把流式期间累积在内存/JSONL 里、尚未落库的事件一次性写入 SQLite（结束落库）。
-
-        仅对使用 append_indexed_events 的 SQLite 仓库生效；内存仓库本就即时存储。
-        request_stop 与 finish_run 都可能触发本方法，需按 SQLite 当前 event_count 对齐，
-        只写尚未落库的事件，避免重复写造成 event_index 断档。
-        返回 False 表示落库失败（调用方应将该 run 标记为失败）。
-        """
-        if not self._uses_indexed_persistence:
-            return True
-        events = self._events.get(run_id) or []
-        if not events:
-            return True
-        try:
-            stored = self.repository.get_run(run_id)
-            persisted = int((stored or {}).get("event_count") or 0)
-            pending = [event for event in events if event["event_index"] >= persisted]
-        except Exception:
-            logger.exception(
-                "read run event_count for persist failed for run %s", run_id
-            )
-            return False
-        if not pending:
-            return True
-        try:
-            self.repository.append_indexed_events(run_id, [
-                {
-                    "event_index": event["event_index"],
-                    "payload": event["payload"],
-                    "run_id": run_id,
-                    "conversation_id": record.conversation_id,
-                    "created_at": event["created_at"],
-                }
-                for event in pending
-            ])
-            return True
-        except Exception:
-            logger.exception(
-                "persist streamed events to SQLite failed for run %s", run_id
-            )
-            return False
 
     async def flush_events(self) -> None:
         return None
@@ -579,13 +547,92 @@ class RunManager:
                 self._close_task = task
         await asyncio.shield(task)
 
+    def _append_events_locked(
+        self,
+        record: RunRecord,
+        payloads: list[Dict[str, Any]],
+    ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+        run_id = record.run_id
+        if (
+            record.status in FINISHED_RUN_STATUSES
+            or run_id in self._terminal_journal_indexes
+        ):
+            raise RuntimeError(f"run {run_id} no longer accepts stream events")
+        returned_payloads: list[Dict[str, Any]] = []
+        journal_events: list[Dict[str, Any]] = []
+        if self._uses_indexed_persistence:
+            for item in payloads:
+                event_index = record.event_count
+                payload = dict(item)
+                payload.setdefault("run_id", run_id)
+                payload.setdefault("conversation_id", record.conversation_id)
+                payload.setdefault("kind", record.kind.value)
+                payload.setdefault("target_node_id", record.target_node_id)
+                payload["event_index"] = event_index
+                payload = public_run_event(payload)
+                event = {
+                    "run_id": run_id,
+                    "event_index": event_index,
+                    "payload": payload,
+                    "created_at": time(),
+                }
+                record.event_count = event_index + 1
+                record.updated_at = event["created_at"]
+                self._events.setdefault(run_id, []).append(event)
+                returned_payloads.append(payload)
+                journal_events.append(event)
+            return returned_payloads, journal_events
+
+        normalized_payloads = []
+        for item in payloads:
+            payload = dict(item)
+            payload.setdefault("run_id", run_id)
+            payload.setdefault("conversation_id", record.conversation_id)
+            payload.setdefault("kind", record.kind.value)
+            payload.setdefault("target_node_id", record.target_node_id)
+            normalized_payloads.append(public_run_event(payload))
+        if hasattr(self.repository, "append_events"):
+            persisted_events = self.repository.append_events(
+                run_id,
+                normalized_payloads,
+            )
+        else:
+            persisted_events = [
+                self.repository.append_event(run_id, payload)
+                for payload in normalized_payloads
+            ]
+        for persisted in persisted_events:
+            payload = deepcopy(persisted["payload"])
+            event = {
+                "run_id": run_id,
+                "event_index": persisted["event_index"],
+                "payload": payload,
+                "created_at": persisted["created_at"],
+            }
+            record.event_count = max(record.event_count, event["event_index"] + 1)
+            record.updated_at = event["created_at"]
+            self._events.setdefault(run_id, []).append(event)
+            returned_payloads.append(payload)
+            if getattr(self.repository, "mirrors_to_journal", False):
+                journal_events.append(event)
+        return returned_payloads, journal_events
+
+    def _write_journal_events_locked(
+        self,
+        record: RunRecord,
+        events: list[Dict[str, Any]],
+    ) -> None:
+        for event in events:
+            self.journal.append_event(
+                record.conversation_id,
+                record.run_id,
+                event,
+            )
+
     async def append_events(self, run_id: str, payloads: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
         if not payloads:
             return []
         profiler = get_profiler()
-        journal_events: list[Dict[str, Any]] = []
-        journal_conversation_id: Optional[str] = None
-        returned_payloads: list[Dict[str, Any]] = []
         signals: list[asyncio.Event] = []
         with profiler.span(
             "run.append_event" if len(payloads) == 1 else "run.append_events",
@@ -596,65 +643,12 @@ class RunManager:
         ):
             async with self._lock:
                 record = self._require_run_locked(run_id)
-                if self._uses_indexed_persistence:
-                    # 流式期间仅写内存 + JSONL（实时兜底），SQLite 在 finish/request_stop 一次落库。
-                    for item in payloads:
-                        event_index = record.event_count
-                        payload = dict(item)
-                        payload.setdefault("run_id", run_id)
-                        payload.setdefault("conversation_id", record.conversation_id)
-                        payload.setdefault("kind", record.kind.value)
-                        payload.setdefault("target_node_id", record.target_node_id)
-                        payload["event_index"] = event_index
-                        payload = public_run_event(payload)
-                        event = {
-                            "run_id": run_id,
-                            "event_index": event_index,
-                            "payload": payload,
-                            "created_at": time(),
-                        }
-                        record.event_count = event_index + 1
-                        record.updated_at = event["created_at"]
-                        self._events.setdefault(run_id, []).append(event)
-                        returned_payloads.append(payload)
-                        journal_events.append(event)
-                        journal_conversation_id = record.conversation_id
-                else:
-                    # 内存仓库：仍写入内存仓库（保持其事件语义），并以镜像方式追加 JSONL。
-                    normalized_payloads = []
-                    for item in payloads:
-                        payload = dict(item)
-                        payload.setdefault("run_id", run_id)
-                        payload.setdefault("conversation_id", record.conversation_id)
-                        payload.setdefault("kind", record.kind.value)
-                        payload.setdefault("target_node_id", record.target_node_id)
-                        normalized_payloads.append(public_run_event(payload))
-                    if hasattr(self.repository, "append_events"):
-                        persisted_events = self.repository.append_events(run_id, normalized_payloads)
-                    else:
-                        persisted_events = [
-                            self.repository.append_event(run_id, payload)
-                            for payload in normalized_payloads
-                        ]
-                    for persisted in persisted_events:
-                        payload = deepcopy(persisted["payload"])
-                        event = {
-                            "run_id": run_id,
-                            "event_index": persisted["event_index"],
-                            "payload": payload,
-                            "created_at": persisted["created_at"],
-                        }
-                        record.event_count = max(record.event_count, event["event_index"] + 1)
-                        record.updated_at = event["created_at"]
-                        self._events.setdefault(run_id, []).append(event)
-                        returned_payloads.append(payload)
-                        if getattr(self.repository, "mirrors_to_journal", False):
-                            journal_events.append(event)
-                            journal_conversation_id = record.conversation_id
+                returned_payloads, journal_events = self._append_events_locked(
+                    record,
+                    payloads,
+                )
+                self._write_journal_events_locked(record, journal_events)
                 signals = self._run_subscriber_signals_locked(run_id)
-        if journal_events and journal_conversation_id is not None:
-            for journal_event in journal_events:
-                self.journal.append_event(journal_conversation_id, run_id, journal_event)
         for signal in signals:
             signal.set()
         return returned_payloads
@@ -820,26 +814,48 @@ class RunManager:
         error: Optional[str] = None,
         *,
         _notify_listeners: bool = True,
-        _skip_event_flush: bool = False,
     ) -> RunRecord:
         profiler = get_profiler()
         run_status = status if isinstance(status, RunStatus) else RunStatus(str(status))
         if run_status not in FINISHED_RUN_STATUSES:
             raise ValueError(f"finish_run requires finished status, got {run_status}")
-        with profiler.span("run.finish", run_id=run_id, status=run_status.value, has_error=bool(error)):
+        with profiler.span(
+            "run.finish",
+            run_id=run_id,
+            status=run_status.value,
+            has_error=bool(error),
+        ):
             async with self._lock:
                 record = self._require_run_locked(run_id)
                 if record.status in FINISHED_RUN_STATUSES:
                     return deepcopy(record)
-                if not _skip_event_flush and not await self._persist_streamed_events(run_id, record):
-                    run_status = RunStatus.FAILED
-                    error = "run event persistence failed"
-                    # 落库失败：把 event_count 对齐到仓库实际值，保证终态事件正确落位。
-                    stored = self.repository.get_run(run_id)
-                    if stored is not None:
-                        record.event_count = int(stored.get("event_count") or 0)
-                        self._events[run_id] = []
-                event_index = record.event_count
+                live_events = list(self._events.get(run_id) or [])
+                terminal_result = select_terminal_result(
+                    record.kind.value,
+                    live_events,
+                )
+                timeline_snapshot, terminal_payload = build_terminal_snapshot(
+                    record.to_dict(),
+                    live_events,
+                    run_status.value,
+                    error,
+                    terminal_result=terminal_result,
+                )
+                terminal_index = int(timeline_snapshot["revision"]) - 1
+                if self._mirrors_run_journal():
+                    terminal_journal_event = {
+                        "run_id": run_id,
+                        "event_index": terminal_index,
+                        "payload": public_run_event(terminal_payload),
+                        "created_at": time(),
+                    }
+                    self.journal.append_terminal_event(
+                        record.conversation_id,
+                        run_id,
+                        terminal_journal_event,
+                    )
+                    self._terminal_journal_indexes[run_id] = terminal_index
+
                 if not self.repository.manages_task_bindings:
                     task_service = getattr(self, "task_service", None)
                     if task_service is not None:
@@ -863,13 +879,29 @@ class RunManager:
                     run_id,
                     run_status.value,
                     error,
+                    timeline_snapshot=timeline_snapshot,
+                    terminal_result=terminal_result,
                 )
-                persisted_events = self.repository.read_events(run_id, event_index)
+                persisted_events = self.repository.read_events(
+                    run_id,
+                    terminal_index,
+                )
                 persisted_status = RunStatus(
                     str(persisted_run.get("status") or run_status.value)
                 )
                 if persisted_status not in FINISHED_RUN_STATUSES:
                     raise RuntimeError(f"repository did not finish run {run_id}")
+                if len(persisted_events) != 1:
+                    raise RuntimeError(
+                        f"repository did not preserve one terminal event for run {run_id}"
+                    )
+                persisted_event = persisted_events[0]
+                if (
+                    int(persisted_event["event_index"]) != terminal_index
+                    or str(persisted_event["payload"].get("type") or "") != "run_finished"
+                ):
+                    raise RuntimeError(f"repository terminal event is invalid for run {run_id}")
+
                 record.status = persisted_status
                 record.finished_at = float(persisted_run.get("finished_at") or time())
                 record.updated_at = float(
@@ -878,83 +910,71 @@ class RunManager:
                 record.metadata = dict(
                     persisted_run.get("metadata") or record.metadata
                 )
-                if not persisted_events:
+                record.event_count = int(persisted_run["event_count"])
+                if record.event_count != int(timeline_snapshot["revision"]):
                     raise RuntimeError(
-                        f"repository did not append terminal event for run {run_id}"
+                        f"repository snapshot revision mismatch for run {run_id}"
                     )
+                if (
+                    record.target_node_id
+                    and self._writers_by_node.get(record.target_node_id) == run_id
+                ):
+                    self._writers_by_node.pop(record.target_node_id, None)
                 event = {
                     "run_id": run_id,
-                    "event_index": persisted_events[0]["event_index"],
-                    "payload": deepcopy(persisted_events[0]["payload"]),
-                    "created_at": persisted_events[0]["created_at"],
+                    "event_index": persisted_event["event_index"],
+                    "payload": deepcopy(persisted_event["payload"]),
+                    "created_at": persisted_event["created_at"],
                 }
-                record.event_count = int(
-                    persisted_run.get("event_count", event["event_index"] + 1)
-                )
-                if record.target_node_id and self._writers_by_node.get(record.target_node_id) == run_id:
-                    self._writers_by_node.pop(record.target_node_id, None)
                 self._events.setdefault(run_id, []).append(event)
                 snapshot = deepcopy(record)
                 signals = self._run_subscriber_signals_locked(run_id)
+
         snapshot_dict = snapshot.to_dict()
         for signal in signals:
             signal.set()
         if _notify_listeners:
             for listener in list(self._finish_listeners):
                 listener(snapshot_dict)
-        if self._uses_indexed_persistence:
+        if self._mirrors_run_journal():
             self.journal.delete_journal(snapshot.conversation_id, run_id)
         return snapshot
 
     async def request_stop(self, run_id: str) -> bool:
-        repository_event: Optional[Dict[str, Any]] = None
         async with self._lock:
             record = self._runs.get(run_id)
-            if not record or record.status in FINISHED_RUN_STATUSES:
+            if (
+                not record
+                or record.status in FINISHED_RUN_STATUSES
+                or run_id in self._terminal_journal_indexes
+            ):
                 return False
-            event_index = record.event_count
+            previous_status = record.status
             record.status = RunStatus.STOPPING
             record.updated_at = time()
             stop_event = self._stop_events.setdefault(run_id, asyncio.Event())
             stop_event.set()
-            signals: list[asyncio.Event] = []
-            if not await self._persist_streamed_events(run_id, record):
-                persisted = self.repository.merge_metadata(
-                    run_id,
-                    {"event_persistence_error": "run event persistence failed"},
-                )
-                record.metadata = dict(persisted.get("metadata") or record.metadata)
-                record.event_count = int(
-                    (self.repository.get_run(run_id) or {}).get("event_count")
-                    or record.event_count
-                )
-                record.updated_at = time()
             if not self.repository.request_stop(run_id):
+                record.status = previous_status
+                stop_event.clear()
                 return False
-            persisted_events = self.repository.read_events(run_id, event_index)
             persisted_run = self.repository.get_run(run_id) or {}
             record.status = RunStatus(
                 str(persisted_run.get("status") or RunStatus.STOPPING.value)
             )
-            record.event_count = int(
-                persisted_run.get("event_count", record.event_count)
-            )
             record.updated_at = float(
-                persisted_run.get("updated_at") or record.updated_at
+                persisted_run.get("updated_at") or time()
             )
-            if persisted_events:
-                repository_event = {
-                    "run_id": run_id,
-                    "event_index": persisted_events[0]["event_index"],
-                    "payload": deepcopy(persisted_events[0]["payload"]),
-                    "created_at": persisted_events[0]["created_at"],
-                }
-                self._events.setdefault(run_id, []).append(repository_event)
+            _payloads, journal_events = self._append_events_locked(
+                record,
+                [{"type": "run_stop_requested", "status": "stopping"}],
+            )
+            self._write_journal_events_locked(record, journal_events)
             signals = self._run_subscriber_signals_locked(run_id)
+
         for signal in signals:
             signal.set()
         return True
-
     async def update_status(self, run_id: str, status: RunStatus | str) -> RunRecord:
         run_status = status if isinstance(status, RunStatus) else RunStatus(str(status))
         if run_status in FINISHED_RUN_STATUSES:
@@ -968,12 +988,19 @@ class RunManager:
             persisted = self.repository.update_status(run_id, run_status.value)
             record.status = RunStatus(str(persisted["status"]))
             record.updated_at = float(persisted.get("updated_at") or time())
+            _payloads, journal_events = self._append_events_locked(
+                record,
+                [{
+                    "type": "run_status_changed",
+                    "run_id": run_id,
+                    "status": run_status.value,
+                }],
+            )
+            self._write_journal_events_locked(record, journal_events)
             snapshot = deepcopy(record)
-        await self.append_event(run_id, {
-            "type": "run_status_changed",
-            "run_id": run_id,
-            "status": run_status.value,
-        })
+            signals = self._run_subscriber_signals_locked(run_id)
+        for signal in signals:
+            signal.set()
         return snapshot
 
     async def update_metadata(self, run_id: str, metadata: Dict[str, Any]) -> RunRecord:
@@ -982,14 +1009,22 @@ class RunManager:
             persisted = self.repository.merge_metadata(run_id, metadata)
             record.metadata = dict(persisted.get("metadata") or {})
             record.updated_at = float(persisted.get("updated_at") or time())
+            if record.status in FINISHED_RUN_STATUSES:
+                return deepcopy(record)
+            _payloads, journal_events = self._append_events_locked(
+                record,
+                [{
+                    "type": "run_metadata_updated",
+                    "run_id": run_id,
+                    "metadata": dict(metadata or {}),
+                }],
+            )
+            self._write_journal_events_locked(record, journal_events)
             snapshot = deepcopy(record)
-        await self.append_event(run_id, {
-            "type": "run_metadata_updated",
-            "run_id": run_id,
-            "metadata": dict(metadata or {}),
-        })
+            signals = self._run_subscriber_signals_locked(run_id)
+        for signal in signals:
+            signal.set()
         return snapshot
-
     async def mark_observed(
         self,
         run_id: str,
@@ -1170,36 +1205,84 @@ class RunManager:
                 )
         self._writers_by_node[target_node_id] = run_id
 
-    def _recover_journal_events(self) -> None:
-        """启动恢复：把残留 JSONL 中未完成的 run 事件一次性回放进 SQLite。
-
-        流式期间事件只写 JSONL；重启后 SQLite 没有这些事件。扫到残留 journal
-        文件（未在 finish 时删除的）就把其中事件回放进对应 run，避免重启丢失。
-        仅对使用 append_indexed_events 的 SQLite 仓库生效；失败则跳过该 run。
-        """
-        if not self._uses_indexed_persistence:
+    @classmethod
+    def recover_journal_events(
+        cls,
+        repository: RunRepository,
+        journal: RunJournal,
+    ) -> None:
+        """Recover residual journals, recognizing a prewritten real terminal tail."""
+        if not hasattr(repository, "append_indexed_events"):
             return
-        for path in self.journal.list_run_files():
+        for path in journal.list_run_files():
             try:
-                rel = path.relative_to(self.journal.root).parts
+                rel = path.relative_to(journal.root).parts
                 if len(rel) != 3 or rel[1] != "runs":
                     continue
                 conversation_id = rel[0]
                 run_id = rel[2][:-6] if rel[2].endswith(".jsonl") else rel[2]
-                stored = self.repository.get_run(run_id)
-                if stored is None or stored.get("status") in FINISHED_RUN_STATUSES:
+                stored = repository.get_run(run_id)
+                if stored is None:
                     continue
-                events = self.journal.read_events(conversation_id, run_id)
+                events = journal.read_events(conversation_id, run_id)
                 if not events:
                     continue
+                if stored.get("status") in FINISHED_RUN_STATUSES:
+                    tail_payload = events[-1].get("payload")
+                    if (
+                        isinstance(tail_payload, dict)
+                        and tail_payload.get("type") == "run_finished"
+                    ):
+                        journal.delete_journal(conversation_id, run_id)
+                    continue
+                tail = events[-1]
+                tail_payload = tail.get("payload")
+                if (
+                    isinstance(tail_payload, dict)
+                    and tail_payload.get("type") == "run_finished"
+                ):
+                    terminal_index = int(tail["event_index"])
+                    if terminal_index != len(events) - 1:
+                        raise ValueError(
+                            f"terminal journal index mismatch for run {run_id}"
+                        )
+                    process_events = events[:-1]
+                    terminal_result = tail_payload.get("terminal_result")
+                    if not isinstance(terminal_result, dict):
+                        terminal_result = select_terminal_result(
+                            str(stored.get("kind") or ""),
+                            process_events,
+                        )
+                    snapshot_run = {
+                        **stored,
+                        "event_count": terminal_index,
+                    }
+                    timeline_snapshot, _terminal = build_terminal_snapshot(
+                        snapshot_run,
+                        process_events,
+                        str(tail_payload.get("status") or RunStatus.INTERRUPTED.value),
+                        str(tail_payload.get("error") or "") or None,
+                        terminal_result=terminal_result,
+                    )
+                    repository.finish_run(
+                        run_id,
+                        str(tail_payload.get("status") or RunStatus.INTERRUPTED.value),
+                        str(tail_payload.get("error") or "") or None,
+                        timeline_snapshot=timeline_snapshot,
+                        terminal_result=terminal_result,
+                    )
+                    journal.delete_journal(conversation_id, run_id)
+                    continue
+
                 persisted = int((stored or {}).get("event_count") or 0)
                 pending = [
-                    event for event in events
+                    event
+                    for event in events
                     if int(event.get("event_index") or 0) >= persisted
                 ]
                 if not pending:
                     continue
-                self.repository.append_indexed_events(run_id, [
+                repository.append_indexed_events(run_id, [
                     {
                         "event_index": int(event["event_index"]),
                         "payload": event["payload"],
@@ -1210,10 +1293,10 @@ class RunManager:
                     for event in pending
                 ])
             except Exception:
-                logger.exception(
-                    "recover journal events failed for %s", path
-                )
+                logger.exception("recover journal events failed for %s", path)
 
+    def _recover_journal_events(self) -> None:
+        self.recover_journal_events(self.repository, self.journal)
     def _hydrate_active_runs(self) -> None:
         for run in self.repository.list_active():
             self._hydrate_record(run)

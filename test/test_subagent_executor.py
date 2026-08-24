@@ -126,10 +126,7 @@ async def wait_terminal(run_manager, conversation_id, run_id):
     for _ in range(100):
         state = run_manager.get_run(run_id)
         if state["status"] in {"completed", "failed", "cancelled"}:
-            events = [
-                event["payload"]
-                for event in run_manager.journal.read_events(conversation_id, run_id)
-            ]
+            events = run_manager.read_events(run_id)
             return state, events
         await asyncio.sleep(0.02)
     raise AssertionError("run did not finish")
@@ -246,6 +243,8 @@ def test_subagent_max_turns_limits_model_rounds():
         [{"status": StreamStatus.COMPLETE, "content": "should not run"}],
     ])
     executor, run_manager = make_executor(agent, provider)
+    # 轻量 ChatManager 可以只提供执行能力，不强制配置持久化仓库。
+    assert not hasattr(executor.chat_manager, "chat_repository")
 
     async def run():
         record = await executor.start(

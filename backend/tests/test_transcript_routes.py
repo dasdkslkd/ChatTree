@@ -10,6 +10,7 @@ from backend.api.routes import conversations as conversations_route
 from backend.api.routes import messages as messages_route
 from backend.api.routes import notifications as notifications_route
 from backend.api.routes import plans as plans_route
+from backend.api.routes import runs as runs_route
 from backend.api.routes import tool_results as tool_results_route
 from backend.core.persistence.blob_store import BlobStore
 from backend.core.persistence.database import SQLitePersistence
@@ -24,9 +25,153 @@ from backend.core.transcript import TranscriptAssembler
 def client_for(assembler: TranscriptAssembler, run_manager: RunManager | None = None) -> TestClient:
     app = FastAPI()
     app.include_router(conversations_route.router)
+    app.include_router(runs_route.router)
     app.state.transcript_assembler = assembler
     app.state.run_manager = run_manager or RunManager(repository=SQLiteRunRepository(assembler.persistence))
     return TestClient(app)
+
+
+def test_subagent_run_transcript_routes_are_run_scoped(tmp_path):
+    persistence = SQLitePersistence(tmp_path)
+    persistence.initialize()
+    repository = ChatRepository(persistence)
+    conversation_id = repository.create_conversation(title="Run transcript route")
+    anchor_node_id = repository.create_node(conversation_id, parent_id=None, child_order=0)
+    repository.add_message(
+        conversation_id,
+        anchor_node_id,
+        role="user",
+        content="parent remains isolated",
+    )
+    run_manager = RunManager(repository=SQLiteRunRepository(persistence))
+
+    async def create_finished_child():
+        run = await run_manager.create_run(
+            conversation_id=conversation_id,
+            kind="subagent",
+            anchor_node_id=anchor_node_id,
+            summary="timeline",
+        )
+        await run_manager.append_event(run.run_id, {
+            "status": "content",
+            "event_type": "reasoning",
+            "content": "inspect file",
+        })
+        repository.add_tool_call(
+            conversation_id,
+            None,
+            tool_call_id="call-run-route",
+            name="read",
+            arguments='{"path":"hello.txt"}',
+            run_id=run.run_id,
+            status="running",
+        )
+        await run_manager.append_event(run.run_id, {
+            "status": "content",
+            "event_type": "tool_calls_committed",
+            "tool_calls": [{
+                "id": "call-run-route",
+                "type": "function",
+                "function": {"name": "read", "arguments": '{"path":"hello.txt"}'},
+            }],
+        })
+        repository.add_tool_result(
+            conversation_id,
+            None,
+            tool_call_id="call-run-route",
+            output='{"content":"MOCK_FILE_SENTINEL_HELLO"}',
+            run_id=run.run_id,
+        )
+        await run_manager.append_event(run.run_id, {
+            "status": "content",
+            "event_type": "tool_result",
+            "tool_call": {"tool_call_id": "call-run-route", "name": "read"},
+        })
+        await run_manager.append_event(run.run_id, {
+            "status": "content",
+            "content": "final child answer",
+        })
+        await run_manager.append_event(run.run_id, {
+            "status": "complete",
+            "event_type": "subagent_result",
+            "content": "final child answer",
+        })
+        await run_manager.finish_run(run.run_id, "completed")
+        return run.run_id
+
+    run_id = asyncio.run(create_finished_child())
+    assembler = TranscriptAssembler(persistence)
+    client = client_for(assembler, run_manager)
+
+    response = client.get(f"/runs/{run_id}/transcript")
+    assert response.status_code == 200
+    snapshot = response.json()
+    assert snapshot["scope"] == "run"
+    assert snapshot["run_id"] == run_id
+    assert snapshot["node_id"] is None
+    assert snapshot["status"] == "completed"
+    assert [item["type"] for item in snapshot["items"]] == [
+        "assistant_process",
+        "assistant_answer",
+    ]
+    assert snapshot["items"][0]["blocks"][1]["result_preview"] == (
+        '{"content":"MOCK_FILE_SENTINEL_HELLO"}'
+    )
+    assert snapshot["items"][1]["content"] == "final child answer"
+
+    stream = client.get(
+        f"/runs/{run_id}/transcript/events",
+        params={"from_revision": 0},
+    )
+    assert stream.status_code == 200
+    payloads = [
+        json.loads(line[6:])
+        for line in stream.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    assert payloads
+    assert all(payload["scope"] == "run" for payload in payloads)
+    assert all(payload["node_id"] is None for payload in payloads)
+    assert [payload["revision"] for payload in payloads] == list(
+        range(1, snapshot["revision"] + 1)
+    )
+    assert any(
+        operation.get("item", {}).get("type") == "assistant_answer"
+        for payload in payloads
+        for operation in payload["operations"]
+    )
+
+    resumed = client.get(
+        f"/runs/{run_id}/transcript/events",
+        params={"from_revision": 1},
+    )
+    resumed_payloads = [
+        json.loads(line[6:])
+        for line in resumed.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    assert [payload["revision"] for payload in resumed_payloads] == list(
+        range(2, snapshot["revision"] + 1)
+    )
+    first_tool = next(
+        block
+        for payload in resumed_payloads
+        for operation in payload["operations"]
+        if operation["op"] == "upsert" and operation["item"]["type"] == "assistant_process"
+        for block in operation["item"]["blocks"]
+        if block["type"] == "tool_call"
+    )
+    assert first_tool["status"] == "running"
+    assert first_tool["result_preview"] is None
+
+    ahead = client.get(
+        f"/runs/{run_id}/transcript/events",
+        params={"from_revision": snapshot["revision"] + 1},
+    )
+    assert ahead.status_code == 409
+
+    parent = assembler.snapshot(conversation_id, anchor_node_id)
+    assert [item["type"] for item in parent["items"]] == ["user_message"]
 
 
 class _PlanActionChatManager:

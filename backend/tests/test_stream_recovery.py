@@ -378,9 +378,9 @@ class _FakeRunRepository(MemoryRunRepository):
         super().__init__()
         self.finished: list[tuple] = []
 
-    def finish_run(self, run_id, status, error=None):
+    def finish_run(self, run_id, status, error=None, **kwargs):
         self.finished.append((run_id, status, error))
-        return super().finish_run(run_id, status, error)
+        return super().finish_run(run_id, status, error, **kwargs)
 
 
 @pytest.mark.parametrize("failure", [
