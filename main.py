@@ -293,8 +293,10 @@ async def _initialize_server() -> None:
         config_manager.data,
         capability_registry,
     )
-    RunManager.recover_journal_events(run_repository, RunJournal())
-    interrupted_run_ids = run_repository.mark_unfinished_as_interrupted()
+    interrupted_run_ids = RunManager.recover_incomplete_runs(
+        run_repository,
+        RunJournal(),
+    )
     model_manager = ModelManager()
     chat_storage = ChatStorage(str(persistence.home / "conversations"))
     prompt_storage = PromptStorage(str(persistence.home / "prompts"))

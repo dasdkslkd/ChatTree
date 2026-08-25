@@ -8,12 +8,82 @@ from backend.core.tool_visibility import is_housekeeping_tool
 
 TIMELINE_SNAPSHOT_VERSION = 1
 
+TERMINAL_SEMANTIC_STATUSES = {
+    "complete": "complete",
+    "completed": "complete",
+    "error": "error",
+    "failed": "error",
+    "stopped": "stopped",
+    "cancelled": "stopped",
+    "interrupted": "stopped",
+}
+
 TERMINAL_RESULT_EVENT_TYPES = {
     "command": {"command_exited", "command_stopped", "command_error"},
     "subagent": {"subagent_result", "subagent_error"},
     "workflow_step": {"subagent_result", "subagent_error"},
     "workflow": {"workflow_result", "workflow_error", "workflow_cancelled"},
 }
+
+
+def is_empty_timeline_delta(payload: dict[str, Any]) -> bool:
+    event_type = str(payload.get("event_type") or payload.get("type") or "")
+    status = str(payload.get("status") or "")
+    if event_type not in {
+        "",
+        "reasoning",
+        "reasoning_delta",
+        "process_content",
+        "content_delta",
+        "text",
+    }:
+        return False
+    if event_type in {"reasoning", "reasoning_delta"} or status == "reasoning":
+        return not str(
+            payload.get("reasoning")
+            or payload.get("content")
+            or payload.get("text")
+            or ""
+        )
+    if event_type in {"process_content", "content_delta", "text"} or status == "content":
+        return not str(payload.get("content") or payload.get("text") or "")
+    return False
+
+
+def validate_terminal_timeline_snapshot(
+    run: dict[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    terminal_event: dict[str, Any] | None = None,
+) -> int:
+    if int(snapshot.get("version") or 0) != TIMELINE_SNAPSHOT_VERSION:
+        raise ValueError("unsupported run timeline snapshot version")
+    run_id = str(run.get("run_id") or run.get("id") or "")
+    if not run_id or str(snapshot.get("run_id") or "") != run_id:
+        raise ValueError("run timeline snapshot belongs to another run")
+    revision = int(snapshot.get("revision") or 0)
+    if revision <= 0 or revision != int(run.get("event_count") or 0):
+        raise ValueError("run timeline snapshot revision mismatch")
+    state = snapshot.get("state")
+    if not isinstance(state, dict):
+        raise ValueError("run timeline snapshot state is missing")
+    run_status = TERMINAL_SEMANTIC_STATUSES.get(str(run.get("status") or ""))
+    snapshot_status = TERMINAL_SEMANTIC_STATUSES.get(str(state.get("status") or ""))
+    if run_status is None or snapshot_status != run_status:
+        raise ValueError("run timeline snapshot status mismatch")
+    if terminal_event is not None:
+        if terminal_event.get("type") != "run_finished":
+            raise ValueError("terminal event must be run_finished")
+        if str(terminal_event.get("run_id") or "") != run_id:
+            raise ValueError("terminal event belongs to another run")
+        if int(terminal_event.get("event_index", -1)) != revision - 1:
+            raise ValueError("terminal event must end the timeline snapshot")
+        event_status = TERMINAL_SEMANTIC_STATUSES.get(
+            str(terminal_event.get("status") or "")
+        )
+        if event_status != run_status:
+            raise ValueError("terminal event status mismatch")
+    return revision
 
 
 def persistent_tool_call_id(
@@ -72,6 +142,7 @@ def build_terminal_snapshot(
         conversation_id=run.get("conversation_id"),
         node_id=run.get("target_node_id"),
         run_kind=run.get("kind"),
+        assistant_message_id=f"run-answer:{terminal_event['run_id']}",
     )
     for event in events:
         reducer.apply(event)

@@ -95,6 +95,32 @@ def test_concurrent_same_key_runs_one_bootstrap_and_returns_canonical_run():
     asyncio.run(scenario())
 
 
+def test_created_start_returns_run_mutations_committed_by_bootstrap():
+    async def scenario() -> None:
+        manager, registry, coordinator = _runtime()
+        release_producer = asyncio.Event()
+
+        async def bootstrap(record):
+            await manager.bind_anchor_node(record.run_id, "node-fork")
+
+            async def producer() -> None:
+                await release_producer.wait()
+                await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+
+            return asyncio.create_task(producer())
+
+        result = await coordinator.start(_spec(), bootstrap)
+
+        assert result.created is True
+        assert result.run.anchor_node_id == "node-fork"
+
+        release_producer.set()
+        await registry.task_for(result.run.run_id)
+        await _close(manager, registry, coordinator)
+
+    asyncio.run(scenario())
+
+
 def test_same_key_different_fingerprint_returns_conflict_with_winner_run():
     async def scenario() -> None:
         manager, registry, coordinator = _runtime()

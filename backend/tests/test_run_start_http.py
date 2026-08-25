@@ -171,6 +171,8 @@ def test_run_start_response_uses_202_for_winner_and_200_for_loser():
         conversation_id="conv-1",
         kind=RunKind.CHAT,
         status=RunStatus.RUNNING,
+        anchor_node_id="node-parent",
+        target_node_id="node-answer",
     )
     winner = run_start_response(RunStartResult(run=run, created=True))
     loser = run_start_response(RunStartResult(run=run, created=False))
@@ -181,6 +183,9 @@ def test_run_start_response_uses_202_for_winner_and_200_for_loser():
         "run_id": "run-1",
         "created": True,
         "status": "running",
+        "kind": "chat",
+        "anchor_node_id": "node-parent",
+        "target_node_id": "node-answer",
     }
     assert json.loads(loser.body)["created"] is False
     assert "attach_url" not in winner.body.decode("utf-8")

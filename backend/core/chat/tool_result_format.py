@@ -148,18 +148,13 @@ def persist_model_visible_tool_result(
     if chat_repository is None:
         return {"content": raw_result, "tool_result_id": None}
 
-    resolver = getattr(chat_repository, "resolve_tool_call_id", None)
-    persistence_tool_call_id = (
-        resolver(conversation_id, tool_call_id, run_id=run_id)
-        if tool_call_id and run_id is not None and callable(resolver)
-        else tool_call_id
-    )
-    if persistence_tool_call_id and not chat_repository.tool_call_exists(
+    if tool_call_id and not chat_repository.tool_call_exists(
         conversation_id,
-        persistence_tool_call_id,
+        tool_call_id,
+        run_id=run_id,
     ):
         call_kwargs: Dict[str, Any] = {
-            "tool_call_id": persistence_tool_call_id,
+            "tool_call_id": tool_call_id,
             "name": name,
             "arguments": None,
             "status": "running",
@@ -176,7 +171,7 @@ def persist_model_visible_tool_result(
     result_kwargs: Dict[str, Any] = {
         "conversation_id": conversation_id,
         "node_id": node_id,
-        "tool_call_id": persistence_tool_call_id,
+        "tool_call_id": tool_call_id,
         "output": content,
         "metadata": metadata,
     }

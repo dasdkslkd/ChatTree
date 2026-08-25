@@ -7,7 +7,7 @@ from time import time
 from typing import Any, Protocol
 
 from .idempotency import RunIdempotencyConflictError
-from .timeline import build_terminal_snapshot, select_terminal_result
+from .timeline import validate_terminal_timeline_snapshot
 
 
 FINISHED_STATUSES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
@@ -41,18 +41,6 @@ class RunRepository(Protocol):
         conversation_id: str | None = None,
     ) -> list[dict[str, Any]]: ...
 
-    def append_event(
-        self,
-        run_id: str,
-        payload: dict[str, Any],
-    ) -> dict[str, Any]: ...
-
-    def append_events(
-        self,
-        run_id: str,
-        payloads: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]: ...
-
     def read_events(
         self,
         run_id: str,
@@ -65,8 +53,9 @@ class RunRepository(Protocol):
         status: str,
         error: str | None = None,
         *,
-        timeline_snapshot: dict[str, Any] | None = None,
-        terminal_result: dict[str, Any] | None = None,
+        timeline_snapshot: dict[str, Any],
+        terminal_event: dict[str, Any],
+        finished_at: float | None = None,
     ) -> dict[str, Any]: ...
 
     def get_timeline_snapshot(self, run_id: str) -> dict[str, Any] | None: ...
@@ -112,7 +101,6 @@ class MemoryRunRepository:
     """Repository contract for tests and non-persistent embedded runtimes."""
 
     manages_task_bindings = False
-    mirrors_to_journal = True
 
     def __init__(self) -> None:
         self._runs: dict[str, dict[str, Any]] = {}
@@ -282,54 +270,6 @@ class MemoryRunRepository:
             if run["status"] not in FINISHED_STATUSES
         ]
 
-    def append_event(
-        self,
-        run_id: str,
-        payload: dict[str, Any],
-    ) -> dict[str, Any]:
-        return self.append_events(run_id, [payload])[0]
-
-    def append_events(
-        self,
-        run_id: str,
-        payloads: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        with self._lock:
-            run = self._require_run(run_id)
-            events = self._events[run_id]
-            appended: list[dict[str, Any]] = []
-            for source in payloads:
-                created_at = time()
-                event_index = len(events)
-                payload = dict(source)
-                payload.setdefault("run_id", run_id)
-                payload.setdefault("conversation_id", run["conversation_id"])
-                payload.setdefault("kind", run["kind"])
-                payload.setdefault("target_node_id", run["target_node_id"])
-                payload["event_index"] = event_index
-                event = {
-                    "id": event_index + 1,
-                    "run_id": run_id,
-                    "conversation_id": run["conversation_id"],
-                    "event_index": event_index,
-                    "event_type": str(
-                        payload.get("type")
-                        or payload.get("event_type")
-                        or payload.get("status")
-                        or "event"
-                    ),
-                    "payload": payload,
-                    "payload_inline": None,
-                    "payload_blob_id": None,
-                    "created_at": created_at,
-                }
-                events.append(event)
-                appended.append(deepcopy(event))
-            if appended:
-                run["event_count"] = len(events)
-                run["updated_at"] = appended[-1]["created_at"]
-            return appended
-
     def read_events(
         self,
         run_id: str,
@@ -350,44 +290,23 @@ class MemoryRunRepository:
         status: str,
         error: str | None = None,
         *,
-        timeline_snapshot: dict[str, Any] | None = None,
-        terminal_result: dict[str, Any] | None = None,
+        timeline_snapshot: dict[str, Any],
+        terminal_event: dict[str, Any],
+        finished_at: float | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             run = self._require_run(run_id)
             if run["status"] in FINISHED_STATUSES:
                 return deepcopy(run)
-            events = self._events[run_id]
-            selected_result = terminal_result or select_terminal_result(
-                str(run["kind"]), events
-            )
-            if timeline_snapshot is None:
-                timeline_snapshot, terminal_event = build_terminal_snapshot(
-                    run,
-                    events,
-                    status,
-                    error,
-                    terminal_result=selected_result,
-                )
-            else:
-                revision = int(timeline_snapshot.get("revision") or 0)
-                terminal_event = {
-                    "type": "run_finished",
-                    "run_id": run_id,
-                    "conversation_id": run["conversation_id"],
-                    "kind": run["kind"],
-                    "target_node_id": run["target_node_id"],
-                    "status": str(status),
-                    "error": error,
-                    "event_index": revision - 1,
-                }
-                if selected_result:
-                    terminal_event["terminal_result"] = deepcopy(selected_result)
             revision = int(timeline_snapshot.get("revision") or 0)
-            if revision <= 0:
-                raise ValueError("invalid run timeline snapshot revision")
-            finished_at = time()
-            terminal_event["finished_at"] = finished_at
+            terminal_event = deepcopy(terminal_event)
+            validate_terminal_timeline_snapshot(
+                {**run, "status": str(status), "event_count": revision},
+                timeline_snapshot,
+                terminal_event=terminal_event,
+            )
+            finished_at_value = float(finished_at if finished_at is not None else time())
+            terminal_event["finished_at"] = finished_at_value
             event = {
                 "id": revision,
                 "run_id": run_id,
@@ -397,11 +316,11 @@ class MemoryRunRepository:
                 "payload": terminal_event,
                 "payload_inline": None,
                 "payload_blob_id": None,
-                "created_at": finished_at,
+                "created_at": finished_at_value,
             }
             run["status"] = str(status)
-            run["finished_at"] = finished_at
-            run["updated_at"] = finished_at
+            run["finished_at"] = finished_at_value
+            run["updated_at"] = finished_at_value
             run["event_count"] = revision
             if error:
                 run["metadata"] = {**run["metadata"], "error": error}
@@ -432,12 +351,6 @@ class MemoryRunRepository:
             run["status"] = str(status)
             run["updated_at"] = time()
             return deepcopy(run)
-
-    def mark_unfinished_as_interrupted(self) -> list[str]:
-        run_ids = [run["run_id"] for run in self.list_active()]
-        for run_id in run_ids:
-            self.finish_run(run_id, "interrupted", "interrupted on startup")
-        return run_ids
 
     def merge_metadata(
         self,

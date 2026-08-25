@@ -9,7 +9,7 @@ from .perf import get_profiler
 from .persistence.blob_store import BlobStore
 from .persistence.database import SQLitePersistence
 from .persistence.repository import tool_result_preview
-from .runs.timeline import RunTimelineReducer
+from .runs.timeline import RunTimelineReducer, validate_terminal_timeline_snapshot
 from .tool_visibility import is_housekeeping_tool
 
 
@@ -150,13 +150,37 @@ class TranscriptAssembler:
             str(run.get("status") or "running"),
             str((run.get("metadata") or {}).get("error") or "") or None,
         )
+        return self._run_snapshot_from_reducer(run, reducer)
+
+    def restored_run_snapshot(
+        self,
+        run: dict[str, Any],
+        timeline_snapshot: dict[str, Any],
+    ) -> dict[str, Any]:
+        run_id = str(run.get("run_id") or run.get("id") or "")
+        revision = validate_terminal_timeline_snapshot(run, timeline_snapshot)
+        reducer = RunTimelineReducer.restore(timeline_snapshot)
+        return self._run_snapshot_from_reducer(
+            run,
+            reducer,
+            revision=revision,
+        )
+
+    def _run_snapshot_from_reducer(
+        self,
+        run: dict[str, Any],
+        reducer: RunTimelineReducer,
+        *,
+        revision: int | None = None,
+    ) -> dict[str, Any]:
+        run_id = str(run.get("run_id") or run.get("id") or "")
         calls, results = self._load_run_tool_data(run)
         return {
             "scope": "run",
             "run_id": run_id,
             "conversation_id": str(run.get("conversation_id") or ""),
             "node_id": None,
-            "revision": int(run.get("event_count") or len(events)),
+            "revision": int(run.get("event_count") if revision is None else revision),
             "status": str(run.get("status") or "running"),
             "items": self._run_items(run, reducer, calls, results, complete=True),
         }
@@ -276,16 +300,6 @@ class TranscriptAssembler:
                 results[call_id] = result
         return calls, results
 
-    def patch_for_run_event(self, run_id: str, event: dict[str, Any]) -> dict[str, Any] | None:
-        return TranscriptPatchSession(self, run_id).feed(event)
-
-    def patch_for_run_buffer(self, run_id: str, events: list[dict[str, Any]]) -> dict[str, Any] | None:
-        session = TranscriptPatchSession(self, run_id)
-        patch = None
-        for event in events:
-            patch = session.feed(event)
-        return patch
-
     def stream_from_run_events(self, run_id: str, events: list[dict[str, Any]]) -> dict[str, Any]:
         session = TranscriptPatchSession(self, run_id)
         for event in events:
@@ -294,25 +308,6 @@ class TranscriptAssembler:
 
     def patch_session(self, run_id: str, revision_floor: int | None = None) -> "TranscriptPatchSession":
         return TranscriptPatchSession(self, run_id, revision_floor)
-
-    def user_items_for_node(self, conversation_id: str, node_id: str) -> list[dict[str, Any]]:
-        with self.persistence.connect() as conn:
-            node = conn.execute(
-                """
-                SELECT id, parent_id, depth, child_order, tool_permission_mode, task_context_mode, created_at, updated_at
-                FROM nodes
-                WHERE conversation_id = ? AND id = ?
-                """,
-                (conversation_id, node_id),
-            ).fetchone()
-            if node is None:
-                return []
-            messages = self._load_messages(conn, conversation_id, [node_id]).get(node_id, [])
-        return [
-            self._user_item(conversation_id, node, message)
-            for message in messages
-            if message.get("role") == "user" and not message.get("hidden")
-        ]
 
     def live_node_items(
         self,

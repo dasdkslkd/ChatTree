@@ -33,7 +33,7 @@ function testMainPageDerivesPendingItemsFromActiveRuns() {
   // 只对主会话、待落地的 chat run 显示发送中气泡
   assert.match(
     mainPage,
-    /run\.conversationId === currentConversation\.id\s*&& run\.pendingUserMessage\s*&& \(run\.status === 'streaming' \|\| run\.status === 'waiting_approval'\)\s*&& shouldPatchRunIntoMainConversation\(run\)\s*&& \(!run\.nodeId \|\| !landedNodeIds\.has\(run\.nodeId\)\),/,
+    /run\.conversationId === currentConversation\.id\s*&& run\.pendingUserMessage\s*&& \(run\.status === 'streaming' \|\| run\.status === 'waiting_approval'\)\s*&& shouldPatchRunIntoMainConversation\(run\)\s*&& isRunVisibleInSelectedTranscript\(run, selectedBranchTipId, currentBranchNodeIds\)\s*&& \(!run\.nodeId \|\| !landedNodeIds\.has\(run\.nodeId\)\),/,
   );
   assert.match(mainPage, /id: `pending:\$\{run\.runId\}`,/);
   assert.match(mainPage, /content: run\.pendingUserMessage as string,/);

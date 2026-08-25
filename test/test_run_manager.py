@@ -117,6 +117,7 @@ def test_run_journal_rejects_conflicting_terminal_retry(tmp_path):
         "event_index": 0,
         "payload": {
             "type": "run_finished",
+            "kind": "subagent",
             "status": "completed",
             "error": None,
             "terminal_result": {"result": "ok"},

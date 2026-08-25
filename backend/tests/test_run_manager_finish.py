@@ -23,7 +23,8 @@ class FlakyFinishRepository:
         error=None,
         *,
         timeline_snapshot=None,
-        terminal_result=None,
+        terminal_event=None,
+        finished_at=None,
     ):
         self.calls += 1
         if self.calls == 1:
@@ -206,52 +207,31 @@ def test_create_run_hydration_failure_terminalizes_committed_row():
     asyncio.run(scenario())
 
 
-def test_finish_does_not_bulk_persist_live_events():
-    class FailOneRunOnceRepository(MemoryRunRepository):
-        def __init__(self) -> None:
-            super().__init__()
-            self.bulk_append_calls = 0
-
-        def append_indexed_events(self, run_id, events):
-            self.bulk_append_calls += 1
-            raise AssertionError("finish must materialize a snapshot, not bulk events")
-
+def test_finish_replaces_live_events_with_terminal_snapshot():
     async def scenario() -> None:
-        repository = FailOneRunOnceRepository()
+        repository = MemoryRunRepository()
         manager = RunManager(repository=repository)
-        failed_run = await manager.create_run(
+        run = await manager.create_run(
             conversation_id="conv-1",
             kind=RunKind.CHAT,
         )
-        healthy_run = await manager.create_run(
-            conversation_id="conv-1",
-            kind=RunKind.SUBAGENT,
-        )
         await manager.append_event(
-            failed_run.run_id,
-            {"status": "content", "content": "not persisted"},
+            run.run_id,
+            {"status": "content", "content": "materialized"},
         )
 
-        healthy = await manager.finish_run(
-            healthy_run.run_id,
-            RunStatus.COMPLETED,
-        )
-        recovered = await manager.finish_run(
-            failed_run.run_id,
+        finished = await manager.finish_run(
+            run.run_id,
             RunStatus.COMPLETED,
         )
 
-        assert healthy.status is RunStatus.COMPLETED
-        assert recovered.status is RunStatus.COMPLETED
-        assert repository.get_run(healthy_run.run_id)["status"] == "completed"
-        persisted_failed = repository.get_run(failed_run.run_id)
-        assert persisted_failed["status"] == "completed"
-        assert repository.bulk_append_calls == 0
-        assert [
-            event["payload"]["status"]
-            for event in repository.read_events(failed_run.run_id, 0)
-            if event["payload"].get("type") == "run_finished"
-        ] == ["completed"]
+        assert finished.status is RunStatus.COMPLETED
+        assert repository.get_timeline_snapshot(run.run_id)["state"]["answer"] == (
+            "materialized"
+        )
+        events = repository.read_events(run.run_id, 0)
+        assert len(events) == 1
+        assert events[0]["payload"]["type"] == "run_finished"
         await manager.close()
 
     asyncio.run(scenario())

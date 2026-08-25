@@ -14,6 +14,7 @@ from backend.core.config.types import StreamStatus
 from backend.core.runs import RunKind, RunManager, RunStatus
 from backend.core.slash import SlashCommandDispatcher
 from backend.core.transcript import TranscriptAssembler
+from backend.tests.run_test_support import finish_repository_run
 
 
 TRANSCRIPT_ITEM_TYPES = {
@@ -566,8 +567,8 @@ def test_snapshot_splits_same_node_process_items_by_run_id(tmp_path):
         target_node_id=node_id,
         summary="second",
     )
-    run_repository.finish_run(first_run, "completed", None)
-    run_repository.finish_run(second_run, "failed", "boom")
+    finish_repository_run(run_repository, first_run, "completed")
+    finish_repository_run(run_repository, second_run, "failed", "boom")
     repository.add_tool_call(
         conversation_id,
         node_id,
@@ -615,7 +616,7 @@ def test_live_stream_aggregates_previous_run_blocks_into_single_process_item(tmp
         target_node_id=node_id,
         summary="round-2",
     )
-    run_repository.finish_run(first_run, "completed", None)
+    finish_repository_run(run_repository, first_run, "completed")
     repository.add_message(
         conversation_id,
         node_id,
@@ -706,7 +707,7 @@ def test_snapshot_restores_assistant_answer_status_from_corresponding_run(tmp_pa
         target_node_id=node_id,
         summary="answer",
     )
-    run_repository.finish_run(run_id, "failed", "boom")
+    finish_repository_run(run_repository, run_id, "failed", "boom")
     repository.add_message(
         conversation_id,
         node_id,
@@ -1042,7 +1043,7 @@ def test_final_patch_uses_canonical_process_blocks_instead_of_live_buffer(tmp_pa
         metadata={"run_id": run_id},
         message_id="reasoning-final",
     )
-    run_repository.finish_run(run_id, "completed")
+    finish_repository_run(run_repository, run_id, "completed")
     assembler = TranscriptAssembler(persistence)
     session = assembler.patch_session(run_id)
     session.feed({
@@ -2411,7 +2412,7 @@ def test_continuation_session_clears_stale_run_status_error(tmp_path):
     failed_run = run_repository.create_run(
         conversation_id, kind="chat", target_node_id=node_id, summary="原始"
     )
-    run_repository.finish_run(failed_run, "failed", "ConnectTimeout")
+    finish_repository_run(run_repository, failed_run, "failed", "ConnectTimeout")
 
     assembler = TranscriptAssembler(persistence)
     # 失败 run 自身会话：落一条 run_status 错误项

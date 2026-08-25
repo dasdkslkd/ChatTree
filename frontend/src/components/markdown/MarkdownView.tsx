@@ -7,8 +7,7 @@ import {
   type ReactNode,
   type HTMLAttributes,
 } from 'react';
-import { Check, Copy, ChevronRight } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { Check, Copy } from 'lucide-react';
 import { useThemeStore } from '@/store/themeStore';
 import { SyntaxHighlighter, oneDark, oneLight } from './languages';
 
@@ -119,31 +118,5 @@ export function MarkdownView({ content, enableMermaid = false }: { content: stri
         {content}
       </MarkdownContent>
     </Suspense>
-  );
-}
-
-export function ThinkingBlock({ reasoning, streaming }: { reasoning: string; streaming?: boolean }) {
-  const [expanded, setExpanded] = useState(false);
-  if (!reasoning) return null;
-  const label = streaming ? '思考中' : '思考完成';
-  return (
-    <div className={cn('thought', expanded && 'expanded')}>
-      <button
-        type="button"
-        className="thought-head"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-      >
-        <ChevronRight className="thought-chevron" />
-        <span>{label}</span>
-      </button>
-      <div className="thought-body-shell" aria-hidden={!expanded}>
-        <div className="thought-body-clip">
-          <div className="thought-body custom-scrollbar">
-            {reasoning}
-          </div>
-        </div>
-      </div>
-    </div>
   );
 }

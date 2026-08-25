@@ -74,6 +74,7 @@ import {
   profileStorageKey,
 } from '../runtime/profileStorage';
 import { useRunManager } from '../hooks/useRunManager';
+import { useRunTranscript } from '../hooks/useRunTranscript';
 import { streamManager, type StreamState } from '../services/streamManager';
 import { slashRegistry } from '../services/slashRegistry';
 import {
@@ -153,7 +154,7 @@ import {
   type TranscriptScrollTarget,
 } from '../utils/transcriptItems';
 import { createTaskPanelItem } from '../utils/activeTask';
-import { MarkdownView, ThinkingBlock } from '../components/markdown/MarkdownView';
+import { MarkdownView } from '../components/markdown/MarkdownView';
 import { SyntaxHighlighter, oneDark } from '../components/markdown/languages';
 import {
   getBrowserStorage,
@@ -752,9 +753,22 @@ export default function ChatPage() {
       requestNodeId?: string,
       anchorNodeId?: string | null,
     ) => {
-      await streamManager.startStream(convId, request, pending, requestNodeId, anchorNodeId);
+      const started = await streamManager.startStream(convId, request, pending, requestNodeId, anchorNodeId);
+      const startedAnchorNodeId = started?.anchor_node_id ?? null;
+      if (
+        request.focus_new_node !== false
+        && startedAnchorNodeId
+        && startedAnchorNodeId !== (anchorNodeId ?? requestNodeId ?? null)
+        && useConversationStore.getState().currentConversation?.id === convId
+      ) {
+        useConversationStore.getState().setCurrentNodeIdLocal(startedAnchorNodeId);
+        await Promise.all([
+          useConversationStore.getState().loadTree(convId),
+          loadTranscriptSnapshot(convId, startedAnchorNodeId),
+        ]);
+      }
     },
-    [],
+    [loadTranscriptSnapshot],
   );
   const [localStreamingConversationCounts, setLocalStreamingConversationCounts] = useState<Map<string, number>>(() => new Map());
   const [backendActiveStreamConversationCounts, setBackendActiveStreamConversationCounts] = useState<Map<string, number>>(() => new Map());
@@ -925,6 +939,10 @@ export default function ChatPage() {
     }
     return null;
   }, [activeRunStates, selectedSideRunId, sidePanelRunStates, sideRunGroups]);
+  const selectedSubagentRunId = selectedSideRunItem?.run.kind === 'subagent'
+    ? selectedSideRunItem.run.runId
+    : null;
+  const selectedRunTranscript = useRunTranscript(selectedSubagentRunId);
 
   const currentBranchStreamingRunIds = useMemo(
     () => activeRunStates
@@ -960,7 +978,13 @@ export default function ChatPage() {
         id: `pending:${run.runId}`,
         content: run.pendingUserMessage as string,
       }));
-  }, [activeRunStates, currentConversation, transcriptItems]);
+  }, [
+    activeRunStates,
+    currentBranchNodeIds,
+    currentConversation,
+    selectedBranchTipId,
+    transcriptItems,
+  ]);
 
   useEffect(() => {
     const conversationId = currentConversation?.id;
@@ -991,6 +1015,25 @@ export default function ChatPage() {
       setSelectedSideRunId(null);
     }
   }, [selectedSideRunId, selectedSideRunItem]);
+
+  useEffect(() => {
+    const conversationId = currentConversation?.id;
+    const runId = selectedSideRunId;
+    if (!conversationId || !runId) return;
+    const run = streamManager.getConversationStates(conversationId)
+      .find((candidate) => candidate.runId === runId);
+    if (
+      run
+      && SIDE_RUN_KINDS.has(run.kind)
+      && run.kind !== 'subagent'
+      && (run.status === 'streaming' || run.status === 'waiting_approval' || run.status === 'stopping')
+    ) {
+      void streamManager.resumeStream(run.runId).catch(() => {});
+    }
+    return () => {
+      if (run?.kind !== 'subagent') streamManager.detachRun(runId);
+    };
+  }, [currentConversation?.id, selectedSideRunId]);
 
   const visibleQueuedMessages = useMemo(
     () => queuedMessages
@@ -1495,6 +1538,7 @@ export default function ChatPage() {
       const visible = getCurrentVisibleTranscriptTip();
       if (!visible || visible.conversationId !== patch.conversation_id) return;
       if (!shouldPatchRunIntoMainConversation(sourceRun)) return;
+      if (!patch.node_id) return;
       const statusItem = patch.operations
         .filter(op => op.op === 'upsert')
         .map(op => op.item)
@@ -1650,13 +1694,10 @@ export default function ChatPage() {
       } else {
         await messageApi.rejectTool(conversationId, item.tool_call_id, item.node_id);
       }
-      void streamManager.resumeStream(
-        conversationId,
-        item.node_id,
-        item.run_id,
-        item.node_id,
-        'chat',
-      ).catch((error) => {
+      const sourceRun = streamManager.getConversationStates(conversationId)
+        .find((run) => run.runId === item.run_id);
+      if (sourceRun?.kind === 'subagent') return;
+      void streamManager.resumeStream(item.run_id).catch((error) => {
         setToolApprovalError({ [item.id]: error instanceof Error ? error.message : '工具审批后接收流失败' });
       });
     } catch (error) {
@@ -1829,7 +1870,7 @@ export default function ChatPage() {
     if (currentBranchHasStreamingChat && autoScrollRef.current) {
       scrollToBottom();
     }
-  }, [currentBranchHasStreamingChat, scrollToBottom]);
+  }, [currentBranchHasStreamingChat, scrollToBottom, transcriptItems]);
 
   // 内容异步增高（懒加载 Markdown/公式/代码高亮等）时，若处于底部则继续贴底
   useEffect(() => {
@@ -1911,30 +1952,42 @@ export default function ChatPage() {
         const activeStreams = await messageApi.getAllActiveStreams();
         if (cancelled) return;
         const counts = new Map<string, number>();
+        const currentConversationId = currentConversationIdRef.current;
+        const currentConversationRuns = currentConversationId
+          ? activeStreams.filter((item) => item.conversation_id === currentConversationId)
+          : [];
+        let unresolvedRunCount = 0;
+        if (currentConversationId) {
+          unresolvedRunCount = await streamManager.reconcileRuns(
+            currentConversationId,
+            currentConversationRuns,
+          );
+        }
+        if (cancelled) return;
         for (const item of activeStreams) {
-          if (!item.conversation_id) continue;
           counts.set(item.conversation_id, (counts.get(item.conversation_id) ?? 0) + 1);
           if (
             item.done
-            || item.conversation_id !== currentConversationIdRef.current
+            || item.conversation_id !== currentConversationId
             || item.kind !== 'chat'
-            || (!item.run_id && !item.target_node_id && !item.node_id)
           ) {
             continue;
           }
-          void streamManager.resumeStream(
-            item.conversation_id,
-            item.target_node_id ?? item.node_id,
-            item.run_id ?? undefined,
-            item.anchor_node_id ?? null,
-            item.kind ?? 'chat',
-          ).catch(() => {});
+          void streamManager.resumeStream(item.run_id).catch(() => {});
         }
         setBackendActiveStreamConversationCounts(counts);
-        scheduleNextSync(activeStreams.filter((item) => !item.done).length);
+        scheduleNextSync(activeStreams.filter((item) => !item.done).length + unresolvedRunCount);
       } catch {
         if (!cancelled) setBackendActiveStreamConversationCounts(new Map());
-        scheduleNextSync(0);
+        const conversationId = currentConversationIdRef.current;
+        const hasUnresolvedRuns = conversationId
+          ? streamManager.getConversationStates(conversationId).some((run) => (
+              run.status === 'streaming'
+              || run.status === 'waiting_approval'
+              || run.status === 'stopping'
+            ))
+          : false;
+        scheduleNextSync(hasUnresolvedRuns ? 1 : 0);
       }
     };
 
@@ -2681,11 +2734,26 @@ export default function ChatPage() {
         </div>
       )}
       {draft.run.kind === 'command' && renderCommandRunBody(draft.run)}
-      {draft.showStreamBlock && draft.run.kind !== 'command' && (
+      {draft.showStreamBlock && draft.run.kind === 'subagent' && (
+        <TranscriptList
+          items={selectedRunTranscript.runId === draft.run.runId ? selectedRunTranscript.state.items : []}
+          isLoading={selectedRunTranscript.runId === draft.run.runId && selectedRunTranscript.loading}
+          transcriptError={selectedRunTranscript.runId === draft.run.runId ? selectedRunTranscript.error : null}
+          onCopyItem={handleCopyTranscriptItem}
+          onApprovePlan={handleApprovePlan}
+          onRejectPlan={handleRejectPlan}
+          onAnswerPlanQuestion={handleAnswerPlanQuestion}
+          onApproveTool={handleApproveTool}
+          onRejectTool={handleRejectTool}
+          planActionPending={planActionPending}
+          planErrorByItem={planError}
+          toolApprovalPending={toolApprovalPending}
+          toolApprovalErrorByItem={toolApprovalError}
+          renderItem={renderTranscriptItem}
+        />
+      )}
+      {draft.showStreamBlock && draft.run.kind !== 'command' && draft.run.kind !== 'subagent' && (
         <div className="min-w-0">
-          {draft.run.reasoning && (
-            <ThinkingBlock reasoning={draft.run.reasoning} streaming={draft.run.status === 'streaming' && draft.run.reasoningActive} />
-          )}
           {draft.run.content && (
             <div
               className="max-w-full min-w-0 rounded-lg px-3 py-2 text-sm leading-relaxed prose prose-sm max-w-none [&_p]:m-0"
@@ -2694,7 +2762,7 @@ export default function ChatPage() {
               <MarkdownView content={draft.run.content} />
             </div>
           )}
-          {!draft.run.reasoning && !draft.run.content && draft.run.status === 'streaming' && (
+          {!draft.run.content && draft.run.status === 'streaming' && (
             <div className="flex items-center gap-2 px-3 py-2 text-sm" style={{ color: 'var(--fg-tertiary)' }}>
               <Loader2 className="h-4 w-4 animate-spin" style={{ color: 'var(--icon-accent)' }} />
               <span>运行中...</span>

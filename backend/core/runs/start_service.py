@@ -202,6 +202,12 @@ class RunStartCoordinator:
                 if not isinstance(task, asyncio.Task):
                     raise TypeError("run bootstrap must return an asyncio.Task")
                 self.producer_registry.register(record.run_id, task)
+                refreshed = await self.run_manager.get_idempotent_run(
+                    idempotency_key=spec.idempotency.key,
+                    request_fingerprint=spec.idempotency.request_fingerprint,
+                )
+                if refreshed is not None:
+                    record = refreshed
             else:
                 await self._settle_pending_terminalization(record.run_id)
                 refreshed = await self.run_manager.get_idempotent_run(

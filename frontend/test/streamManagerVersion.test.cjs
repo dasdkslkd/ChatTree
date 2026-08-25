@@ -25,16 +25,39 @@ class RetryableApiError extends Error {
   }
 }
 
-const calls = { start: 0, attach: [] };
+const calls = { start: 0, attach: [], listConversation: 0 };
 const messageApi = {
   async startRun() {
     calls.start += 1;
-    return { run_id: 'run-1', created: true, status: 'running' };
+    return {
+      run_id: 'run-1',
+      created: true,
+      status: 'running',
+      kind: matchedRunKind || 'chat',
+      anchor_node_id: matchedRunKind === 'subagent' ? 'node-fork' : null,
+      target_node_id: null,
+    };
   },
 };
 const runsApi = {
   attach: null,
+  async get(runId) {
+    return {
+      run_id: runId,
+      conversation_id: 'conv-1',
+      kind: 'subagent',
+      status: 'running',
+      event_count: 1,
+      created_at: 100,
+      updated_at: 100,
+    };
+  },
+  async listConversation() {
+    calls.listConversation += 1;
+    return [];
+  },
 };
+let matchedRunKind = null;
 
 const originalLoad = Module._load;
 const originalWindow = globalThis.window;
@@ -42,7 +65,13 @@ Module._load = function loadStub(request, parent, isMain) {
   if (request === '../api/message') return { messageApi };
   if (request === '../api/runs') return { runsApi };
   if (request === '../api/errors') return { ChatTreeApiError: RetryableApiError };
-  if (request === './slashRegistry') return { slashRegistry: { match: () => null } };
+  if (request === './slashRegistry') {
+    return {
+      slashRegistry: {
+        match: () => matchedRunKind ? { command: { run_kind: matchedRunKind } } : null,
+      },
+    };
+  }
   if (request === '../perf/client') return { flushPerfEvents: async () => {} };
   if (request === '../perf/marks') {
     return { perfNow: () => 0, recordMark() {}, recordSpan() {} };
@@ -132,12 +161,157 @@ async function testSubscribeReceivesConversationId(StreamManager) {
   }
 }
 
+async function testForkRunIsVisibleWithoutAutomaticSubscription(StreamManager) {
+  calls.attach.length = 0;
+  matchedRunKind = 'subagent';
+  const manager = new StreamManager();
+  try {
+    const started = await manager.startStream(
+      'conv-1',
+      { content: '/fork test_child_timeline' },
+      '/fork test_child_timeline',
+      'node-parent',
+      'node-parent',
+    );
+    const state = manager.getConversationStates('conv-1')[0];
+    assert.equal(started.anchor_node_id, 'node-fork');
+    assert.equal(state.runId, 'run-1');
+    assert.equal(state.kind, 'subagent');
+    assert.equal(state.status, 'streaming');
+    assert.equal(state.anchorNodeId, 'node-fork');
+    assert.equal(state.abortController, null);
+    assert.deepEqual(calls.attach, [], 'a newly started fork must wait for explicit selection before subscribing');
+    manager.trackRun({
+      run_id: 'run-1',
+      conversation_id: 'conv-1',
+      kind: 'subagent',
+      status: 'completed',
+      anchor_node_id: 'node-fork',
+      target_node_id: null,
+      event_count: 3,
+      created_at: 100,
+      updated_at: 200,
+      finished_at: 200,
+    });
+    const completedState = manager.getConversationStates('conv-1')[0];
+    assert.equal(completedState.status, 'completed');
+    assert.equal(completedState.anchorNodeId, 'node-fork');
+  } finally {
+    matchedRunKind = null;
+  }
+}
+
+function testTrackRunRegistersSideRunWithoutSubscribing(StreamManager) {
+  calls.attach.length = 0;
+  const manager = new StreamManager();
+  manager.trackRun({
+    run_id: 'child-1',
+    conversation_id: 'conv-1',
+    kind: 'subagent',
+    status: 'running',
+    anchor_node_id: 'node-1',
+    target_node_id: null,
+    created_by_run_id: 'run-parent',
+    cancellation_parent_run_id: null,
+    summary: 'explorer: inspect',
+    event_count: 1,
+    metadata: { agent_name: 'explorer' },
+    created_at: 100,
+    updated_at: 100,
+  });
+
+  const state = manager.getConversationStates('conv-1')[0];
+  assert.equal(state.runId, 'child-1');
+  assert.equal(state.kind, 'subagent');
+  assert.equal(state.status, 'streaming');
+  assert.equal(state.createdByRunId, 'run-parent');
+  assert.equal(state.abortController, null, 'run discovery must not subscribe to the child stream');
+  assert.deepEqual(calls.attach, []);
+}
+
+async function testParentControlEventDiscoversChildImmediately(StreamManager) {
+  let release;
+  calls.attach.length = 0;
+  runsApi.attach = async function* attach(runId) {
+    calls.attach.push(runId);
+    yield {
+      type: 'run_discovered',
+      source_run_id: runId,
+      event_index: 1,
+      run: {
+        run_id: 'child-from-patch',
+        conversation_id: 'conv-1',
+        kind: 'subagent',
+        status: 'running',
+        anchor_node_id: 'node-1',
+        target_node_id: null,
+        created_by_run_id: runId,
+        cancellation_parent_run_id: null,
+        summary: 'explorer: inspect',
+        event_count: 1,
+        metadata: { agent_name: 'explorer' },
+        created_at: 100,
+        updated_at: 100,
+      },
+    };
+    await new Promise((resolve) => { release = resolve; });
+  };
+  const manager = new StreamManager();
+  const started = manager.startStream('conv-1', { content: 'spawn child' }, 'spawn child');
+  await tick();
+  await tick();
+
+  const child = manager.getConversationStates('conv-1')
+    .find((state) => state.runId === 'child-from-patch');
+  assert.ok(child, 'child_run_started must register the child before the parent finishes');
+  assert.equal(child.abortController, null);
+  release();
+  await started;
+}
+
+async function testReconcileUsesOneConversationSnapshot(StreamManager) {
+  calls.listConversation = 0;
+  const manager = new StreamManager();
+  manager.trackRun({
+    run_id: 'child-reconcile',
+    conversation_id: 'conv-1',
+    kind: 'subagent',
+    status: 'running',
+    event_count: 1,
+    created_at: 100,
+    updated_at: 100,
+  });
+  runsApi.listConversation = async () => {
+    calls.listConversation += 1;
+    return [{
+      run_id: 'child-reconcile',
+      conversation_id: 'conv-1',
+      kind: 'subagent',
+      status: 'completed',
+      event_count: 3,
+      created_at: 100,
+      updated_at: 200,
+    }];
+  };
+
+  await manager.reconcileRuns('conv-1', []);
+  await manager.reconcileRuns('conv-1', []);
+
+  const state = manager.getConversationStates('conv-1')[0];
+  assert.equal(state.status, 'completed');
+  assert.equal(calls.listConversation, 1, 'terminal reconciliation must use one batch request');
+}
+
 async function main() {
   try {
     const { StreamManager } = require(path.join(__dirname, '../src/services/streamManager.ts'));
     await testSnapshotCachedUntilVersionChanges(StreamManager);
     await testStreamStateHasNoDurationField(StreamManager);
     await testSubscribeReceivesConversationId(StreamManager);
+    await testForkRunIsVisibleWithoutAutomaticSubscription(StreamManager);
+    testTrackRunRegistersSideRunWithoutSubscribing(StreamManager);
+    await testParentControlEventDiscoversChildImmediately(StreamManager);
+    await testReconcileUsesOneConversationSnapshot(StreamManager);
     console.log('streamManager version/no-duration/subscribe tests passed');
   } finally {
     Module._load = originalLoad;

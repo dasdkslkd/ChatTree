@@ -12,23 +12,81 @@ from backend.api.routes import notifications as notifications_route
 from backend.api.routes import plans as plans_route
 from backend.api.routes import runs as runs_route
 from backend.api.routes import tool_results as tool_results_route
+from backend.core.config.types import Message
 from backend.core.persistence.blob_store import BlobStore
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.plan_repository import SQLitePlanRepository
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.plans import PlanLedger
-from backend.core.runs import RunManager
+from backend.core.runs import RunJournal, RunManager
 from backend.core.transcript import TranscriptAssembler
 
 
-def client_for(assembler: TranscriptAssembler, run_manager: RunManager | None = None) -> TestClient:
+def test_plan_action_stream_skips_empty_delta_before_patch_projection(tmp_path):
+    class ChatManagerStub:
+        async def send_message_stream(self, **_kwargs):
+            yield {"status": "content", "content": ""}
+            yield {"status": "content", "content": "answer"}
+
+    class PatchSessionStub:
+        def __init__(self):
+            self.payloads = []
+
+        def feed(self, payload):
+            assert payload is not None
+            self.payloads.append(payload)
+            return None
+
+    class AssemblerStub:
+        def __init__(self):
+            self.session = PatchSessionStub()
+
+        def patch_session(self, _run_id, _revision):
+            return self.session
+
+    async def scenario():
+        manager = RunManager(journal=RunJournal(tmp_path))
+        run = await manager.create_run(
+            conversation_id="conversation",
+            kind="chat",
+            target_node_id="node",
+        )
+        assembler = AssemblerStub()
+        stream = plans_route._plan_action_stream(
+            conversation_id="conversation",
+            node_id="node",
+            call={},
+            tool_message=Message({"role": "tool", "content": ""}),
+            first_patch={"revision": 0},
+            run=run,
+            chat_manager=ChatManagerStub(),
+            run_manager=manager,
+            assembler=assembler,
+            permission_mode="plan",
+        )
+
+        output = [item async for item in stream]
+
+        assert output[-1] == "data: [DONE]\n\n"
+        assert any(payload.get("content") == "answer" for payload in assembler.session.payloads)
+        assert all(payload.get("content") != "" for payload in assembler.session.payloads)
+
+    asyncio.run(scenario())
+
+
+def client_for(
+    assembler: TranscriptAssembler,
+    run_manager: RunManager | None = None,
+    *,
+    raise_server_exceptions: bool = True,
+) -> TestClient:
     app = FastAPI()
     app.include_router(conversations_route.router)
     app.include_router(runs_route.router)
     app.state.transcript_assembler = assembler
     app.state.run_manager = run_manager or RunManager(repository=SQLiteRunRepository(assembler.persistence))
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
 
 
 def test_subagent_run_transcript_routes_are_run_scoped(tmp_path):
@@ -119,59 +177,179 @@ def test_subagent_run_transcript_routes_are_run_scoped(tmp_path):
     )
     assert snapshot["items"][1]["content"] == "final child answer"
 
+    generic_stream = client.get(f"/runs/{run_id}/events")
+    assert generic_stream.status_code == 400
+    assert generic_stream.json()["detail"] == (
+        "subagent 运行必须使用 run transcript events"
+    )
+
     stream = client.get(
         f"/runs/{run_id}/transcript/events",
         params={"from_revision": 0},
     )
-    assert stream.status_code == 200
-    payloads = [
-        json.loads(line[6:])
-        for line in stream.text.splitlines()
-        if line.startswith("data: ") and line != "data: [DONE]"
-    ]
-    assert payloads
-    assert all(payload["scope"] == "run" for payload in payloads)
-    assert all(payload["node_id"] is None for payload in payloads)
-    assert [payload["revision"] for payload in payloads] == list(
-        range(1, snapshot["revision"] + 1)
-    )
-    assert any(
-        operation.get("item", {}).get("type") == "assistant_answer"
-        for payload in payloads
-        for operation in payload["operations"]
-    )
+    assert stream.status_code == 409
+    assert stream.json()["detail"] == {
+        "code": "snapshot_required",
+        "run_id": run_id,
+        "requested_revision": 0,
+        "snapshot_revision": snapshot["revision"],
+    }
 
-    resumed = client.get(
+    current = client.get(
         f"/runs/{run_id}/transcript/events",
-        params={"from_revision": 1},
+        params={"from_revision": snapshot["revision"]},
     )
-    resumed_payloads = [
-        json.loads(line[6:])
-        for line in resumed.text.splitlines()
-        if line.startswith("data: ") and line != "data: [DONE]"
-    ]
-    assert [payload["revision"] for payload in resumed_payloads] == list(
-        range(2, snapshot["revision"] + 1)
-    )
-    first_tool = next(
-        block
-        for payload in resumed_payloads
-        for operation in payload["operations"]
-        if operation["op"] == "upsert" and operation["item"]["type"] == "assistant_process"
-        for block in operation["item"]["blocks"]
-        if block["type"] == "tool_call"
-    )
-    assert first_tool["status"] == "running"
-    assert first_tool["result_preview"] is None
+    assert current.status_code == 200
+    assert current.text == "data: [DONE]\n\n"
 
     ahead = client.get(
         f"/runs/{run_id}/transcript/events",
         params={"from_revision": snapshot["revision"] + 1},
     )
     assert ahead.status_code == 409
+    assert ahead.json()["detail"]["code"] == "cursor_ahead"
+
+    restarted_manager = RunManager(
+        repository=SQLiteRunRepository(persistence),
+        journal=RunJournal(tmp_path / "restart-journal"),
+    )
+    restarted = client_for(TranscriptAssembler(persistence), restarted_manager).get(
+        f"/runs/{run_id}/transcript"
+    )
+    assert restarted.status_code == 200
+    assert restarted.json() == snapshot
 
     parent = assembler.snapshot(conversation_id, anchor_node_id)
     assert [item["type"] for item in parent["items"]] == ["user_message"]
+
+
+def test_run_transcript_stream_replays_suffix_when_run_finishes_before_body_starts(tmp_path):
+    persistence = SQLitePersistence(tmp_path)
+    persistence.initialize()
+    chat = ChatRepository(persistence)
+    conversation_id = chat.create_conversation(title="Transcript finish race")
+    node_id = chat.create_node(conversation_id, parent_id=None, child_order=0)
+    manager = RunManager(
+        repository=SQLiteRunRepository(persistence),
+        journal=RunJournal(tmp_path / "journal"),
+    )
+    assembler = TranscriptAssembler(persistence)
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="subagent",
+            anchor_node_id=node_id,
+        )
+        await manager.append_event(run.run_id, {
+            "event_type": "reasoning",
+            "content": "race reasoning",
+        })
+        await manager.append_event(run.run_id, {
+            "status": "content",
+            "content": "race answer",
+        })
+        from_revision = 1
+        response = await runs_route.stream_run_transcript_events(
+            run.run_id,
+            from_revision=from_revision,
+            run_manager=manager,
+            transcript_assembler=assembler,
+        )
+        finished = await manager.finish_run(run.run_id, "completed")
+        chunks = [chunk async for chunk in response.body_iterator]
+        body = "".join(
+            chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
+            for chunk in chunks
+        )
+        payloads = [
+            json.loads(line[6:])
+            for line in body.splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+        assert [payload["revision"] for payload in payloads] == list(
+            range(from_revision + 1, finished.event_count + 1)
+        )
+        assert payloads[-1]["status"] == "completed"
+        assert body.endswith("data: [DONE]\n\n")
+
+    asyncio.run(scenario())
+
+
+def test_finished_run_transcript_requires_atomic_timeline_snapshot(tmp_path):
+    persistence = SQLitePersistence(tmp_path)
+    persistence.initialize()
+    chat = ChatRepository(persistence)
+    conversation_id = chat.create_conversation(title="Missing run snapshot")
+    node_id = chat.create_node(conversation_id, parent_id=None, child_order=0)
+    manager = RunManager(repository=SQLiteRunRepository(persistence))
+
+    async def finish_run():
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="subagent",
+            target_node_id=node_id,
+        )
+        await manager.append_event(run.run_id, {
+            "event_type": "subagent_result",
+            "content": "answer",
+        })
+        await manager.finish_run(run.run_id, "completed")
+        return run.run_id
+
+    run_id = asyncio.run(finish_run())
+    with persistence.connect() as conn:
+        conn.execute("DELETE FROM run_timeline_snapshots WHERE run_id = ?", (run_id,))
+
+    response = client_for(TranscriptAssembler(persistence), manager).get(
+        f"/runs/{run_id}/transcript"
+    )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "finished run is missing its timeline snapshot"
+
+
+def test_finished_run_transcript_rejects_snapshot_status_mismatch(tmp_path):
+    persistence = SQLitePersistence(tmp_path)
+    persistence.initialize()
+    chat = ChatRepository(persistence)
+    conversation_id = chat.create_conversation(title="Invalid timeline snapshot")
+    manager = RunManager(repository=SQLiteRunRepository(persistence))
+
+    async def finish_run():
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="subagent",
+        )
+        await manager.append_event(run.run_id, {
+            "event_type": "subagent_result",
+            "content": "answer",
+        })
+        await manager.finish_run(run.run_id, "completed")
+        return run.run_id
+
+    run_id = asyncio.run(finish_run())
+    snapshot = manager.repository.get_timeline_snapshot(run_id)
+    assert snapshot is not None
+    snapshot["state"]["status"] = "error"
+    with persistence.connect() as conn:
+        conn.execute(
+            """
+            UPDATE run_timeline_snapshots
+            SET payload_inline = ?, payload_blob_id = NULL
+            WHERE run_id = ?
+            """,
+            (json.dumps(snapshot, ensure_ascii=False), run_id),
+        )
+
+    response = client_for(
+        TranscriptAssembler(persistence),
+        manager,
+        raise_server_exceptions=False,
+    ).get(f"/runs/{run_id}/transcript")
+
+    assert response.status_code == 500
+    assert manager.repository.get_timeline_snapshot(run_id)["state"]["status"] == "error"
 
 
 class _PlanActionChatManager:
@@ -422,7 +600,7 @@ def test_plan_approve_stream_updates_tool_result_without_user_message_or_node(tm
         target_node_id=node_id,
         summary="plan",
     )
-    run_repository.finish_run(run_id, "completed", None)
+    asyncio.run(RunManager(repository=run_repository).finish_run(run_id, "completed"))
     plan_id = plan_repository.create_plan(
         conversation_id,
         entered_node_id=node_id,

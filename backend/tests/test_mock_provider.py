@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 sys.path.insert(0, ".")
 
@@ -23,6 +24,8 @@ from mock_provider.scripts import (
 )
 from mock_provider.server import create_app
 
+from backend.api.routes import messages as messages_route
+from backend.api.routes.messages import SendMessageRequest
 from backend.core.agents.runtime import AgentRuntime
 from backend.core.agents.subagent_executor import SubagentExecutor
 from backend.core.agents.types import AgentSource
@@ -37,7 +40,7 @@ from backend.core.model.providers.openai_compatible import OpenAICompatibleProvi
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
-from backend.core.runs import RunKind, RunManager
+from backend.core.runs import RunJournal, RunKind, RunManager, RunStartCoordinator
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.tools.code.common import CodeToolConfig
@@ -748,7 +751,7 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     registry = CapabilityRegistry()
     registry.add_agents([
         AgentDefinition(
-            name="timeline-agent",
+            name="implementer",
             system_prompt="Execute the requested deterministic mock scenario.",
             tools=["read"],
             permission_mode="auto_approve",
@@ -758,31 +761,76 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
         chat_manager=manager,
         run_manager=run_manager,
         capability_registry=registry,
+        run_start_coordinator=RunStartCoordinator(run_manager),
     )
 
     async def run_child():
-        run = await executor.start(
+        request = Request({
+            "type": "http",
+            "method": "POST",
+            "path": f"/api/v1/conversations/{conversation_id}/messages/runs",
+            "headers": [],
+            "query_string": b"",
+            "server": ("test", 80),
+            "client": ("test", 123),
+            "scheme": "http",
+            "root_path": "",
+            "http_version": "1.1",
+            "state": {"request_id": "mock-fork-route"},
+        })
+        response = await messages_route.start_message_run(
             conversation_id=conversation_id,
-            agent_name="timeline-agent",
-            input_data="test_child_timeline",
-            parent_node_id=anchor_node_id,
-            provider_id="mock",
-            model_id="mock-model",
-            permission_mode="auto_approve",
-            workspace=conversation.metadata["workspace"],
+            body=SendMessageRequest(
+                content="/fork test_child_timeline",
+                parent_node_id=anchor_node_id,
+                provider_id="mock",
+                model_id="mock-model",
+                tool_permission_mode="auto_approve",
+            ),
+            http_request=request,
+            idempotency_key="mock-fork-route",
+            chat_manager=manager,
+            run_manager=run_manager,
+            coordinator=executor.run_start_coordinator,
+            subagent_executor=executor,
+            workflow_manager=object(),
         )
-        producer = executor.producer_registry.task_for(run["run_id"])
+        started = json.loads(response.body)
+        producer = executor.producer_registry.task_for(started["run_id"])
         assert producer is not None
         await producer
-        return run["run_id"]
+        return started
 
-    child_run_id = asyncio.run(run_child())
+    started = asyncio.run(run_child())
+    child_run_id = started["run_id"]
     child_run = run_manager.get_run(child_run_id)
     assert child_run is not None
+    assert started["kind"] == "subagent"
+    assert started["anchor_node_id"] == child_run["anchor_node_id"]
+    assert started["anchor_node_id"] != anchor_node_id
     assert child_run["status"] == "completed"
-    child_transcript = assembler.run_snapshot(
+    child_requests = [
+        request
+        for request in state.requests
+        if request.get("stream")
+        and any(
+            message.get("role") == "user"
+            and message.get("content") == "test_child_timeline"
+            for message in request.get("messages") or []
+        )
+    ]
+    assert child_requests
+    assert all(
+        message.get("content") != "/fork test_child_timeline"
+        for request in child_requests
+        for message in request.get("messages") or []
+        if message.get("role") == "user"
+    )
+    timeline_snapshot = run_manager.repository.get_timeline_snapshot(child_run_id)
+    assert timeline_snapshot is not None
+    child_transcript = assembler.restored_run_snapshot(
         child_run,
-        run_manager.read_events(child_run_id, 0),
+        timeline_snapshot,
     )
     child_events = run_manager.read_events(child_run_id, 0)
     event_types = [
@@ -816,6 +864,22 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     assert child_transcript["scope"] == "run"
     assert child_transcript["node_id"] is None
 
+    restarted_manager = RunManager(
+        repository=SQLiteRunRepository(manager.chat_repository.persistence),
+        journal=RunJournal(tmp_path / "restart-journal"),
+    )
+    restarted_run = restarted_manager.get_run(child_run_id)
+    assert restarted_run is not None
+    restarted_snapshot = restarted_manager.repository.get_timeline_snapshot(child_run_id)
+    assert restarted_snapshot is not None
+    restarted_transcript = TranscriptAssembler(
+        manager.chat_repository.persistence
+    ).restored_run_snapshot(restarted_run, restarted_snapshot)
+    assert restarted_transcript["items"] == child_transcript["items"]
+    assert [item["id"] for item in restarted_transcript["items"]] == [
+        item["id"] for item in child_transcript["items"]
+    ]
+
     with manager.chat_repository.persistence.connect() as conn:
         tool_calls = conn.execute(
             "SELECT node_id, run_id, call_index FROM tool_calls WHERE run_id = ? ORDER BY call_index",
@@ -848,6 +912,65 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
         parent_after["items"],
         ensure_ascii=False,
     )
+
+
+def test_long_reasoning_uses_compact_v1_run_journal(tmp_path, mock_config):
+    _base_url, _state = mock_config
+    manager = _make_chat_manager(tmp_path)
+    conversation = _create_conversation(manager, tmp_path, "mock long reasoning")
+    run_manager = RunManager(
+        repository=SQLiteRunRepository(manager.chat_repository.persistence),
+        journal=RunJournal(tmp_path / "journal"),
+    )
+    registry = CapabilityRegistry()
+    registry.add_agents([AgentDefinition(
+        name="reasoning-agent",
+        system_prompt="Run the deterministic mock scenario.",
+        tools=[],
+        permission_mode="auto_approve",
+    )])
+    executor = SubagentExecutor(
+        chat_manager=manager,
+        run_manager=run_manager,
+        capability_registry=registry,
+    )
+
+    async def scenario():
+        run = await executor.start(
+            conversation_id=conversation.metadata["id"],
+            agent_name="reasoning-agent",
+            input_data="test_long_reasoning pause=1",
+            parent_node_id=conversation.current_node_id,
+            provider_id="mock",
+            model_id="mock-model",
+            permission_mode="auto_approve",
+            workspace=conversation.metadata["workspace"],
+        )
+        producer = executor.producer_registry.task_for(run["run_id"])
+        assert producer is not None
+        for _ in range(100):
+            if any(
+                event.get("event_type") == "reasoning"
+                for event in run_manager.read_events(run["run_id"], 0)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        path = run_manager.journal.list_run_files()[0]
+        raw = path.read_bytes()
+        assert len(raw) <= 65536 + 8192
+        rows = [
+            json.loads(line)
+            for line in raw.decode("utf-8").splitlines()
+        ]
+        run_id_bytes = run["run_id"].encode()
+        assert run_id_bytes not in raw
+        header = rows[0]
+        reasoning_row = next(row for row in rows[1:] if row[1] == "reasoning_delta")
+        assert header["v"] == 1
+        assert len(reasoning_row[2]["text"]) == 65536
+        await producer
+
+    asyncio.run(scenario())
 
 
 def test_chat_manager_tool_verify_default_without_file(tmp_path, mock_config):

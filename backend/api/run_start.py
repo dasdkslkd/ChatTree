@@ -29,6 +29,9 @@ class RunStartResponse(BaseModel):
     run_id: str
     created: bool
     status: str
+    kind: str
+    anchor_node_id: str | None
+    target_node_id: str | None
 
 
 def run_start_openapi_responses() -> dict[int, dict]:
@@ -85,6 +88,9 @@ def run_start_response(result: RunStartResult) -> JSONResponse:
         run_id=result.run.run_id,
         created=result.created,
         status=result.run.status.value,
+        kind=result.run.kind.value,
+        anchor_node_id=result.run.anchor_node_id,
+        target_node_id=result.run.target_node_id,
     )
     return JSONResponse(
         status_code=202 if result.created else 200,

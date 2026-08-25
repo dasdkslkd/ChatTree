@@ -41,7 +41,7 @@ def test_main_wires_legacy_chat_files_and_canonical_tool_results():
     assert "ToolManager(runtime_config, chat_repository=chat_repository)" in main_source
     assert "tool_manager.register(MemoryTool(memory_store))" in main_source
     assert "app.state.memory_store = memory_store" in main_source
-    assert "run_repository.mark_unfinished_as_interrupted()" in main_source
+    assert "RunManager.recover_incomplete_runs(" in main_source
 
 
 def test_default_config_uses_chattree_home(monkeypatch, tmp_path):

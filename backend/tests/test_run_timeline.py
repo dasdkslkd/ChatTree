@@ -1,4 +1,10 @@
-from backend.core.runs.timeline import RunTimelineReducer, build_terminal_snapshot
+import pytest
+
+from backend.core.runs.timeline import (
+    RunTimelineReducer,
+    build_terminal_snapshot,
+    validate_terminal_timeline_snapshot,
+)
 
 
 def test_run_timeline_snapshot_round_trips_semantic_state():
@@ -49,3 +55,22 @@ def test_run_timeline_filters_housekeeping_tools_from_live_entries():
 
     assert reducer.snapshot()["tool_calls"] == []
     assert reducer.snapshot()["entries"] == []
+
+
+def test_terminal_timeline_snapshot_rejects_semantic_status_mismatch():
+    run = {
+        "run_id": "run-child",
+        "conversation_id": "conv-1",
+        "kind": "subagent",
+        "status": "completed",
+        "event_count": 1,
+    }
+    snapshot, _terminal = build_terminal_snapshot(
+        {**run, "event_count": 0},
+        [],
+        "failed",
+        "broken",
+    )
+
+    with pytest.raises(ValueError, match="status mismatch"):
+        validate_terminal_timeline_snapshot(run, snapshot)

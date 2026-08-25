@@ -526,7 +526,10 @@ async def _startup_interruption_persists_released_task_outcome_case(tmp_path):
         task_binding=binding,
     )
 
-    interrupted = run_manager.repository.mark_unfinished_as_interrupted()
+    interrupted = RunManager.recover_incomplete_runs(
+        run_manager.repository,
+        run_manager.journal,
+    )
 
     assert child.run_id in interrupted
     record = run_manager.repository.get_run(child.run_id)

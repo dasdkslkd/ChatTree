@@ -577,7 +577,6 @@ class CommandExecutor:
                 "shell_id": self.shell_profile.id,
                 "pid": process.pid,
             })
-            await self.run_manager.flush_run_events(run_id)
             if await self.run_manager.is_stop_requested(run_id):
                 await self._kill_process_tree(process)
             readers = [
@@ -712,7 +711,6 @@ class CommandExecutor:
             "pid": process.pid,
             "backend": "popen",
         })
-        await self.run_manager.flush_run_events(run_id)
         if await self.run_manager.is_stop_requested(run_id):
             await self._kill_process_tree(process)
         readers = [
@@ -837,4 +835,3 @@ class suppress_process_lookup:
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         return exc_type in {ProcessLookupError}
-

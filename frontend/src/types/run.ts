@@ -1,3 +1,5 @@
+import type { TranscriptPatch } from './transcript';
+
 export type RunKind = 'chat' | 'side_question' | 'subagent' | 'command' | 'workflow' | 'workflow_step' | 'direct_response';
 export type RunStatus = 'queued' | 'running' | 'waiting_approval' | 'stopping' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'stopped';
 
@@ -19,18 +21,11 @@ export interface RunRecord {
   finished_at?: number | null;
 }
 
-export interface RunEventPayload {
-  run_id: string;
-  conversation_id?: string;
-  kind?: RunKind | string;
-  status?: string;
-  event_type?: string;
-  event_index?: number;
-  created_by_run_id?: string | null;
-  cancellation_parent_run_id?: string | null;
-  target_node_id?: string | null;
-  content?: string | null;
-  reasoning?: string | null;
-  error?: string | null;
-  payload?: unknown;
+export interface RunDiscoveredEvent {
+  type: 'run_discovered';
+  source_run_id: string;
+  event_index: number;
+  run: RunRecord;
 }
+
+export type RunStreamEvent = TranscriptPatch | RunDiscoveredEvent;

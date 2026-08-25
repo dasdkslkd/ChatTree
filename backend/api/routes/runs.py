@@ -118,11 +118,34 @@ async def _subscribe_sse(
         profiler.mark("sse.done", run_id=run_id, route="runs", emitted_events=emitted)
         yield _format_sse_data("[DONE]")
         return
+
+    def project(payload: Dict[str, Any]) -> Dict[str, Any] | None:
+        event_type = str(payload.get("event_type") or payload.get("type") or "")
+        if event_type != "child_run_started":
+            return patch_session.feed(payload)
+        child = payload.get("child_run")
+        if not isinstance(child, dict):
+            raise RuntimeError("child_run_started event is missing child_run")
+        event_index = payload.get("event_index")
+        if not isinstance(event_index, int):
+            raise RuntimeError("child_run_started event is missing event_index")
+        discovered_run = dict(child)
+        discovered_run.setdefault("conversation_id", payload.get("conversation_id"))
+        discovered_run.setdefault("created_by_run_id", run_id)
+        return {
+            "type": "run_discovered",
+            "source_run_id": run_id,
+            "event_index": event_index,
+            "run": public_run_dict(discovered_run),
+        }
+
     with profiler.span("sse.replay", run_id=run_id, from_event=from_event, route="runs"):
         for payload in run_manager.read_events(run_id, 0):
             if int(payload.get("event_index") or 0) >= max(0, int(from_event or 0)):
                 break
-            patch_session.feed(payload, emit=False)
+            event_type = str(payload.get("event_type") or payload.get("type") or "")
+            if event_type != "child_run_started":
+                patch_session.feed(payload, emit=False)
     with profiler.span("sse.subscribe", run_id=run_id, from_event=from_event, route="runs"):
         async for payload in _subscribed_run_events(run_manager, run_id, from_event):
             if payload is None:
@@ -131,20 +154,20 @@ async def _subscribe_sse(
             if first_event:
                 profiler.mark("sse.first_event", run_id=run_id, route="runs")
                 first_event = False
-            patch = patch_session.feed(payload)
-            if patch is None:
+            stream_event = project(payload)
+            if stream_event is None:
                 continue
             emitted += 1
-            yield _format_sse_data(patch)
+            yield _format_sse_data(stream_event)
     if first_event:
         run = run_manager.get_run(run_id)
         if run and run.get("status") in finished_status_values:
             for payload in run_manager.read_events(run_id, from_event):
-                patch = patch_session.feed(payload)
-                if patch is None:
+                stream_event = project(payload)
+                if stream_event is None:
                     continue
                 emitted += 1
-                yield _format_sse_data(patch)
+                yield _format_sse_data(stream_event)
     profiler.mark("sse.done", run_id=run_id, route="runs", emitted_events=emitted)
     yield _format_sse_data("[DONE]")
 
@@ -158,14 +181,26 @@ async def _subscribe_run_transcript_sse(
     run = run_manager.get_run(run_id)
     if run is None:
         return
+    finished_status_values = {status.value for status in FINISHED_RUN_STATUSES}
+    finished = run.get("status") in finished_status_values
+    final_revision = int(run.get("event_count") or 0)
+    if finished and from_revision == final_revision:
+        yield _format_sse_data("[DONE]")
+        return
+
     history = run_manager.read_events(run_id, 0)
+    if finished:
+        indexes = [int(event.get("event_index", -1)) for event in history]
+        if indexes != list(range(final_revision)):
+            raise RuntimeError(
+                f"completed run {run_id} has no continuous in-memory transcript suffix"
+            )
     session = transcript_assembler.run_patch_session(run, from_revision)
     session.prime([
         event
         for event in history
         if int(event.get("event_index") or 0) < from_revision
     ])
-    finished_status_values = {status.value for status in FINISHED_RUN_STATUSES}
 
     def render(payload: dict[str, Any]) -> str:
         latest = run_manager.get_run(run_id) or run
@@ -173,10 +208,8 @@ async def _subscribe_run_transcript_sse(
             latest = {**latest, "status": payload["status"]}
         return _format_sse_data(session.feed(payload, run=latest))
 
-    if run.get("status") in finished_status_values:
-        for payload in history:
-            if int(payload.get("event_index") or 0) < from_revision:
-                continue
+    if finished:
+        for payload in history[from_revision:]:
             yield render(payload)
         yield _format_sse_data("[DONE]")
         return
@@ -201,7 +234,10 @@ async def list_active_runs(
         item["node_id"] = item.get("target_node_id")
         item["done"] = False
         if run_id:
-            item["stream_url"] = f"/api/v1/runs/{run_id}/events"
+            if item.get("kind") == "subagent":
+                item["stream_url"] = f"/api/v1/runs/{run_id}/transcript/events"
+            else:
+                item["stream_url"] = f"/api/v1/runs/{run_id}/events"
         runs.append(item)
     return runs
 
@@ -238,10 +274,15 @@ async def get_run_transcript(
         raise HTTPException(status_code=404, detail="运行不存在")
     if run.get("kind") != "subagent":
         raise HTTPException(status_code=400, detail="当前仅支持 subagent transcript")
-    return transcript_assembler.run_snapshot(
-        run,
-        run_manager.read_events(run_id, 0),
-    )
+    if run.get("status") in {status.value for status in FINISHED_RUN_STATUSES}:
+        timeline_snapshot = run_manager.repository.get_timeline_snapshot(run_id)
+        if timeline_snapshot is None:
+            raise HTTPException(
+                status_code=500,
+                detail="finished run is missing its timeline snapshot",
+            )
+        return transcript_assembler.restored_run_snapshot(run, timeline_snapshot)
+    return transcript_assembler.run_snapshot(run, run_manager.read_events(run_id, 0))
 
 
 @router.get("/runs/{run_id}/transcript/events")
@@ -259,7 +300,22 @@ async def stream_run_transcript_events(
     revision = max(0, int(from_revision or 0))
     event_count = int(run.get("event_count") or 0)
     if revision > event_count:
-        raise HTTPException(status_code=409, detail="transcript revision 超出当前运行前沿")
+        raise HTTPException(status_code=409, detail={
+            "code": "cursor_ahead",
+            "run_id": run_id,
+            "requested_revision": revision,
+            "snapshot_revision": event_count,
+        })
+    if (
+        run.get("status") in {status.value for status in FINISHED_RUN_STATUSES}
+        and revision < event_count
+    ):
+        raise HTTPException(status_code=409, detail={
+            "code": "snapshot_required",
+            "run_id": run_id,
+            "requested_revision": revision,
+            "snapshot_revision": event_count,
+        })
     return StreamingResponse(
         _subscribe_run_transcript_sse(
             run_manager,
@@ -305,6 +361,11 @@ async def stream_run_events(
     run = run_manager.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="运行不存在")
+    if run.get("kind") == "subagent":
+        raise HTTPException(
+            status_code=400,
+            detail="subagent 运行必须使用 run transcript events",
+        )
     transcript_assembler = get_transcript_assembler(request)
     return StreamingResponse(
         _subscribe_sse(run_manager, transcript_assembler, run_id, from_event),

@@ -14,7 +14,7 @@ from backend.core.runs.idempotency import (
     RunReferenceConversationMismatchError,
     RunReferenceNotFoundError,
 )
-from backend.core.runs.timeline import build_terminal_snapshot, select_terminal_result
+from backend.core.runs.timeline import validate_terminal_timeline_snapshot
 
 from .blob_store import BlobStore
 from .content import INLINE_TEXT_LIMIT, StoredText
@@ -462,73 +462,6 @@ class SQLiteRunRepository:
             self.persistence.reclaim_blobs()
         return deleted
 
-    def append_event(self, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        with self.persistence.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            event_row = self._append_event_in_connection(conn, run_id, payload)
-        return self._event_from_row(event_row)
-
-    def append_events(self, run_id: str, payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not payloads:
-            return []
-        rows = []
-        with self.persistence.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            for payload in payloads:
-                rows.append(self._append_event_in_connection(conn, run_id, payload))
-        return [self._event_from_row(row) for row in rows]
-
-    def append_indexed_events(
-        self,
-        run_id: str,
-        events: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        if not events:
-            return []
-        ordered = sorted(events, key=lambda event: int(event["event_index"]))
-        rows = []
-        with self.persistence.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            run = conn.execute(
-                """
-                SELECT conversation_id, kind, target_node_id, event_count
-                FROM runs
-                WHERE id = ?
-                """,
-                (run_id,),
-            ).fetchone()
-            if run is None:
-                raise KeyError(run_id)
-            expected_index = int(run["event_count"])
-            updated_at = float(ordered[-1].get("created_at") or time())
-            for event in ordered:
-                event_index = int(event["event_index"])
-                if event_index != expected_index:
-                    raise ValueError(
-                        f"run {run_id} expected event_index {expected_index}, got {event_index}"
-                    )
-                rows.append(
-                    self._insert_indexed_event_in_connection(
-                        conn,
-                        run_id,
-                        run,
-                        event_index=event_index,
-                        payload=dict(event["payload"]),
-                        created_at=float(event.get("created_at") or time()),
-                    )
-                )
-                expected_index += 1
-            conn.execute(
-                """
-                UPDATE runs
-                SET event_count = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (expected_index, updated_at, run_id),
-            )
-        return [self._event_from_row(row) for row in rows]
-
     def read_events(self, run_id: str, from_event: int = 0) -> list[dict[str, Any]]:
         with self.persistence.connect() as conn:
             rows = conn.execute(
@@ -548,8 +481,9 @@ class SQLiteRunRepository:
         status: str,
         error: str | None = None,
         *,
-        timeline_snapshot: dict[str, Any] | None = None,
-        terminal_result: dict[str, Any] | None = None,
+        timeline_snapshot: dict[str, Any],
+        terminal_event: dict[str, Any],
+        finished_at: float | None = None,
     ) -> dict[str, Any]:
         status_value = str(status)
         with self.persistence.connect() as conn:
@@ -564,59 +498,13 @@ class SQLiteRunRepository:
                 return self._run_from_row(row)
 
             run = self._run_from_row(row)
-            event_rows = conn.execute(
-                """
-                SELECT *
-                FROM run_events
-                WHERE run_id = ?
-                ORDER BY event_index
-                """,
-                (run_id,),
-            ).fetchall()
-            stored_events: list[dict[str, Any]] = []
-            for event_row in event_rows:
-                payload_text = event_row["payload_inline"]
-                if payload_text is None and event_row["payload_blob_id"]:
-                    payload_text = BlobStore(self.persistence).get_text_in_connection(
-                        conn,
-                        str(event_row["payload_blob_id"]),
-                    )
-                stored_events.append({
-                    "event_index": int(event_row["event_index"]),
-                    "payload": self._load_json(payload_text) or {},
-                })
-            selected_result = terminal_result or select_terminal_result(
-                str(run["kind"]),
-                stored_events,
-            )
-            if timeline_snapshot is None:
-                timeline_snapshot, terminal_event = build_terminal_snapshot(
-                    run,
-                    stored_events,
-                    status_value,
-                    error,
-                    terminal_result=selected_result,
-                )
-            else:
-                revision = int(timeline_snapshot.get("revision") or 0)
-                terminal_event = {
-                    "type": "run_finished",
-                    "run_id": run_id,
-                    "conversation_id": run["conversation_id"],
-                    "kind": run["kind"],
-                    "target_node_id": run["target_node_id"],
-                    "status": status_value,
-                    "error": error,
-                    "event_index": revision - 1,
-                }
-                if selected_result:
-                    terminal_event["terminal_result"] = selected_result
-
             revision = int(timeline_snapshot.get("revision") or 0)
-            if revision <= 0 or str(timeline_snapshot.get("run_id") or "") != run_id:
-                raise ValueError("invalid run timeline snapshot")
-            if int(terminal_event["event_index"]) != revision - 1:
-                raise ValueError("terminal event must end the timeline snapshot")
+            terminal_event = dict(terminal_event)
+            validate_terminal_timeline_snapshot(
+                {**run, "status": status_value, "event_count": revision},
+                timeline_snapshot,
+                terminal_event=terminal_event,
+            )
 
             metadata = dict(run["metadata"])
             if error:
@@ -632,8 +520,8 @@ class SQLiteRunRepository:
                 if task_outcome is not None:
                     metadata["task_outcome"] = task_outcome
 
-            finished_at = time()
-            terminal_event["finished_at"] = finished_at
+            finished_at_value = float(finished_at if finished_at is not None else time())
+            terminal_event["finished_at"] = finished_at_value
             stored_snapshot = self._store_text_content(
                 conn,
                 self._json_field(timeline_snapshot) or "{}",
@@ -662,8 +550,8 @@ class SQLiteRunRepository:
                     revision,
                     stored_snapshot.inline,
                     stored_snapshot.blob_id,
-                    finished_at,
-                    finished_at,
+                    finished_at_value,
+                    finished_at_value,
                 ),
             )
             conn.execute("DELETE FROM run_events WHERE run_id = ?", (run_id,))
@@ -673,7 +561,7 @@ class SQLiteRunRepository:
                 row,
                 event_index=revision - 1,
                 payload=terminal_event,
-                created_at=finished_at,
+                created_at=finished_at_value,
             )
             conn.execute(
                 """
@@ -689,8 +577,8 @@ class SQLiteRunRepository:
                     status_value,
                     self._json_field(metadata),
                     revision,
-                    finished_at,
-                    finished_at,
+                    finished_at_value,
+                    finished_at_value,
                     run_id,
                 ),
             )
@@ -801,59 +689,6 @@ class SQLiteRunRepository:
         with self.persistence.connect() as conn:
             conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
         self.persistence.reclaim_blobs()
-
-    def mark_unfinished_as_interrupted(self) -> list[str]:
-        placeholders = ",".join("?" for _ in FINISHED_STATUSES)
-        with self.persistence.connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT id
-                FROM runs
-                WHERE status NOT IN ({placeholders})
-                ORDER BY created_at, id
-                """,
-                tuple(sorted(FINISHED_STATUSES)),
-            ).fetchall()
-        run_ids = [str(row["id"]) for row in rows]
-        for run_id in run_ids:
-            self.finish_run(run_id, "interrupted", "interrupted on startup")
-        return run_ids
-
-    def _append_event_in_connection(
-        self,
-        conn: Any,
-        run_id: str,
-        payload: dict[str, Any],
-    ) -> Any:
-        run = conn.execute(
-            """
-            SELECT conversation_id, kind, target_node_id, event_count
-            FROM runs
-            WHERE id = ?
-            """,
-            (run_id,),
-        ).fetchone()
-        if run is None:
-            raise KeyError(run_id)
-        event_index = int(run["event_count"])
-        row = self._insert_indexed_event_in_connection(
-            conn,
-            run_id,
-            run,
-            event_index=event_index,
-            payload=payload,
-            created_at=float(time()),
-        )
-        conn.execute(
-            """
-            UPDATE runs
-            SET event_count = event_count + 1,
-                updated_at = strftime('%s', 'now')
-            WHERE id = ?
-            """,
-            (run_id,),
-        )
-        return row
 
     def _insert_indexed_event_in_connection(
         self,

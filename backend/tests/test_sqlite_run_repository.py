@@ -1,10 +1,10 @@
 import asyncio
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from backend.core.persistence.blob_store import BlobStore
 from backend.core.persistence.content import INLINE_TEXT_LIMIT
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
@@ -17,6 +17,7 @@ from backend.core.runs import (
     RunReferenceNotFoundError,
     RunStatus,
 )
+from backend.tests.run_test_support import finish_repository_run
 
 
 def _repositories(tmp_path):
@@ -29,31 +30,9 @@ def _repositories(tmp_path):
     return persistence, chat, runs, conv_id, node_id
 
 
-def test_run_repository_persists_run_events_and_replays_from_index(tmp_path):
-    _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
-
-    run_id = runs.create_run(
-        conv_id,
-        kind="chat",
-        anchor_node_id=node_id,
-        target_node_id=node_id,
-        summary="main",
-        metadata={"source": "test"},
-    )
-    runs.append_event(run_id, {"status": "content", "content": "a"})
-    runs.append_event(run_id, {"status": "content", "content": "b"})
-
-    run = runs.get_run(run_id)
-    events = runs.read_events(run_id, from_event=1)
-
-    assert run["conversation_id"] == conv_id
-    assert run["status"] == "running"
-    assert run["event_count"] == 2
-    assert run["metadata"] == {"source": "test"}
-    assert run["idempotency_key"] is None
-    assert run["request_fingerprint"] is None
-    assert [event["payload"]["content"] for event in events] == ["b"]
-    assert events[0]["payload"]["event_index"] == 1
+class _RetainingJournal(RunJournal):
+    def delete_journal(self, conversation_id, run_id):
+        return None
 
 
 def test_create_or_get_run_returns_existing_for_same_fingerprint(tmp_path):
@@ -424,95 +403,49 @@ def test_reference_deleted_after_validation_reraises_foreign_key_failure(tmp_pat
     assert runs.get_run_by_idempotency_key("op_deleted_anchor") is None
 
 
-def test_run_repository_appends_event_batches(tmp_path):
+def test_startup_recovery_interrupts_active_sql_run_without_journal(tmp_path):
     _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
     run_id = runs.create_run(conv_id, kind="chat", target_node_id=node_id)
+    journal = RunJournal(tmp_path)
 
-    returned = runs.append_events(run_id, [
-        {"status": "content", "content": "a"},
-        {"status": "content", "content": "b"},
-        {"status": "complete", "content": None},
-    ])
+    interrupted = RunManager.recover_incomplete_runs(runs, journal)
 
-    assert [event["event_index"] for event in returned] == [0, 1, 2]
-    assert runs.get_run(run_id)["event_count"] == 3
-    assert [event["payload"]["content"] for event in runs.read_events(run_id)[:2]] == ["a", "b"]
+    run = runs.get_run(run_id)
+    snapshot = runs.get_timeline_snapshot(run_id)
+    events = runs.read_events(run_id)
+    assert interrupted == [run_id]
+    assert run["status"] == "interrupted"
+    assert snapshot["revision"] == run["event_count"] == 1
+    assert len(events) == 1
+    assert events[0]["event_index"] == 0
+    assert events[0]["payload"]["type"] == "run_finished"
+    assert events[0]["payload"]["status"] == "interrupted"
 
 
-def test_run_repository_appends_indexed_event_batches_with_one_run_update(tmp_path):
+def test_startup_recovery_finishes_active_run_with_header_only_journal(tmp_path):
     _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
     run_id = runs.create_run(conv_id, kind="chat", target_node_id=node_id)
-
-    returned = runs.append_indexed_events(run_id, [
-        {
-            "run_id": run_id,
-            "event_index": 0,
-            "payload": {"status": "content", "content": "a", "event_index": 0},
-            "created_at": 1000.0,
-        },
-        {
-            "run_id": run_id,
-            "event_index": 1,
-            "payload": {"status": "content", "content": "b", "event_index": 1},
-            "created_at": 1001.0,
-        },
-    ])
-
-    assert [event["event_index"] for event in returned] == [0, 1]
-    assert [event["payload"]["content"] for event in runs.read_events(run_id)] == ["a", "b"]
-    assert runs.get_run(run_id)["event_count"] == 2
-    assert runs.get_run(run_id)["updated_at"] == 1001.0
-
-
-def test_run_repository_rejects_out_of_order_indexed_event_batches(tmp_path):
-    _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
-    run_id = runs.create_run(conv_id, kind="chat", target_node_id=node_id)
-
-    try:
-        runs.append_indexed_events(run_id, [
-            {
-                "run_id": run_id,
-                "event_index": 1,
-                "payload": {"status": "content", "content": "late", "event_index": 1},
-                "created_at": 1000.0,
-            },
-        ])
-    except ValueError as exc:
-        assert "expected event_index 0" in str(exc)
-    else:
-        raise AssertionError("append_indexed_events accepted a gap")
-
-    assert runs.read_events(run_id) == []
-    assert runs.get_run(run_id)["event_count"] == 0
-
-
-def test_run_repository_marks_interrupted_runs_on_startup(tmp_path):
-    _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
-    run_id = runs.create_run(conv_id, kind="chat", target_node_id=node_id)
-    keyed_run, keyed_created = runs.create_or_get_run(
-        conv_id,
-        kind="chat",
-        target_node_id=node_id,
-        idempotency_key="op_startup_interrupted",
-        request_fingerprint="3" * 64,
+    journal = RunJournal(tmp_path)
+    path = journal._path_for(conv_id, run_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"v": 1, "kind": "chat", "target_node_id": node_id}) + "\n",
+        encoding="utf-8",
+        newline="\n",
     )
 
-    interrupted = runs.mark_unfinished_as_interrupted()
-    replayed, replay_created = runs.create_or_get_run(
-        conv_id,
-        kind="chat",
-        target_node_id=node_id,
-        idempotency_key="op_startup_interrupted",
-        request_fingerprint="3" * 64,
-    )
+    interrupted = RunManager.recover_incomplete_runs(runs, journal)
 
-    assert run_id in interrupted
-    assert keyed_created is True
-    assert keyed_run["run_id"] in interrupted
-    assert runs.get_run(run_id)["status"] == "interrupted"
-    assert replay_created is False
-    assert replayed["run_id"] == keyed_run["run_id"]
-    assert replayed["status"] == "interrupted"
+    run = runs.get_run(run_id)
+    snapshot = runs.get_timeline_snapshot(run_id)
+    events = runs.read_events(run_id)
+    assert interrupted == [run_id]
+    assert run["status"] == "interrupted"
+    assert snapshot["revision"] == run["event_count"] == 1
+    assert len(events) == 1
+    assert events[0]["event_index"] == 0
+    assert events[0]["payload"]["type"] == "run_finished"
+    assert journal.list_run_files() == []
 
 
 def test_run_repository_does_not_interrupt_stopped_runs_on_startup(tmp_path):
@@ -525,7 +458,7 @@ def test_run_repository_does_not_interrupt_stopped_runs_on_startup(tmp_path):
             (stopped_id,),
         )
 
-    interrupted = runs.mark_unfinished_as_interrupted()
+    interrupted = RunManager.recover_incomplete_runs(runs, RunJournal(tmp_path))
 
     assert stopped_id not in interrupted
     assert running_id in interrupted
@@ -533,28 +466,26 @@ def test_run_repository_does_not_interrupt_stopped_runs_on_startup(tmp_path):
     assert runs.get_run(running_id)["status"] == "interrupted"
 
 
-def test_run_repository_stores_large_payloads_as_blobs(tmp_path):
+def test_run_manager_materializes_large_timeline_as_snapshot_blob(tmp_path):
     persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
-    run_id = runs.create_run(conv_id, kind="chat", target_node_id=node_id)
     content = "x" * (INLINE_TEXT_LIMIT + 1)
 
-    event = runs.append_event(run_id, {"status": "content", "content": content})
+    async def scenario():
+        manager = RunManager(repository=runs, journal=RunJournal(tmp_path / "journals"))
+        run = await manager.create_run(
+            conversation_id=conv_id,
+            kind="chat",
+            target_node_id=node_id,
+        )
+        await manager.append_event(
+            run.run_id,
+            {"status": "content", "content": content},
+        )
+        assert runs.read_events(run.run_id) == []
+        await manager.finish_run(run.run_id, "completed")
+        return run.run_id
 
-    with persistence.connect() as conn:
-        row = conn.execute(
-            """
-            SELECT payload_inline, payload_blob_id
-            FROM run_events
-            WHERE run_id = ? AND event_index = ?
-            """,
-            (run_id, event["event_index"]),
-        ).fetchone()
-    assert row["payload_inline"] is None
-    assert row["payload_blob_id"]
-    assert BlobStore(persistence).get_text(row["payload_blob_id"]).startswith("{")
-    assert runs.read_events(run_id)[0]["payload"]["content"] == content
-
-    runs.finish_run(run_id, "completed")
+    run_id = asyncio.run(scenario())
 
     with persistence.connect() as conn:
         assert conn.execute(
@@ -578,60 +509,34 @@ def test_run_repository_stores_large_payloads_as_blobs(tmp_path):
 
 def test_run_repository_keeps_only_semantic_terminal_result(tmp_path):
     _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
-    run_id = runs.create_run(conv_id, kind="command", target_node_id=node_id)
-    runs.append_event(run_id, {
-        "event_type": "command_exited",
-        "status": "content",
-        "content": "",
-        "exit_code": 0,
-    })
-    runs.append_event(run_id, {
-        "event_type": "text",
-        "status": "content",
-        "content": "trailing noise",
-    })
+    async def scenario():
+        manager = RunManager(repository=runs, journal=RunJournal(tmp_path / "journals"))
+        run = await manager.create_run(
+            conversation_id=conv_id,
+            kind="command",
+            target_node_id=node_id,
+        )
+        await manager.append_event(run.run_id, {
+            "event_type": "command_exited",
+            "status": "content",
+            "content": "",
+            "exit_code": 0,
+        })
+        await manager.append_event(run.run_id, {
+            "event_type": "text",
+            "status": "content",
+            "content": "trailing noise",
+        })
+        await manager.finish_run(run.run_id, "completed")
+        return run.run_id
 
-    runs.finish_run(run_id, "completed")
+    run_id = asyncio.run(scenario())
 
     events = runs.read_events(run_id)
     assert len(events) == 1
     assert events[0]["payload"]["type"] == "run_finished"
     assert events[0]["payload"]["terminal_result"]["event_type"] == "command_exited"
     assert events[0]["payload"]["terminal_result"]["exit_code"] == 0
-
-
-def test_run_repository_concurrent_large_payload_events_do_not_leak_blobs(tmp_path):
-    persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
-    run_id = runs.create_run(conv_id, kind="chat", target_node_id=node_id)
-    call_count = 24
-
-    def append(index):
-        return runs.append_event(
-            run_id,
-            {
-                "status": "content",
-                "content": f"{index}-" + ("x" * (INLINE_TEXT_LIMIT + 1024)),
-            },
-        )
-
-    with ThreadPoolExecutor(max_workers=call_count) as executor:
-        returned_events = list(executor.map(append, range(call_count)))
-
-    run = runs.get_run(run_id)
-    stored_events = runs.read_events(run_id)
-    returned_indexes = sorted(event["event_index"] for event in returned_events)
-    stored_indexes = [event["event_index"] for event in stored_events]
-
-    assert run["event_count"] == call_count
-    assert returned_indexes == list(range(call_count))
-    assert stored_indexes == list(range(call_count))
-    assert [event["payload"]["event_index"] for event in stored_events] == list(
-        range(call_count)
-    )
-    assert all(event["payload_blob_id"] for event in stored_events)
-    with persistence.connect() as conn:
-        blob_rows = conn.execute("SELECT id FROM blobs").fetchall()
-    assert len(blob_rows) == call_count
 
 
 def test_run_repository_finish_and_stop_update_status(tmp_path):
@@ -641,7 +546,7 @@ def test_run_repository_finish_and_stop_update_status(tmp_path):
     assert runs.request_stop(run_id) is True
     stopping = runs.get_run(run_id)
     assert runs.read_events(run_id) == []
-    finished = runs.finish_run(run_id, "cancelled", error="user stop")
+    finished = finish_repository_run(runs, run_id, "cancelled", "user stop")
 
     assert stopping["status"] == "stopping"
     assert finished["status"] == "cancelled"
@@ -688,12 +593,181 @@ def test_run_manager_keeps_journal_when_snapshot_transaction_fails(tmp_path):
         ) == 1
 
         recovered = SQLiteRunRepository(persistence)
-        RunManager.recover_journal_events(recovered, manager.journal)
+        RunManager.recover_incomplete_runs(recovered, manager.journal)
         restored_run = recovered.get_run(record.run_id)
         restored_snapshot = recovered.get_timeline_snapshot(record.run_id)
         assert restored_run["status"] == "completed"
         assert restored_snapshot["state"]["answer"] == "durable in journal"
         assert manager.journal.list_run_files() == []
+
+    asyncio.run(scenario())
+
+
+def test_recovery_deletes_orphan_journal(tmp_path):
+    _persistence, _chat, runs, _conv_id, _node_id = _repositories(tmp_path)
+    journal = RunJournal(tmp_path)
+    journal.append_event("orphan-conversation", "orphan-run", {
+        "event_index": 0,
+        "payload": {
+            "type": "run_started",
+            "kind": "subagent",
+        },
+    })
+
+    RunManager.recover_incomplete_runs(runs, journal)
+
+    assert journal.list_run_files() == []
+
+
+def test_recovery_preserves_journal_on_owner_target_mismatch(tmp_path, caplog):
+    _persistence, chat, runs, conv_id, node_id = _repositories(tmp_path)
+    other_node_id = chat.create_node(conv_id, parent_id=node_id)
+
+    async def scenario():
+        manager = RunManager(repository=runs, journal=RunJournal(tmp_path))
+        record = await manager.create_run(
+            conversation_id=conv_id,
+            kind="subagent",
+            target_node_id=node_id,
+        )
+        runs.update_target_node(record.run_id, other_node_id)
+
+        with caplog.at_level("ERROR"):
+            RunManager.recover_incomplete_runs(runs, RunJournal(tmp_path))
+
+        assert "target owner mismatch" in caplog.text
+        assert RunJournal(tmp_path).list_run_files()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("remove_snapshot", [False, True])
+def test_recovery_requires_atomic_finished_snapshot_before_deleting_journal(
+    tmp_path,
+    caplog,
+    remove_snapshot,
+):
+    async def scenario():
+        persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
+        journal = _RetainingJournal(tmp_path)
+        manager = RunManager(repository=runs, journal=journal)
+        record = await manager.create_run(
+            conversation_id=conv_id,
+            kind="subagent",
+            target_node_id=node_id,
+        )
+        await manager.append_event(record.run_id, {
+            "event_type": "reasoning",
+            "content": "recover semantic timeline",
+        })
+        await manager.append_event(record.run_id, {
+            "event_type": "subagent_result",
+            "content": "recovered answer",
+        })
+        finished = await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+        assert journal.list_run_files()
+        journal_terminal = journal.read_events(conv_id, record.run_id)[-1]["payload"]
+        sql_terminal = runs.read_events(record.run_id)[0]["payload"]
+        assert journal_terminal["finished_at"] == finished.finished_at
+        assert sql_terminal["finished_at"] == finished.finished_at
+        if remove_snapshot:
+            with persistence.connect() as conn:
+                conn.execute(
+                    "DELETE FROM run_timeline_snapshots WHERE run_id = ?",
+                    (record.run_id,),
+                )
+
+        with caplog.at_level("ERROR"):
+            RunManager.recover_incomplete_runs(runs, RunJournal(tmp_path))
+
+        snapshot = runs.get_timeline_snapshot(record.run_id)
+        if remove_snapshot:
+            assert snapshot is None
+            assert RunJournal(tmp_path).list_run_files()
+            assert "missing its timeline snapshot" in caplog.text
+        else:
+            assert snapshot["revision"] == finished.event_count
+            assert snapshot["state"]["answer"] == "recovered answer"
+            assert RunJournal(tmp_path).list_run_files() == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("late_index_offset", "expected_error"),
+    [(0, "terminal event is not last"), (1, "expected event_index")],
+)
+def test_recovery_preserves_invalid_finished_journal(
+    tmp_path,
+    caplog,
+    late_index_offset,
+    expected_error,
+):
+    async def scenario():
+        _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
+        journal = _RetainingJournal(tmp_path)
+        manager = RunManager(repository=runs, journal=journal)
+        record = await manager.create_run(
+            conversation_id=conv_id,
+            kind="subagent",
+            target_node_id=node_id,
+        )
+        await manager.append_event(record.run_id, {
+            "event_type": "subagent_result",
+            "content": "answer",
+        })
+        finished = await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+        path = journal.list_run_files()[0]
+        with path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps([
+                finished.event_count + late_index_offset,
+                "late_event",
+                {},
+            ]) + "\n")
+
+        with caplog.at_level("ERROR"):
+            RunManager.recover_incomplete_runs(runs, RunJournal(tmp_path))
+
+        assert RunJournal(tmp_path).list_run_files()
+        assert expected_error in caplog.text
+
+    asyncio.run(scenario())
+
+
+def test_recovery_preserves_journal_and_snapshot_on_status_mismatch(tmp_path, caplog):
+    async def scenario():
+        persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
+        journal = _RetainingJournal(tmp_path)
+        manager = RunManager(repository=runs, journal=journal)
+        record = await manager.create_run(
+            conversation_id=conv_id,
+            kind="subagent",
+            target_node_id=node_id,
+        )
+        await manager.append_event(record.run_id, {
+            "event_type": "subagent_result",
+            "content": "answer",
+        })
+        await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+        corrupted = runs.get_timeline_snapshot(record.run_id)
+        assert corrupted is not None
+        corrupted["state"]["status"] = "error"
+        with persistence.connect() as conn:
+            conn.execute(
+                """
+                UPDATE run_timeline_snapshots
+                SET payload_inline = ?, payload_blob_id = NULL
+                WHERE run_id = ?
+                """,
+                (json.dumps(corrupted, ensure_ascii=False), record.run_id),
+            )
+
+        with caplog.at_level("ERROR"):
+            RunManager.recover_incomplete_runs(runs, RunJournal(tmp_path))
+
+        assert RunJournal(tmp_path).list_run_files()
+        assert "snapshot status mismatch" in caplog.text
+        assert runs.get_timeline_snapshot(record.run_id)["state"]["status"] == "error"
 
     asyncio.run(scenario())
 
@@ -1018,7 +1092,6 @@ def test_run_manager_bind_anchor_node_preserves_cross_conversation_fk(tmp_path):
 
         assert manager.get_run(record.run_id)["anchor_node_id"] == node_id
         assert runs.get_run(record.run_id)["anchor_node_id"] == node_id
-        await manager.flush_run_events(record.run_id)
         assert not [
             event
             for event in runs.read_events(record.run_id)
@@ -1049,7 +1122,7 @@ def test_run_manager_bind_anchor_node_preserves_missing_anchor_fk(tmp_path):
     asyncio.run(scenario())
 
 
-def test_run_manager_rehydrates_repository_runs_after_restart(tmp_path):
+def test_run_manager_constructor_does_not_recover_journal(tmp_path):
     async def scenario():
         _persistence, _chat, runs, conv_id, node_id = _repositories(tmp_path)
         first = RunManager(repository=runs, journal=RunJournal(tmp_path))
@@ -1065,8 +1138,19 @@ def test_run_manager_rehydrates_repository_runs_after_restart(tmp_path):
         restarted = RunManager(repository=runs, journal=RunJournal(tmp_path))
 
         assert restarted.get_run(record.run_id)["status"] == "running"
-        assert [run["run_id"] for run in restarted.list_active(conv_id)] == [record.run_id]
-        assert restarted.read_events(record.run_id, 1)[0]["content"] == "persisted"
+        assert restarted.read_events(record.run_id, 1) == []
+
+        interrupted = RunManager.recover_incomplete_runs(
+            runs,
+            RunJournal(tmp_path),
+        )
+
+        assert interrupted == [record.run_id]
+        assert runs.get_run(record.run_id)["status"] == "interrupted"
+        assert runs.get_timeline_snapshot(record.run_id)["state"]["answer"] == (
+            "persisted"
+        )
+        assert RunJournal(tmp_path).list_run_files() == []
 
     asyncio.run(scenario())
 
@@ -1082,7 +1166,7 @@ def test_run_manager_startup_interrupts_are_visible_after_restart(tmp_path):
         )
         await first.close()
 
-        runs.mark_unfinished_as_interrupted()
+        RunManager.recover_incomplete_runs(runs, RunJournal(tmp_path))
         restarted = RunManager(repository=runs)
 
         assert restarted.list_active(conv_id) == []
@@ -1101,12 +1185,11 @@ def test_delete_runs_for_deleted_nodes_cleans_subtree_and_orphans(tmp_path):
     subtree_run = runs.create_run(
         conv_id, kind="chat", anchor_node_id=node_id, target_node_id=child_id,
     )
-    runs.append_event(subtree_run, {"status": "content", "content": "x"})
-    runs.finish_run(subtree_run, RunStatus.FAILED.value, "ReadError")
+    finish_repository_run(runs, subtree_run, RunStatus.FAILED.value, "ReadError")
 
     # 历史孤儿 run：落点早已被删（悬空）的终态 run → 应一并清扫
     orphan_run = runs.create_run(conv_id, kind="chat", anchor_node_id=node_id)
-    runs.finish_run(orphan_run, RunStatus.FAILED.value, "ConnectTimeout")
+    finish_repository_run(runs, orphan_run, RunStatus.FAILED.value, "ConnectTimeout")
 
     # 活跃 run：落点在子树内但未终态 → 不受影响
     active_run = runs.create_run(
@@ -1117,7 +1200,7 @@ def test_delete_runs_for_deleted_nodes_cleans_subtree_and_orphans(tmp_path):
     outside_run = runs.create_run(
         conv_id, kind="chat", anchor_node_id=node_id, target_node_id=node_id,
     )
-    runs.finish_run(outside_run, RunStatus.COMPLETED.value)
+    finish_repository_run(runs, outside_run, RunStatus.COMPLETED.value)
 
     deleted = runs.delete_runs_for_deleted_nodes(conv_id, [child_id])
 

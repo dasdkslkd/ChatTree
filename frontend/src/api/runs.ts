@@ -1,6 +1,6 @@
 import { apiClient } from './client';
-import type { TranscriptPatch } from '../types/transcript';
-import type { RunRecord } from '../types/run';
+import type { TranscriptPatch, TranscriptSnapshot } from '../types/transcript';
+import type { RunRecord, RunStreamEvent } from '../types/run';
 import { perfNow, recordMark, recordSpan } from '../perf/marks';
 import { leaseGuardedFetch } from './leaseFetch';
 import {
@@ -12,12 +12,21 @@ import {
 export type RunStartResponse = {
   run_id: string;
   created: boolean;
-  status: string;
+  status: RunRecord['status'];
+  kind: RunRecord['kind'];
+  anchor_node_id: string | null;
+  target_node_id: string | null;
 };
 
 export type RunAttachOptions = {
   signal?: AbortSignal;
 };
+
+export interface RunTranscriptSnapshot extends TranscriptSnapshot {
+  scope: 'run';
+  run_id: string;
+  status: RunRecord['status'];
+}
 
 async function acquireSseReader(
   response: Response,
@@ -47,7 +56,7 @@ async function acquireSseReader(
 async function* parseSseResponse(
   response: Response,
   perfAttrs: Record<string, unknown> = {},
-): AsyncGenerator<TranscriptPatch, void> {
+): AsyncGenerator<unknown, void> {
   const reader = await acquireSseReader(response);
   recordMark('stream.response_headers', { ...perfAttrs, status: response.status });
   const decoder = new TextDecoder();
@@ -85,7 +94,7 @@ async function* parseSseResponse(
           return;
         }
         const parseStarted = perfNow();
-        let parsed: TranscriptPatch;
+        let parsed: unknown;
         try {
           parsed = JSON.parse(data);
         } catch (error) {
@@ -95,9 +104,9 @@ async function* parseSseResponse(
         eventCount += 1;
         recordSpan('stream.parse_event', parseStarted, {
           ...perfAttrs,
-          event_type: parsed?.type,
-          revision: parsed?.revision,
-          operation_count: parsed?.operations?.length ?? 0,
+          event_type: (parsed as { type?: unknown })?.type,
+          revision: (parsed as { revision?: unknown })?.revision,
+          operation_count: (parsed as { operations?: unknown[] })?.operations?.length ?? 0,
         });
         yield parsed;
       }
@@ -111,7 +120,7 @@ async function* parseSseResponse(
         return;
       }
       try {
-        const parsed = JSON.parse(data) as TranscriptPatch;
+        const parsed = JSON.parse(data) as unknown;
         eventCount += 1;
         yield parsed;
       } catch (error) {
@@ -144,7 +153,26 @@ export async function* parseTranscriptPatchSseResponse(
         new Error('SSE stream returned a non transcript_patch event'),
       );
     }
-    yield chunk as unknown as TranscriptPatch;
+    yield chunk as TranscriptPatch;
+  }
+}
+
+export async function* parseRunStreamSseResponse(
+  response: Response,
+  perfAttrs: Record<string, unknown> = {},
+): AsyncGenerator<RunStreamEvent, void> {
+  for await (const chunk of parseSseResponse(response, perfAttrs)) {
+    const payload = chunk as { type?: unknown; run?: unknown };
+    if (
+      payload?.type !== 'transcript_patch'
+      && !(payload?.type === 'run_discovered' && payload.run && typeof payload.run === 'object')
+    ) {
+      throw unexpectedApiResponse(
+        response.status,
+        new Error('SSE stream returned an unsupported run event'),
+      );
+    }
+    yield chunk as RunStreamEvent;
   }
 }
 
@@ -154,10 +182,41 @@ export const runsApi = {
     return response.data;
   },
 
+  listConversation: async (conversationId: string): Promise<RunRecord[]> => {
+    const response = await apiClient.get(`/conversations/${encodeURIComponent(conversationId)}/runs`);
+    return response.data;
+  },
+
+  getTranscript: async (runId: string): Promise<RunTranscriptSnapshot> => {
+    const response = await apiClient.get<RunTranscriptSnapshot>(
+      `/runs/${encodeURIComponent(runId)}/transcript`,
+    );
+    return response.data;
+  },
+
+  streamTranscript: async function* (
+    runId: string,
+    fromRevision: number,
+    options: RunAttachOptions,
+  ): AsyncGenerator<TranscriptPatch, void> {
+    const { signal } = options;
+    const started = perfNow();
+    const query = new URLSearchParams({ from_revision: String(fromRevision) });
+    const response = await leaseGuardedFetch(
+      `/runs/${encodeURIComponent(runId)}/transcript/events?${query.toString()}`,
+      { signal },
+    );
+    recordSpan('stream.fetch', started, { run_id: runId, route: 'runs.transcript.events' });
+    yield* parseTranscriptPatchSseResponse(response, {
+      run_id: runId,
+      route: 'runs.transcript.events',
+    });
+  },
+
   attach: async function* (
     runId: string,
     options: RunAttachOptions,
-  ): AsyncGenerator<TranscriptPatch, void> {
+  ): AsyncGenerator<RunStreamEvent, void> {
     const { signal } = options;
     const started = perfNow();
     const response = await leaseGuardedFetch(
@@ -165,7 +224,7 @@ export const runsApi = {
       { signal },
     );
     recordSpan('stream.fetch', started, { run_id: runId, route: 'runs.events' });
-    yield* parseTranscriptPatchSseResponse(response, { run_id: runId, route: 'runs.events' });
+    yield* parseRunStreamSseResponse(response, { run_id: runId, route: 'runs.events' });
   },
 
   stop: async (runId: string): Promise<void> => {

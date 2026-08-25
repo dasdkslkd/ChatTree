@@ -195,7 +195,6 @@ export interface RunDraftLike {
   status: string;
   pendingUserMessage?: string | null;
   content?: string | null;
-  reasoning?: string | null;
   workflowEvents?: unknown[] | null;
   command?: { stdout?: string | null; stderr?: string | null; events?: unknown[] | null } | null;
   metadata?: Record<string, unknown> | null;
@@ -207,11 +206,11 @@ export function shouldRenderRunDraft(run: RunDraftLike): boolean {
     return run.metadata?.shell_auto_backgrounded === true
       && typeof run.metadata?.result_observed_at === 'undefined';
   }
-  if (run.kind === 'subagent' && (run.status === 'streaming' || run.status === 'waiting_approval' || run.status === 'stopping')) return true;
+  if (run.kind === 'subagent') return run.status !== 'idle';
   if ((run.kind === 'workflow' || run.kind === 'workflow_step') && (run.status === 'streaming' || run.status === 'waiting_approval' || run.status === 'stopping')) return true;
   if (run.pendingUserMessage) return true;
   if (run.status === 'error' || run.status === 'stopped' || run.status === 'stopping') return true;
-  if (run.content || run.reasoning) return true;
+  if (run.content) return true;
   if (Array.isArray(run.workflowEvents) && run.workflowEvents.length > 0) return true;
   if (run.command?.stdout || run.command?.stderr) return true;
   if (Array.isArray(run.command?.events) && run.command.events.length > 0) return true;

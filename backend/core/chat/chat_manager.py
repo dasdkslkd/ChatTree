@@ -1520,7 +1520,7 @@ class ChatManager:
             "run_kind": "chat",
             "root_run_id": run_id,
             "conversation_id": conversation_id,
-            "anchor_node_id": current_node_id,
+            "anchor_node_id": new_node["id"],
             "node_id": new_node["id"],
             "task_summary": model_content[:160],
             "task_context_mode": new_node.get("task_context_mode") or TaskContextMode.ATTACHED.value,

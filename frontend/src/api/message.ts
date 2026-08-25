@@ -1,13 +1,13 @@
 import { apiClient } from './client';
 import type { SendMessageRequest } from '../types/message';
 import type { TranscriptPatch } from '../types/transcript';
+import type { RunRecord } from '../types/run';
 import { perfNow, recordSpan } from '../perf/marks';
 import { leaseGuardedFetch } from './leaseFetch';
-import { runsApi, parseTranscriptPatchSseResponse } from './runs';
+import { parseTranscriptPatchSseResponse } from './runs';
 import type { RunStartResponse } from './runs';
 import {
   ChatTreeApiError,
-  unexpectedApiResponse,
 } from './errors';
 
 export type ToolResultSlice = {
@@ -22,23 +22,14 @@ export type ToolResultSlice = {
   content: string;
 };
 
-export interface ActiveStreamInfo {
-  run_id?: string | null;
-  conversation_id: string;
-  anchor_node_id?: string | null;
+export interface ActiveStreamInfo extends Omit<RunRecord, 'run_id' | 'kind' | 'status'> {
+  run_id: string;
   node_id: string | null;
-  target_node_id?: string | null;
-  kind?: string;
-  status?: string;
-  event_count: number;
+  kind: RunRecord['kind'];
+  status: RunRecord['status'];
   done: boolean;
-  created_at: number;
-  updated_at: number;
+  stream_url?: string;
 }
-
-export type MessageAttachStreamOptions = {
-  signal?: AbortSignal;
-};
 
 export type MessageRunStartResponse = RunStartResponse;
 
@@ -111,20 +102,6 @@ export const messageApi = {
   getAllActiveStreams: async (): Promise<ActiveStreamInfo[]> => {
     const response = await apiClient.get('/runs/active');
     return response.data;
-  },
-
-  attachStream: async function* (
-    conversationId: string,
-    nodeId: string,
-    options: MessageAttachStreamOptions,
-  ): AsyncGenerator<TranscriptPatch, void> {
-    const { signal } = options;
-    const active = await messageApi.getActiveStreams(conversationId);
-    const run = active.find((item) => item.target_node_id === nodeId || item.node_id === nodeId);
-    if (!run?.run_id) {
-      throw unexpectedApiResponse(404, new Error('No active run for node'));
-    }
-    yield* runsApi.attach(run.run_id, { signal });
   },
 
   answerPlanQuestion: async function* (

@@ -129,6 +129,7 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
         context = {
             "conversation_id": "conv_1",
             "node_id": "node_1",
+            "anchor_node_id": "parent_node_1",
             "run_id": "parent_run_1",
             "task_context_mode": "attached",
             "task_generation_id": "generation-internal",
@@ -147,6 +148,7 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.spawned["step"], 3)
         self.assertEqual(runtime.spawned["task_generation_id"], "generation-internal")
         self.assertEqual(runtime.spawned["task_revision"], 4)
+        self.assertEqual(runtime.spawned["source"].anchor_node_id, "parent_node_1")
         self.assertFalse(REMOVED_FIELDS & set(runtime.spawned))
 
         runtime = FakeAgentRuntime()
@@ -215,4 +217,8 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("task_revision", serialized)
         self.assertNotIn("task_step_position", serialized)
         self.assertEqual(child_events[0]["step"], 1)
-        self.assertEqual(parent_events[1]["payload"]["step"], 1)
+        child_started = next(
+            event for event in parent_events
+            if event.get("type") == "child_run_started"
+        )
+        self.assertEqual(child_started["child_run"]["step"], 1)

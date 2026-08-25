@@ -57,7 +57,6 @@ function run(overrides = {}) {
     status: 'streaming',
     pendingUserMessage: null,
     content: '',
-    reasoning: '',
     ...overrides,
   };
 }

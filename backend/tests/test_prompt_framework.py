@@ -895,7 +895,7 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
             def save(self, conversation):
                 return None
 
-            def tool_call_exists(self, conversation_id, tool_call_id):
+            def tool_call_exists(self, conversation_id, tool_call_id, *, run_id=None):
                 return any(call.get("tool_call_id") == tool_call_id for call in self.calls)
 
             def add_tool_call(self, *args, **kwargs):
@@ -1798,6 +1798,51 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_child_run_started_uses_control_event_not_transcript_patch(self):
+        run_manager = RunManager()
+        parent = await run_manager.create_run(
+            conversation_id="conversation-1",
+            kind=RunKind.CHAT,
+            target_node_id="assistant-node-1",
+            summary="parent",
+        )
+
+        async def collect_parent_stream():
+            return [
+                event
+                async for event in runs_route._subscribe_sse(
+                    run_manager,
+                    _TestTranscriptAssembler(),
+                    parent.run_id,
+                )
+            ]
+
+        stream_task = asyncio.create_task(collect_parent_stream())
+        await asyncio.sleep(0)
+        child = await run_manager.create_run(
+            conversation_id="conversation-1",
+            kind=RunKind.SUBAGENT,
+            anchor_node_id="assistant-node-1",
+            created_by_run_id=parent.run_id,
+            summary="reviewer: inspect",
+            metadata={"agent_name": "reviewer"},
+        )
+        await run_manager.finish_run(parent.run_id, RunStatus.COMPLETED)
+        events = await stream_task
+        payloads = [
+            json.loads(event.removeprefix("data: "))
+            for event in events
+            if event.startswith("data: {")
+        ]
+        discoveries = [payload for payload in payloads if payload["type"] == "run_discovered"]
+
+        self.assertEqual(len(discoveries), 1)
+        self.assertEqual(discoveries[0]["source_run_id"], parent.run_id)
+        self.assertEqual(discoveries[0]["run"]["run_id"], child.run_id)
+        self.assertEqual(discoveries[0]["run"]["conversation_id"], "conversation-1")
+        self.assertEqual(discoveries[0]["run"]["created_by_run_id"], parent.run_id)
+        self.assertTrue(all("started_run" not in payload for payload in payloads))
+
     async def test_create_child_run_emits_standard_created_by_event(self):
         run_manager = RunManager()
         parent = await run_manager.create_run(
@@ -1827,11 +1872,11 @@ class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
         ]
 
         self.assertEqual(len(child_events), 1)
-        self.assertEqual(child_events[0]["child_run_id"], child.run_id)
-        self.assertEqual(child_events[0]["child_kind"], RunKind.SUBAGENT.value)
-        self.assertEqual(child_events[0]["payload"]["created_by_run_id"], parent.run_id)
-        self.assertIsNone(child_events[0]["payload"]["cancellation_parent_run_id"])
-        self.assertEqual(child_events[0]["payload"]["metadata"]["agent_name"], "reviewer")
+        self.assertEqual(child_events[0]["child_run"]["run_id"], child.run_id)
+        self.assertEqual(child_events[0]["child_run"]["kind"], RunKind.SUBAGENT.value)
+        self.assertEqual(child_events[0]["child_run"]["created_by_run_id"], parent.run_id)
+        self.assertIsNone(child_events[0]["child_run"].get("cancellation_parent_run_id"))
+        self.assertEqual(child_events[0]["child_run"]["metadata"]["agent_name"], "reviewer")
 
 class DetachedSlashStopRouteTests(unittest.TestCase):
     class FakeChatManager:
@@ -2245,10 +2290,10 @@ class RuntimePolicyTests(unittest.TestCase):
                     if payload.get("event_type") == "child_run_started"
                 ]
                 self.assertEqual(len(child_events), 1)
-                self.assertEqual(child_events[0]["child_run_id"], result["run_id"])
-                self.assertEqual(child_events[0]["child_kind"], RunKind.SUBAGENT.value)
-                self.assertEqual(child_events[0]["payload"]["created_by_run_id"], parent.run_id)
-                self.assertIsNone(child_events[0]["payload"]["cancellation_parent_run_id"])
+                self.assertEqual(child_events[0]["child_run"]["run_id"], result["run_id"])
+                self.assertEqual(child_events[0]["child_run"]["kind"], RunKind.SUBAGENT.value)
+                self.assertEqual(child_events[0]["child_run"]["created_by_run_id"], parent.run_id)
+                self.assertIsNone(child_events[0]["child_run"].get("cancellation_parent_run_id"))
 
         asyncio.run(run_case())
 

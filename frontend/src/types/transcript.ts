@@ -165,7 +165,7 @@ export interface TranscriptSnapshot {
 export interface TranscriptPatch {
   type: 'transcript_patch';
   conversation_id: string;
-  node_id: string;
+  node_id: string | null;
   revision: number;
   operations: TranscriptPatchOperation[];
 }

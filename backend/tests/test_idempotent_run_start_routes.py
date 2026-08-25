@@ -238,7 +238,14 @@ def test_agent_start_requires_key_and_returns_minimal_replay_response(tmp_path):
             assert created.status_code == 202
             assert repeated.status_code == 200
             assert created.json()["run_id"] == repeated.json()["run_id"]
-            assert set(created.json()) == {"run_id", "created", "status"}
+            assert set(created.json()) == {
+                "run_id",
+                "created",
+                "status",
+                "kind",
+                "anchor_node_id",
+                "target_node_id",
+            }
             assert created.json()["created"] is True
             assert repeated.json()["created"] is False
             assert len(harness.agent_calls) == 1

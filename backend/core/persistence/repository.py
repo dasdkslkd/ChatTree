@@ -768,26 +768,23 @@ class ChatRepository:
             run_kind=str(run["kind"] or "") if run is not None else None,
         ) or tool_call_id)
 
-    def resolve_tool_call_id(
+    def tool_call_exists(
         self,
         conversation_id: str,
-        tool_call_id: str,
+        tool_call_id: str | None,
         *,
         run_id: str | None = None,
-    ) -> str:
+    ) -> bool:
+        if not tool_call_id:
+            return False
         with self.persistence.connect() as conn:
             run_id = self._existing_id(conn, "runs", conversation_id, run_id)
-            return self._tool_call_id_for_run(
+            tool_call_id = self._tool_call_id_for_run(
                 conn,
                 conversation_id,
                 tool_call_id,
                 run_id,
             )
-
-    def tool_call_exists(self, conversation_id: str, tool_call_id: str | None) -> bool:
-        if not tool_call_id:
-            return False
-        with self.persistence.connect() as conn:
             row = conn.execute(
                 """
                 SELECT 1
@@ -1261,6 +1258,7 @@ class ChatRepository:
             if tool_call_id and not self.tool_call_exists(
                 conversation_id,
                 str(tool_call_id),
+                run_id=run_id,
             ):
                 self.add_tool_call(
                     conversation_id,

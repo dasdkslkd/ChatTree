@@ -2,8 +2,9 @@ import type {
   SendMessageRequest,
 } from '../types/message';
 import type { TranscriptItem, TranscriptPatch } from '../types/transcript';
+import type { RunRecord, RunStreamEvent } from '../types/run';
 import { messageApi } from '../api/message';
-import { runsApi } from '../api/runs';
+import { runsApi, type RunStartResponse } from '../api/runs';
 import { ChatTreeApiError } from '../api/errors';
 import { slashRegistry } from './slashRegistry';
 import { flushPerfEvents } from '../perf/client';
@@ -16,8 +17,6 @@ export interface StreamState {
   version: number;
   status: 'idle' | 'streaming' | 'waiting_approval' | 'stopping' | 'completed' | 'error' | 'stopped';
   content: string;
-  reasoning: string;
-  reasoningActive: boolean;
   anchorNodeId: string | null;
   nodeId: string | null;
   targetNodeId: string | null;
@@ -93,12 +92,12 @@ interface FinishInfo {
 type FinishListener = (info: FinishInfo) => void;
 
 function mapRunStatus(status: unknown): 'streaming' | 'waiting_approval' | 'stopping' | 'completed' | 'error' | 'stopped' | null {
-  if (status === 'running' || status === 'reconnecting') return 'streaming';
+  if (status === 'queued' || status === 'running' || status === 'reconnecting') return 'streaming';
   if (status === 'waiting_approval') return 'waiting_approval';
   if (status === 'stopping') return 'stopping';
   if (status === 'complete' || status === 'completed') return 'completed';
   if (status === 'error' || status === 'failed') return 'error';
-  if (status === 'stopped' || status === 'cancelled') return 'stopped';
+  if (status === 'stopped' || status === 'cancelled' || status === 'interrupted') return 'stopped';
   return null;
 }
 
@@ -360,7 +359,6 @@ export class StreamManager {
       nodeId,
       targetNodeId: nodeId,
       conversationId: patch.conversation_id || state.conversationId,
-      reasoningActive: false,
       errorMessage: nextErrorMessage,
       toolPermissionMode: nextToolPermissionMode,
     };
@@ -369,7 +367,6 @@ export class StreamManager {
     const stateChanged = state.status !== nextStatus
       || state.errorMessage !== nextErrorMessage
       || state.toolPermissionMode !== nextToolPermissionMode
-      || state.reasoningActive !== false
       || state.nodeId !== nodeId
       || state.conversationId !== (patch.conversation_id || state.conversationId);
     if (state.kind !== 'chat' || stateChanged) {
@@ -381,7 +378,7 @@ export class StreamManager {
   private createState(
     runId: string,
     conversationId: string,
-    controller: AbortController,
+    controller: AbortController | null,
     pendingUserMessage: string | null,
     nodeId: string | null,
     kind = 'chat',
@@ -392,8 +389,6 @@ export class StreamManager {
       version: 1,
       status: 'streaming',
       content: '',
-      reasoning: '',
-      reasoningActive: false,
       anchorNodeId: anchorNodeId ?? nodeId,
       nodeId,
       targetNodeId: nodeId,
@@ -415,13 +410,98 @@ export class StreamManager {
     };
   }
 
+  trackRun(run: RunRecord): void {
+    const runId = run.run_id;
+    const mappedStatus = mapRunStatus(run.status);
+    if (!runId || !mappedStatus) return;
+    const existing = this.streams.get(runId);
+    const createdAt = Number(run.created_at || 0);
+    const normalizedCreatedAt = createdAt > 0 && createdAt < 1_000_000_000_000
+      ? createdAt * 1000
+      : createdAt || Date.now();
+    const base = existing ?? this.createState(
+      runId,
+      run.conversation_id,
+      null,
+      null,
+      run.target_node_id ?? null,
+      run.kind,
+      run.anchor_node_id ?? null,
+    );
+    const metadata = run.metadata ?? base.metadata;
+    const toolPermissionMode = typeof metadata.permission_mode === 'string'
+      ? metadata.permission_mode
+      : base.toolPermissionMode;
+    const errorMessage = mappedStatus === 'error' && typeof metadata.error === 'string'
+      ? metadata.error
+      : base.errorMessage;
+    if (
+      existing
+      && existing.status === mappedStatus
+      && existing.anchorNodeId === (run.anchor_node_id ?? existing.anchorNodeId)
+      && existing.targetNodeId === (run.target_node_id ?? existing.targetNodeId)
+      && existing.conversationId === run.conversation_id
+      && existing.kind === run.kind
+      && existing.createdByRunId === (run.created_by_run_id ?? null)
+      && existing.cancellationParentRunId === (run.cancellation_parent_run_id ?? null)
+      && existing.summary === (run.summary ?? existing.summary)
+      && existing.toolPermissionMode === toolPermissionMode
+      && existing.createdAt === normalizedCreatedAt
+      && existing.errorMessage === errorMessage
+      && JSON.stringify(existing.metadata) === JSON.stringify(metadata)
+    ) return;
+    const next: StreamState = {
+      ...base,
+      version: existing ? base.version + 1 : base.version,
+      status: mappedStatus,
+      anchorNodeId: run.anchor_node_id ?? base.anchorNodeId,
+      nodeId: run.target_node_id ?? base.nodeId,
+      targetNodeId: run.target_node_id ?? base.targetNodeId,
+      conversationId: run.conversation_id,
+      kind: run.kind,
+      createdByRunId: run.created_by_run_id ?? null,
+      cancellationParentRunId: run.cancellation_parent_run_id ?? null,
+      summary: run.summary ?? base.summary,
+      metadata,
+      toolPermissionMode,
+      createdAt: normalizedCreatedAt,
+      errorMessage,
+    };
+    this.streams.set(runId, next);
+    this.addToConversation(run.conversation_id, runId);
+    this.notify(run.conversation_id, true);
+  }
+
+  async reconcileRuns(conversationId: string, activeRuns: RunRecord[]): Promise<number> {
+    const activeRunIds = new Set(activeRuns.map((run) => run.run_id));
+    for (const run of activeRuns) this.trackRun(run);
+    const unresolved = this.getConversationStates(conversationId)
+      .filter((state) => (
+        state.status === 'streaming'
+        || state.status === 'waiting_approval'
+        || state.status === 'stopping'
+      ))
+      .filter((state) => !activeRunIds.has(state.runId));
+    if (unresolved.length === 0) return 0;
+    const unresolvedRunIds = new Set(unresolved.map((state) => state.runId));
+    const persistedRuns = await runsApi.listConversation(conversationId);
+    for (const run of persistedRuns) {
+      if (unresolvedRunIds.has(run.run_id)) this.trackRun(run);
+    }
+    return this.getConversationStates(conversationId).filter((state) => (
+      state.status === 'streaming'
+      || state.status === 'waiting_approval'
+      || state.status === 'stopping'
+    )).length;
+  }
+
   async startStream(
     conversationId: string,
     request: SendMessageRequest,
     pendingUserMessage: string | null = null,
     requestNodeId?: string,
     anchorNodeId?: string | null,
-  ): Promise<void> {
+  ): Promise<RunStartResponse | null> {
     let runId = `client_${Date.now()}_${this.tempSeq++}`;
     const abortController = new AbortController();
     const state = this.createState(
@@ -453,17 +533,45 @@ export class StreamManager {
         abortController.signal,
       );
       runId = this.replaceRunId(runId, started.run_id);
-      await this.consume(runId, () => runsApi.attach(runId, { signal: abortController.signal }));
+      const acceptedState = this.streams.get(runId);
+      if (!acceptedState) return null;
+      const acceptedStatus = mapRunStatus(started.status);
+      const canonicalStatus = acceptedStatus ?? acceptedState.status;
+      if (
+        canonicalStatus !== acceptedState.status
+        || started.kind !== acceptedState.kind
+        || started.anchor_node_id !== acceptedState.anchorNodeId
+        || started.target_node_id !== acceptedState.targetNodeId
+      ) {
+        this.streams.set(runId, {
+          ...acceptedState,
+          version: acceptedState.version + 1,
+          status: canonicalStatus,
+          kind: started.kind,
+          anchorNodeId: started.anchor_node_id,
+          targetNodeId: started.target_node_id,
+        });
+        this.notify(conversationId, true);
+      }
+      if (started.kind === 'subagent') {
+        this.detachRun(runId);
+        return started;
+      }
+      await this.consume(
+        runId,
+        abortController,
+        () => runsApi.attach(runId, { signal: abortController.signal }),
+      );
+      return started;
     } catch (err) {
       const status = err instanceof Error && err.name === 'AbortError' ? 'stopped' : 'error';
       const state = this.streams.get(runId);
-      if (!state) return;
+      if (!state) return null;
       const finalState = {
         ...state,
         version: state.version + 1,
         status,
         errorMessage: status === 'error' && err instanceof Error ? err.message : state.errorMessage,
-        reasoningActive: false,
       } as StreamState;
       this.streams.set(runId, finalState);
       this.notify(finalState.conversationId, true);
@@ -476,50 +584,39 @@ export class StreamManager {
         targetNodeId: finalState.targetNodeId,
         controller: abortController,
       });
+      return null;
     }
   }
 
-  async resumeStream(
-    conversationId: string,
-    nodeId: string | null,
-    runId?: string,
-    anchorNodeId?: string | null,
-    kind = 'chat',
-  ): Promise<void> {
-    const existing = this.getConversationStates(conversationId)
-      .find((state) => (runId && state.runId === runId) || (nodeId && state.targetNodeId === nodeId));
-    if (existing?.status === 'streaming' || existing?.status === 'stopping') return;
+  async resumeStream(runId: string): Promise<void> {
+    const existing = this.streams.get(runId);
+    if (
+      (existing?.status === 'streaming' || existing?.status === 'stopping')
+      && existing.abortController
+    ) return;
     if (
       existing?.status === 'waiting_approval'
       && existing.abortController
       && !existing.abortController.signal.aborted
     ) return;
-    if (!runId && !nodeId) return;
-    if (runId) {
-      const run = await runsApi.get(runId);
-      if (!['queued', 'running', 'waiting_approval', 'stopping'].includes(run.status)) return;
-    }
-    const resolvedRunId = runId || `attach_${nodeId}`;
+    const run = await runsApi.get(runId);
+    if (!['queued', 'running', 'waiting_approval', 'stopping'].includes(run.status)) return;
+    this.trackRun(run);
+    const tracked = this.streams.get(runId);
+    if (!tracked) throw new Error(`无法注册运行 ${runId}`);
     const abortController = new AbortController();
-    const state = this.createState(
-      resolvedRunId,
-      conversationId,
+    const state: StreamState = {
+      ...tracked,
+      version: tracked.version + 1,
       abortController,
-      null,
-      nodeId,
-      kind,
-      anchorNodeId,
+    };
+    this.streams.set(runId, state);
+    this.notify(state.conversationId, true);
+    await this.consume(
+      runId,
+      abortController,
+      () => runsApi.attach(runId, { signal: abortController.signal }),
     );
-    this.streams.set(resolvedRunId, state);
-    this.addToConversation(conversationId, resolvedRunId);
-    this.notify(conversationId, true);
-    await this.consume(resolvedRunId, () => runId
-      ? runsApi.attach(runId, { signal: abortController.signal })
-      : messageApi.attachStream(
-          conversationId,
-          nodeId as string,
-          { signal: abortController.signal },
-        ));
   }
 
   async startPlanActionStream(
@@ -548,11 +645,13 @@ export class StreamManager {
 
   private async consume(
     initialRunId: string,
-    openStream: () => AsyncGenerator<TranscriptPatch, void>,
+    subscriptionController: AbortController,
+    openStream: () => AsyncGenerator<RunStreamEvent, void>,
   ): Promise<void> {
     let runId = initialRunId;
     let drained = false;
     let finishStatus: 'completed' | 'error' | 'stopped' = 'completed';
+    let caughtError: unknown = null;
 
     try {
       let streamFactory = openStream;
@@ -561,8 +660,14 @@ export class StreamManager {
         try {
           for await (const chunk of streamFactory()) {
             const applyStarted = perfNow();
-            if (chunk?.type !== 'transcript_patch') {
-              throw new Error('Unexpected stream event: expected transcript_patch');
+            if (chunk.type === 'run_discovered') {
+              this.trackRun(chunk.run);
+              recordSpan('stream_manager.apply_control_event', applyStarted, {
+                run_id: runId,
+                event_type: chunk.type,
+                discovered_run_id: chunk.run.run_id,
+              });
+              continue;
             }
             runId = this.applyTranscriptPatchChunk(runId, chunk);
             recordSpan('stream_manager.apply_chunk', applyStarted, {
@@ -583,15 +688,14 @@ export class StreamManager {
           const state = this.streams.get(runId);
           if (
             !state
-            || !state.abortController
-            || state.abortController.signal.aborted
+            || state.abortController !== subscriptionController
+            || subscriptionController.signal.aborted
             || runId.startsWith('client_')
-            || runId.startsWith('attach_')
             || (err instanceof ChatTreeApiError && !err.retryable)
           ) {
             throw err;
           }
-          const signal = state.abortController.signal;
+          const signal = subscriptionController.signal;
           try {
             await runsApi.get(runId);
           } catch (statusError) {
@@ -608,46 +712,28 @@ export class StreamManager {
         }
       }
     } catch (err) {
+      const current = this.streams.get(runId);
+      if (!current || current.abortController !== subscriptionController) return;
+      caughtError = err;
       finishStatus = err instanceof Error && err.name === 'AbortError' ? 'stopped' : 'error';
-      const state = this.streams.get(runId);
-      if (state) {
-        this.streams.set(runId, {
-          ...state,
-          version: state.version + 1,
-          status: finishStatus === 'error' ? 'error' : 'stopped',
-          errorMessage: finishStatus === 'error' && err instanceof Error ? err.message : state.errorMessage,
-          reasoningActive: false,
-        });
-        this.notify(state.conversationId, true);
-      }
-    } finally {
-      const state = this.streams.get(runId);
-      if (state) {
-        const finalStatus = state.status === 'streaming'
-          ? finishStatus
-          : state.status === 'stopping'
-            ? 'stopped'
-            : state.status;
-        const finalState = {
-          ...state,
-          version: state.version + 1,
-          status: finalStatus,
-          reasoningActive: false,
-        };
-        this.streams.set(runId, finalState);
-        this.notify(finalState.conversationId, true);
-        this.notifyFinish({
-          conversationId: finalState.conversationId,
-          runId,
-          status: finalState.status === 'error' ? 'error' : finalState.status === 'stopped' ? 'stopped' : 'completed',
-          drained,
-          nodeId: finalState.nodeId,
-          targetNodeId: finalState.targetNodeId,
-          controller: finalState.abortController,
-        });
-        void flushPerfEvents();
-      }
     }
+    const finalState = this.finalizeConsumption(
+      runId,
+      finishStatus,
+      caughtError,
+      subscriptionController,
+    );
+    if (!finalState) return;
+    this.notifyFinish({
+      conversationId: finalState.conversationId,
+      runId,
+      status: finalState.status === 'error' ? 'error' : finalState.status === 'stopped' ? 'stopped' : 'completed',
+      drained,
+      nodeId: finalState.nodeId,
+      targetNodeId: finalState.targetNodeId,
+      controller: subscriptionController,
+    });
+    void flushPerfEvents();
   }
 
   private async consumeTranscriptPatchOnly(
@@ -676,47 +762,52 @@ export class StreamManager {
     } catch (err) {
       caughtError = err;
       finishStatus = err instanceof Error && err.name === 'AbortError' ? 'stopped' : 'error';
-      const state = this.streams.get(runId);
-      if (state) {
-        this.streams.set(runId, {
-          ...state,
-          version: state.version + 1,
-          status: finishStatus === 'error' ? 'error' : 'stopped',
-          errorMessage: finishStatus === 'error' && err instanceof Error ? err.message : state.errorMessage,
-          reasoningActive: false,
-        });
-        this.notify(state.conversationId, true);
-      }
-    } finally {
-      const state = this.streams.get(runId);
-      if (state) {
-        const finalStatus = state.status === 'streaming'
-          ? finishStatus
-          : state.status === 'stopping'
-            ? 'stopped'
-            : state.status;
-        this.streams.set(runId, {
-          ...state,
-          version: state.version + 1,
-          status: finalStatus,
-          reasoningActive: false,
-        });
-        this.notify(state.conversationId, true);
-        if (!caughtError && finalStatus !== 'error') {
-          this.cleanupRun(runId);
-        }
-        void flushPerfEvents();
-      }
     }
+    const finalState = this.finalizeConsumption(runId, finishStatus, caughtError);
+    if (finalState && !caughtError && finalState.status !== 'error') {
+      this.cleanupRun(runId);
+    }
+    void flushPerfEvents();
     if (caughtError) throw caughtError;
+  }
+
+  private finalizeConsumption(
+    runId: string,
+    fallbackStatus: 'completed' | 'error' | 'stopped',
+    error: unknown,
+    expectedController?: AbortController,
+  ): StreamState | null {
+    const state = this.streams.get(runId);
+    if (!state || (expectedController && state.abortController !== expectedController)) {
+      return null;
+    }
+    const status = error
+      ? fallbackStatus
+      : state.status === 'streaming'
+        ? fallbackStatus
+        : state.status === 'stopping'
+          ? 'stopped'
+          : state.status;
+    const finalState = {
+      ...state,
+      version: state.version + 1,
+      status,
+      errorMessage: status === 'error' && error instanceof Error
+        ? error.message
+        : state.errorMessage,
+      abortController: null,
+    };
+    this.streams.set(runId, finalState);
+    this.notify(finalState.conversationId, true);
+    return finalState;
   }
 
   async stopRun(runId: string): Promise<void> {
     const state = this.streams.get(runId);
     if (!state || (state.status !== 'streaming' && state.status !== 'waiting_approval' && state.status !== 'stopping')) return;
-    this.streams.set(runId, { ...state, version: state.version + 1, status: 'stopping', reasoningActive: false });
+    this.streams.set(runId, { ...state, version: state.version + 1, status: 'stopping' });
     this.notify(state.conversationId, true);
-    const stopRequest = !runId.startsWith('client_') && !runId.startsWith('attach_')
+    const stopRequest = !runId.startsWith('client_')
       ? runsApi.stop(runId)
       : Promise.resolve();
     state.abortController?.abort();
@@ -725,6 +816,19 @@ export class StreamManager {
     } catch {
       state.abortController?.abort();
     }
+  }
+
+  detachRun(runId: string): void {
+    const state = this.streams.get(runId);
+    const controller = state?.abortController;
+    if (!state || !controller) return;
+    this.streams.set(runId, {
+      ...state,
+      version: state.version + 1,
+      abortController: null,
+    });
+    controller.abort();
+    this.notify(state.conversationId, true);
   }
 
   cleanup(conversationId: string): void {
@@ -754,7 +858,6 @@ export class StreamManager {
       ...state,
       runId: resolvedRunId,
       abortController: null,
-      reasoningActive: false,
     };
     this.cleanupRun(resolvedRunId);
     return archived;

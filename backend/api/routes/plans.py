@@ -232,6 +232,8 @@ async def _plan_action_stream(
         ):
             payload = _stream_chunk_payload(dict(chunk), conversation_id)
             persisted = await run_manager.append_event(run.run_id, payload)
+            if persisted is None:
+                continue
             patch = patch_session.feed(persisted)
             if patch is not None:
                 yield _format_sse_data(patch)

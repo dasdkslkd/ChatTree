@@ -29,7 +29,14 @@ const calls = { start: 0, attach: [], status: [] };
 const messageApi = {
   async startRun() {
     calls.start += 1;
-    return { run_id: 'run-1', created: true, status: 'running' };
+    return {
+      run_id: 'run-1',
+      created: true,
+      status: 'running',
+      kind: 'chat',
+      anchor_node_id: null,
+      target_node_id: null,
+    };
   },
 };
 const runsApi = {

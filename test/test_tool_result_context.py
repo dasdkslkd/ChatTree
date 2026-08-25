@@ -21,7 +21,7 @@ class FakeChatRepository:
         self.calls = []
         self.persistence = None
 
-    def tool_call_exists(self, conversation_id, tool_call_id):
+    def tool_call_exists(self, conversation_id, tool_call_id, *, run_id=None):
         return any(
             call.get("tool_call_id") == tool_call_id
             for call in self.calls

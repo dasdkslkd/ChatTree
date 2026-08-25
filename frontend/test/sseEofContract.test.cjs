@@ -20,6 +20,7 @@ const leaseFetchPath = path.join(__dirname, '../src/api/leaseFetch.ts');
 const perfMarksPath = path.join(__dirname, '../src/perf/marks.ts');
 
 let nextResponse;
+let lastSseUrl;
 
 require.cache[require.resolve(clientPath)] = {
   id: clientPath,
@@ -38,7 +39,8 @@ require.cache[require.resolve(leaseFetchPath)] = {
   filename: leaseFetchPath,
   loaded: true,
   exports: {
-    async leaseGuardedFetch() {
+    async leaseGuardedFetch(url) {
+      lastSseUrl = url;
       if (!nextResponse) throw new Error('missing SSE response');
       const response = nextResponse;
       nextResponse = undefined;
@@ -70,6 +72,20 @@ const patchPayload = {
   node_id: 'node-1',
   revision: 1,
   operations: [],
+};
+const discoveryPayload = {
+  type: 'run_discovered',
+  source_run_id: 'run-parent',
+  event_index: 2,
+  run: {
+    run_id: 'run-child',
+    conversation_id: 'conv-1',
+    kind: 'subagent',
+    status: 'running',
+    event_count: 0,
+    created_at: 1,
+    updated_at: 1,
+  },
 };
 
 function sseResponse(chunks, failure) {
@@ -139,10 +155,47 @@ async function testRunsMidReadFailureRemainsNetworkError() {
   );
 }
 
+async function testRunsAcceptsControlAndTranscriptEvents() {
+  nextResponse = sseResponse([
+    `data: ${JSON.stringify(discoveryPayload)}\n\n${patchEvent}data: [DONE]\n\n`,
+  ]);
+  const events = await collect(runsApi.attach('run-parent', {}));
+  assert.deepEqual(events, [discoveryPayload, patchPayload]);
+}
+
+async function testRunTranscriptUsesRevisionedIsolatedEndpoint() {
+  const runPatch = {
+    ...patchPayload,
+    node_id: null,
+    revision: 8,
+  };
+  nextResponse = sseResponse([
+    `data: ${JSON.stringify(runPatch)}\n\ndata: [DONE]\n\n`,
+  ]);
+
+  const events = await collect(runsApi.streamTranscript('run-child', 7, {}));
+
+  assert.deepEqual(events, [runPatch]);
+  assert.equal(lastSseUrl, '/runs/run-child/transcript/events?from_revision=7');
+}
+
+async function testRunTranscriptRejectsControlEvents() {
+  nextResponse = sseResponse([
+    `data: ${JSON.stringify(discoveryPayload)}\n\ndata: [DONE]\n\n`,
+  ]);
+  await assert.rejects(
+    collect(runsApi.streamTranscript('run-child', 0, {})),
+    isUnexpectedResponse,
+  );
+}
+
 (async () => {
   await testRunsOrderlyEofWithoutDoneFailsClosed();
   await testRunsAcceptsFinalDoneWithoutTrailingDelimiter();
   await testRunsMidReadFailureRemainsNetworkError();
+  await testRunsAcceptsControlAndTranscriptEvents();
+  await testRunTranscriptUsesRevisionedIsolatedEndpoint();
+  await testRunTranscriptRejectsControlEvents();
   console.log('SSE EOF contract tests passed');
 })().catch((error) => {
   console.error(error);
