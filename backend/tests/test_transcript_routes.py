@@ -23,11 +23,22 @@ from backend.core.runs import RunJournal, RunManager
 from backend.core.transcript import TranscriptAssembler
 
 
+def _subagent_metadata():
+    return {
+        "delegated_task": "timeline",
+        "agent_name": "implementer",
+        "context_mode": "fresh",
+        "task_context_mode": "detached",
+        "delivery_policy": "notify",
+        "permission_mode": "default",
+    }
+
+
 def test_plan_action_stream_skips_empty_delta_before_patch_projection(tmp_path):
     class ChatManagerStub:
         async def send_message_stream(self, **_kwargs):
-            yield {"status": "content", "content": ""}
-            yield {"status": "content", "content": "answer"}
+            yield {"status": "content", "event_type": "process_content_delta", "text": ""}
+            yield {"status": "content", "event_type": "process_content_delta", "text": "answer"}
 
     class PatchSessionStub:
         def __init__(self):
@@ -69,8 +80,8 @@ def test_plan_action_stream_skips_empty_delta_before_patch_projection(tmp_path):
         output = [item async for item in stream]
 
         assert output[-1] == "data: [DONE]\n\n"
-        assert any(payload.get("content") == "answer" for payload in assembler.session.payloads)
-        assert all(payload.get("content") != "" for payload in assembler.session.payloads)
+        assert any(payload.get("text") == "answer" for payload in assembler.session.payloads)
+        assert all(payload.get("text") != "" for payload in assembler.session.payloads)
 
     asyncio.run(scenario())
 
@@ -87,6 +98,204 @@ def client_for(
     app.state.transcript_assembler = assembler
     app.state.run_manager = run_manager or RunManager(repository=SQLiteRunRepository(assembler.persistence))
     return TestClient(app, raise_server_exceptions=raise_server_exceptions)
+
+
+def test_run_queries_project_live_and_finished_command_workflow_timelines(tmp_path):
+    persistence = SQLitePersistence(tmp_path)
+    persistence.initialize()
+    chat = ChatRepository(persistence)
+    conversation_id = chat.create_conversation(title="Run projections")
+    node_id = chat.create_node(conversation_id, parent_id=None, child_order=0)
+    manager = RunManager(
+        repository=SQLiteRunRepository(persistence),
+        journal=RunJournal(tmp_path / "journal"),
+    )
+
+    async def scenario():
+        command = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="command",
+            anchor_node_id=node_id,
+            metadata={
+                "command": "echo ready",
+                "cwd": str(tmp_path),
+                "shell": "powershell",
+            },
+        )
+        await manager.append_event(command.run_id, {
+            "event_type": "command_started",
+            "pid": 1234,
+        })
+        await manager.append_event(command.run_id, {
+            "event_type": "command_output",
+            "channel": "stdout",
+            "text": "ready\n",
+        })
+        await manager.update_metadata(command.run_id, {
+            "shell_auto_backgrounded": True,
+        })
+
+        workflow = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="workflow",
+            anchor_node_id=node_id,
+            metadata={
+                "script": "export default async function workflow(ctx) {}",
+                "args": {},
+                "budget": {},
+            },
+        )
+        await manager.append_event(workflow.run_id, {
+            "event_type": "workflow_phase",
+            "state": "started",
+            "name": "collect",
+            "data": {"batch": 1},
+        })
+        return command.run_id, workflow.run_id
+
+    command_run_id, workflow_run_id = asyncio.run(scenario())
+    client = client_for(TranscriptAssembler(persistence), manager)
+
+    active = {
+        item["run_id"]: item
+        for item in client.get(
+            "/runs/active",
+            params={"conversation_id": conversation_id},
+        ).json()
+    }
+    assert active[command_run_id]["metadata"]["shell_auto_backgrounded"] is True
+    assert active[command_run_id]["timeline"] == {
+        "revision": 2,
+        "command_output": {"stdout": "ready\n", "stderr": ""},
+    }
+    assert active[workflow_run_id]["timeline"] == {
+        "revision": 1,
+        "workflow_phases": [{
+            "state": "started",
+            "name": "collect",
+            "data": {"batch": 1},
+        }],
+        "workflow_logs": [],
+    }
+
+    async def finish():
+        await manager.append_event(command_run_id, {
+            "event_type": "run_result",
+            "data": {"exit_code": 0, "duration_seconds": 0.25},
+        })
+        await manager.finish_run(command_run_id, "completed")
+        await manager.append_event(workflow_run_id, {
+            "event_type": "workflow_phase",
+            "state": "finished",
+            "name": "collect",
+            "data": {"batch": 1},
+        })
+        await manager.append_event(workflow_run_id, {
+            "event_type": "run_result",
+            "content": "workflow completed",
+            "data": {"items": 1},
+        })
+        await manager.finish_run(workflow_run_id, "completed")
+
+    asyncio.run(finish())
+    finished = {
+        item["run_id"]: item
+        for item in client.get(f"/conversations/{conversation_id}/runs").json()
+    }
+    assert finished[command_run_id]["timeline"] == {
+        "revision": 4,
+        "command_output": {"stdout": "ready\n", "stderr": ""},
+        "run_result": {
+            "data": {"exit_code": 0, "duration_seconds": 0.25},
+        },
+    }
+    assert finished[workflow_run_id]["timeline"] == {
+        "revision": 4,
+        "workflow_phases": [
+            {"state": "started", "name": "collect", "data": {"batch": 1}},
+            {"state": "finished", "name": "collect", "data": {"batch": 1}},
+        ],
+        "workflow_logs": [],
+        "run_result": {
+            "content": "workflow completed",
+            "data": {"items": 1},
+        },
+    }
+
+
+def test_completed_non_subagent_sse_matches_full_canonical_reduction(tmp_path):
+    persistence = SQLitePersistence(tmp_path)
+    persistence.initialize()
+    chat = ChatRepository(persistence)
+    conversation_id = chat.create_conversation(title="Completed SSE fidelity")
+    node_id = chat.create_node(conversation_id, parent_id=None, child_order=0)
+    chat.add_message(
+        conversation_id,
+        node_id,
+        role="user",
+        content="question",
+    )
+    manager = RunManager(
+        repository=SQLiteRunRepository(persistence),
+        journal=RunJournal(tmp_path / "journal"),
+    )
+
+    async def finish_run():
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="chat",
+            target_node_id=node_id,
+        )
+        await manager.append_event(run.run_id, {
+            "event_type": "reasoning_delta",
+            "text": "inspect",
+        })
+        await manager.append_event(run.run_id, {
+            "event_type": "process_content_delta",
+            "text": "complete answer",
+        })
+        await manager.finish_run(run.run_id, "completed")
+        return run.run_id
+
+    run_id = asyncio.run(finish_run())
+    run = manager.get_run(run_id)
+    assert run is not None
+    canonical_events = manager.read_events(run_id, 0)
+
+    replay_assembler = TranscriptAssembler(persistence)
+    replay_session = replay_assembler.patch_session(run)
+    for event in canonical_events[:-1]:
+        assert replay_session.feed(event, emit=False) is None
+    expected = replay_session.feed(canonical_events[-1])
+    assert expected is not None
+
+    response = client_for(TranscriptAssembler(persistence), manager).get(
+        f"/runs/{run_id}/events"
+    )
+    assert response.status_code == 200
+    payloads = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+
+    assert payloads == [expected]
+    upserts = [
+        operation["item"]
+        for operation in payloads[0]["operations"]
+        if operation["op"] == "upsert"
+    ]
+    assert any(
+        item.get("type") == "assistant_process"
+        and item["blocks"][0]["content"] == "inspect"
+        for item in upserts
+    )
+    assert any(
+        item.get("type") == "assistant_answer"
+        and item["content"] == "complete answer"
+        for item in upserts
+    )
+    assert response.text.endswith("data: [DONE]\n\n")
 
 
 def test_subagent_run_transcript_routes_are_run_scoped(tmp_path):
@@ -109,11 +318,11 @@ def test_subagent_run_transcript_routes_are_run_scoped(tmp_path):
             kind="subagent",
             anchor_node_id=anchor_node_id,
             summary="timeline",
+            metadata=_subagent_metadata(),
         )
         await run_manager.append_event(run.run_id, {
-            "status": "content",
-            "event_type": "reasoning",
-            "content": "inspect file",
+            "event_type": "reasoning_delta",
+            "text": "inspect file",
         })
         repository.add_tool_call(
             conversation_id,
@@ -125,13 +334,24 @@ def test_subagent_run_transcript_routes_are_run_scoped(tmp_path):
             status="running",
         )
         await run_manager.append_event(run.run_id, {
-            "status": "content",
+            "event_type": "tool_call_declared",
+            "ref": 0,
+            "tool_call_id": "call-run-route",
+            "name": "read",
+        })
+        await run_manager.append_event(run.run_id, {
+            "event_type": "tool_call_arguments",
+            "ref": 0,
+            "mode": "replace",
+            "text": '{"path":"hello.txt"}',
+        })
+        await run_manager.append_event(run.run_id, {
             "event_type": "tool_calls_committed",
-            "tool_calls": [{
-                "id": "call-run-route",
-                "type": "function",
-                "function": {"name": "read", "arguments": '{"path":"hello.txt"}'},
-            }],
+            "refs": [0],
+        })
+        await run_manager.append_event(run.run_id, {
+            "event_type": "tool_execution_started",
+            "ref": 0,
         })
         repository.add_tool_result(
             conversation_id,
@@ -141,18 +361,15 @@ def test_subagent_run_transcript_routes_are_run_scoped(tmp_path):
             run_id=run.run_id,
         )
         await run_manager.append_event(run.run_id, {
-            "status": "content",
             "event_type": "tool_result",
-            "tool_call": {"tool_call_id": "call-run-route", "name": "read"},
-        })
+                "ref": 0,
+                "status": "completed",
+                "output": "MOCK_FILE_SENTINEL_HELLO",
+                "raw_output": '{"content":"MOCK_FILE_SENTINEL_HELLO"}',
+            })
         await run_manager.append_event(run.run_id, {
-            "status": "content",
-            "content": "final child answer",
-        })
-        await run_manager.append_event(run.run_id, {
-            "status": "complete",
-            "event_type": "subagent_result",
-            "content": "final child answer",
+            "event_type": "process_content_delta",
+            "text": "final child answer",
         })
         await run_manager.finish_run(run.run_id, "completed")
         return run.run_id
@@ -240,14 +457,15 @@ def test_run_transcript_stream_replays_suffix_when_run_finishes_before_body_star
             conversation_id=conversation_id,
             kind="subagent",
             anchor_node_id=node_id,
+            metadata=_subagent_metadata(),
         )
         await manager.append_event(run.run_id, {
-            "event_type": "reasoning",
-            "content": "race reasoning",
+            "event_type": "reasoning_delta",
+            "text": "race reasoning",
         })
         await manager.append_event(run.run_id, {
-            "status": "content",
-            "content": "race answer",
+            "event_type": "process_content_delta",
+            "text": "race answer",
         })
         from_revision = 1
         response = await runs_route.stream_run_transcript_events(
@@ -289,10 +507,11 @@ def test_finished_run_transcript_requires_atomic_timeline_snapshot(tmp_path):
             conversation_id=conversation_id,
             kind="subagent",
             target_node_id=node_id,
+            metadata=_subagent_metadata(),
         )
         await manager.append_event(run.run_id, {
-            "event_type": "subagent_result",
-            "content": "answer",
+            "event_type": "process_content_delta",
+            "text": "answer",
         })
         await manager.finish_run(run.run_id, "completed")
         return run.run_id
@@ -320,10 +539,11 @@ def test_finished_run_transcript_rejects_snapshot_status_mismatch(tmp_path):
         run = await manager.create_run(
             conversation_id=conversation_id,
             kind="subagent",
+            metadata=_subagent_metadata(),
         )
         await manager.append_event(run.run_id, {
-            "event_type": "subagent_result",
-            "content": "answer",
+            "event_type": "process_content_delta",
+            "text": "answer",
         })
         await manager.finish_run(run.run_id, "completed")
         return run.run_id
@@ -376,8 +596,8 @@ class _PlanActionChatManager:
             "assistant_message_id": "assistant-continuation",
         }
         yield {
-            "status": "content",
-            "content": "继续执行",
+            "event_type": "process_content_delta",
+            "text": "继续执行",
             "node_id": self.node_id,
             "target_node_id": self.node_id,
             "conversation_id": kwargs["conversation_id"],
@@ -456,12 +676,12 @@ def test_conversation_transcript_route_includes_active_run_buffer(tmp_path):
             summary="live",
         )
         await run_manager.append_event(run.run_id, {
-            "status": "content",
-            "conversation_id": conversation_id,
-            "node_id": node_id,
-            "target_node_id": node_id,
+            "event_type": "assistant_message_bound",
             "assistant_message_id": "assistant-live",
-            "content": "正在回答",
+        })
+        await run_manager.append_event(run.run_id, {
+            "event_type": "process_content_delta",
+            "text": "正在回答",
         })
 
     asyncio.run(create_live_run())
@@ -594,13 +814,22 @@ def test_plan_approve_stream_updates_tool_result_without_user_message_or_node(tm
     conversation_id = repository.create_conversation(title="Plan route")
     node_id = repository.create_node(conversation_id, parent_id=None, child_order=0)
     run_repository = SQLiteRunRepository(persistence)
-    run_id = run_repository.create_run(
-        conversation_id,
-        kind="chat",
-        target_node_id=node_id,
-        summary="plan",
+    run_manager = RunManager(
+        repository=run_repository,
+        journal=RunJournal(tmp_path / "journal"),
     )
-    asyncio.run(RunManager(repository=run_repository).finish_run(run_id, "completed"))
+
+    async def create_finished_run():
+        run = await run_manager.create_run(
+            conversation_id=conversation_id,
+            kind="chat",
+            target_node_id=node_id,
+            summary="plan",
+        )
+        await run_manager.finish_run(run.run_id, "completed")
+        return run.run_id
+
+    run_id = asyncio.run(create_finished_run())
     plan_id = plan_repository.create_plan(
         conversation_id,
         entered_node_id=node_id,
@@ -638,7 +867,7 @@ def test_plan_approve_stream_updates_tool_result_without_user_message_or_node(tm
     app.state.persistence = persistence
     app.state.plan_ledger = ledger
     app.state.transcript_assembler = TranscriptAssembler(persistence)
-    app.state.run_manager = RunManager(repository=run_repository)
+    app.state.run_manager = run_manager
     app.state.chat_manager = _PlanActionChatManager(node_id)
     client = TestClient(app)
 

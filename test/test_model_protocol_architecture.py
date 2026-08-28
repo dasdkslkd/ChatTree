@@ -969,11 +969,14 @@ def test_restarted_chat_rebuilds_protocol_view_from_native_items(tmp_path):
             call_index = len(self.calls)
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                reasoning=f"private-{call_index}",
+                event_type="reasoning_delta",
+                text=f"private-{call_index}",
             )
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content=f"answer-{call_index}",
+                content=None,
+                event_type="content_delta",
+                text=f"answer-{call_index}",
                 tokens_used=1,
             )
             yield StreamChunk(

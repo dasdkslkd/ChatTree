@@ -76,7 +76,7 @@ function loadToolCallFormatting() {
 
 function testRegistryContainsAllExpectedTools() {
   const source = readSource('src/components/transcript/items/ToolCallRenderer.tsx');
-  const expectedTools = ['shell', 'grep', 'glob', 'read', 'edit', 'web', 'enter_plan_mode', 'exit_plan_mode'];
+  const expectedTools = ['shell', 'wait_command', 'grep', 'glob', 'read', 'edit', 'web', 'enter_plan_mode', 'exit_plan_mode'];
   for (const tool of expectedTools) {
     assert.match(source, new RegExp(`${tool}\\s*:`), `TOOL_SPECS should register tool: ${tool}`);
   }
@@ -124,6 +124,20 @@ function testSummarizeForShellTruncatesLongCommand() {
   const summary = summarizeToolCall('shell', args, '', 'running');
   assert.ok(summary.length <= 80, `summary should be truncated to 80 chars, got ${summary.length}`);
   assert.ok(summary.endsWith('…'), 'truncated summary should end with ellipsis');
+}
+
+function testSummarizeForWaitCommandUsesCanonicalResult() {
+  const { summarizeToolCall } = loadToolCallFormatting();
+  const args = JSON.stringify({ command_run_id: 'command-run-1' });
+  const expired = JSON.stringify({ status: 'running', wait_expired: true });
+  assert.equal(
+    summarizeToolCall('wait_command', args, expired, 'done'),
+    '等待命令 · command-run-1 · 等待超时',
+  );
+  assert.equal(
+    summarizeToolCall('wait_command', args, JSON.stringify({ status: 'completed', exit_code: 0 }), 'done'),
+    '等待命令 · command-run-1 · completed',
+  );
 }
 
 function testSummarizeForGrepContent() {
@@ -279,6 +293,27 @@ function testToolCallPreviewExported() {
   assert.match(source, /outputText\?:\s*string \| null/);
 }
 
+function testAgentRendererUsesPublicWaitResultContract() {
+  const source = readSource('src/components/transcript/items/ToolCallRenderer.tsx');
+  assert.match(source, /run\?\.timed_out === true/);
+  assert.doesNotMatch(source, /run\?\.wait_status/);
+  assert.doesNotMatch(source, /run\?\.agent_name/);
+  assert.doesNotMatch(source, /run\?\.kind/);
+  assert.doesNotMatch(source, /result\?\.message/);
+}
+
+function testCommandRendererUsesCanonicalResultContract() {
+  const source = readSource('src/components/transcript/items/ToolCallRenderer.tsx');
+  assert.match(source, /wait_command:\s*shellSpec\(\)/);
+  assert.match(source, /result\?\.wait_expired === true/);
+  assert.match(source, /result\.command_run_id/);
+  assert.match(source, /result\.duration_seconds/);
+  assert.doesNotMatch(source, /result\.command_status/);
+  assert.doesNotMatch(source, /result\.run_id/);
+  assert.doesNotMatch(source, /result\.timed_out/);
+  assert.doesNotMatch(source, /result\.result_observed/);
+}
+
 function testCopyButtonIsRenderedWithClipboardWrite() {
   const source = readSource('src/components/transcript/items/ToolCallRenderer.tsx');
   assert.match(source, /function CopyButton\(/);
@@ -377,6 +412,7 @@ function run() {
   testSummarizeForExitPlanModeEmpty();
   testSummarizeForShell();
   testSummarizeForShellTruncatesLongCommand();
+  testSummarizeForWaitCommandUsesCanonicalResult();
   testSummarizeForGrepContent();
   testSummarizeForGrepFiles();
   testSummarizeForGlob();
@@ -394,6 +430,8 @@ function run() {
   testSummarizeHandlesInvalidJson();
   testToolCallCardStructure();
   testToolCallPreviewExported();
+  testAgentRendererUsesPublicWaitResultContract();
+  testCommandRendererUsesCanonicalResultContract();
   testCopyButtonIsRenderedWithClipboardWrite();
   testTimelineUsesNewCard();
   testAssistantProcessItemUsesSummarizeToolCall();

@@ -302,6 +302,84 @@ async function testReconcileUsesOneConversationSnapshot(StreamManager) {
   assert.equal(calls.listConversation, 1, 'terminal reconciliation must use one batch request');
 }
 
+function testTrackRunConsumesCanonicalCommandAndWorkflowProjections(StreamManager) {
+  const manager = new StreamManager();
+  manager.trackRun({
+    run_id: 'command-1',
+    conversation_id: 'conv-1',
+    kind: 'command',
+    status: 'running',
+    event_count: 1,
+    metadata: {
+      command: 'echo ready',
+      cwd: 'D:/work',
+      shell_managed: true,
+    },
+    timeline: {
+      revision: 1,
+      command_output: { stdout: 'ready\n', stderr: '' },
+    },
+    created_at: 100,
+    updated_at: 100,
+  });
+  const foreground = manager.getConversationStates('conv-1')[0];
+  assert.equal(foreground.metadata.shell_auto_backgrounded, undefined);
+  assert.deepEqual(foreground.timeline.command_output, {
+    stdout: 'ready\n',
+    stderr: '',
+  });
+
+  manager.trackRun({
+    run_id: 'command-1',
+    conversation_id: 'conv-1',
+    kind: 'command',
+    status: 'completed',
+    event_count: 3,
+    metadata: {
+      command: 'echo ready',
+      cwd: 'D:/work',
+      shell_managed: true,
+      shell_auto_backgrounded: true,
+    },
+    timeline: {
+      revision: 3,
+      command_output: { stdout: 'ready\n', stderr: '' },
+      run_result: { data: { exit_code: 0, duration_seconds: 0.25 } },
+    },
+    created_at: 100,
+    updated_at: 200,
+    finished_at: 200,
+  });
+  const background = manager.getConversationStates('conv-1')[0];
+  assert.equal(background.status, 'completed');
+  assert.equal(background.metadata.shell_auto_backgrounded, true);
+  assert.deepEqual(background.timeline.run_result.data, {
+    exit_code: 0,
+    duration_seconds: 0.25,
+  });
+
+  manager.trackRun({
+    run_id: 'workflow-1',
+    conversation_id: 'conv-1',
+    kind: 'workflow',
+    status: 'running',
+    event_count: 1,
+    metadata: {},
+    timeline: {
+      revision: 1,
+      workflow_phases: [{ state: 'started', name: 'collect' }],
+      workflow_logs: [],
+    },
+    created_at: 300,
+    updated_at: 300,
+  });
+  const workflow = manager.getConversationStates('conv-1')
+    .find((state) => state.runId === 'workflow-1');
+  assert.deepEqual(workflow.timeline.workflow_phases, [
+    { state: 'started', name: 'collect' },
+  ]);
+}
+
 async function main() {
   try {
     const { StreamManager } = require(path.join(__dirname, '../src/services/streamManager.ts'));
@@ -312,6 +390,7 @@ async function main() {
     testTrackRunRegistersSideRunWithoutSubscribing(StreamManager);
     await testParentControlEventDiscoversChildImmediately(StreamManager);
     await testReconcileUsesOneConversationSnapshot(StreamManager);
+    testTrackRunConsumesCanonicalCommandAndWorkflowProjections(StreamManager);
     console.log('streamManager version/no-duration/subscribe tests passed');
   } finally {
     Module._load = originalLoad;

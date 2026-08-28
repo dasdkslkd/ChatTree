@@ -14,8 +14,7 @@ from typing import Any, Deque, Dict, Optional
 from .config.config import cfg
 from .projects import resolve_dev_environment
 from .subprocess_utils import subprocess_window_kwargs
-from .runs import RunKind, RunManager, RunStatus
-from .runs.public import public_run_dict
+from .runs import RunKind, RunManager, RunStatus, canonical_run_event
 from .runs.types import FINISHED_RUN_STATUSES
 from .shell_profile import ShellProfile, ShellProfileResolver
 from .tasks import ActiveTaskService
@@ -59,6 +58,40 @@ def _command_env(cwd: str) -> Dict[str, str]:
 
 def _subprocess_group_kwargs() -> Dict[str, Any]:
     return subprocess_window_kwargs(new_process_group=True)
+
+
+def public_command_result(
+    *,
+    status: str,
+    exit_code: Any = None,
+    stdout: Any = None,
+    stderr: Any = None,
+    duration_seconds: Any = None,
+    error: Any = None,
+    task_outcome: Any = None,
+    max_output_chars: Optional[int] = None,
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {"status": str(status)}
+    if exit_code is not None:
+        result["exit_code"] = int(exit_code)
+    output_limit = None if max_output_chars is None else max(0, int(max_output_chars))
+    stdout_text = str(stdout or "")
+    stderr_text = str(stderr or "")
+    if output_limit is not None:
+        stdout_text = stdout_text[:output_limit]
+        stderr_text = stderr_text[:output_limit]
+    if stdout_text:
+        result["stdout"] = stdout_text
+    if stderr_text:
+        result["stderr"] = stderr_text
+    if duration_seconds is not None:
+        result["duration_seconds"] = float(duration_seconds)
+    error_text = str(error or "")
+    if error_text:
+        result["error"] = error_text
+    if isinstance(task_outcome, dict) and task_outcome:
+        result["task_outcome"] = task_outcome
+    return result
 
 
 class CommandExecutor:
@@ -181,11 +214,8 @@ class CommandExecutor:
             self._stderr_tail[run.run_id] = deque()
             producer = self._run_process(
                 run_id=run.run_id,
-                conversation_id=conversation_id,
                 command=command,
                 cwd=cwd_path,
-                shell_snapshot=shell_snapshot,
-                anchor_node_id=anchor_node_id,
             )
             async with self._lock:
                 if self._closing:
@@ -201,7 +231,7 @@ class CommandExecutor:
                     )
                 )
                 producer_registered = True
-            return run.to_dict()
+            return {"run_id": run.run_id}
         except BaseException:
             if not producer_registered and producer is not None:
                 producer.close()
@@ -222,8 +252,6 @@ class CommandExecutor:
             return
         await self.run_manager.wait_for_terminal_result(
             run_id,
-            result_event_types={"command_exited", "command_stopped"},
-            error_event_types={"command_error"},
             timeout=timeout,
         )
 
@@ -233,73 +261,59 @@ class CommandExecutor:
         *,
         observer_run_id: Optional[str],
         via: str,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> None:
         run = self.run_manager.get_run(run_id)
         if not run or run.get("kind") != RunKind.COMMAND.value:
-            return None
+            return
         if run.get("status") not in FINISHED_STATUS_VALUES:
-            return run
-        updated = await self.run_manager.mark_observed(
+            return
+        await self.run_manager.mark_observed(
             run_id,
             observer_run_id=observer_run_id,
             via=via,
         )
-        return updated.to_dict()
 
-    def snapshot(self, run_id: str) -> Optional[Dict[str, Any]]:
+    def snapshot(
+        self,
+        run_id: str,
+        *,
+        max_output_chars: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
         run = self.run_manager.get_run(run_id)
-        if not run:
+        if not run or run.get("kind") != RunKind.COMMAND.value:
             return None
-        exit_code = None
-        duration_seconds = None
-        command_status = run.get("status")
-        error = (run.get("metadata") or {}).get("error")
-        events = self.run_manager.read_events(run_id, 0)
-        public_run = public_run_dict(run)
-        public_metadata = dict(public_run["metadata"])
-        task_outcome = public_metadata.pop("task_outcome", None)
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
-        for payload in events:
-            event_type = payload.get("event_type")
-            if event_type == "command_stdout":
-                stdout_parts.append(str(payload.get("content") or ""))
-            elif event_type == "command_stderr":
-                stderr_parts.append(str(payload.get("content") or ""))
-            elif event_type in {"command_exited", "command_stopped", "command_error"}:
-                exit_code = payload.get("exit_code", exit_code)
-                duration_seconds = payload.get("duration_seconds", duration_seconds)
-                command_status = payload.get("command_status", command_status)
-                error = payload.get("error", error)
-        stdout = "".join(stdout_parts)
-        stderr = "".join(stderr_parts)
-        snapshot = {
-            "command_run_id": run_id,
-            "run_id": run_id,
-            "status": run.get("status"),
-            "command_status": command_status,
-            "kind": run.get("kind"),
-        }
-        if isinstance(task_outcome, dict):
-            snapshot["task_outcome"] = task_outcome
-        snapshot.update({
-            "command": (run.get("metadata") or {}).get("command"),
-            "cwd": (run.get("metadata") or {}).get("cwd"),
-            "shell": (run.get("metadata") or {}).get("shell"),
-            "shell_id": (run.get("metadata") or {}).get("shell_id"),
-            "platform": (run.get("metadata") or {}).get("platform"),
-            "exit_code": exit_code,
-            "duration_seconds": duration_seconds,
-            "stdout": stdout,
-            "stderr": stderr,
-            "stdout_tail": stdout[-self.max_tail_chars:],
-            "stderr_tail": stderr[-self.max_tail_chars:],
-            "error": error,
-            "metadata": public_metadata,
-        })
-        if public_run.get("step") is not None:
-            snapshot["step"] = public_run["step"]
-        return snapshot
+        timeline = self.run_manager.timeline_snapshot(run_id)
+        state = timeline.get("state")
+        if not isinstance(state, dict):
+            raise RuntimeError(f"run {run_id} timeline snapshot is missing state")
+
+        task_outcome = (run.get("metadata") or {}).get("task_outcome")
+        command_output = state.get("command_output")
+        if not isinstance(command_output, dict):
+            command_output = {}
+        run_result = state.get("run_result")
+        result_data = (
+            run_result.get("data")
+            if isinstance(run_result, dict) and isinstance(run_result.get("data"), dict)
+            else {}
+        )
+        stdout = str(command_output.get("stdout") or "")
+        stderr = str(command_output.get("stderr") or "")
+        error = str(
+            state.get("error_message")
+            or (run.get("metadata") or {}).get("error")
+            or ""
+        ) or None
+        return public_command_result(
+            status=str(run.get("status") or RunStatus.QUEUED.value),
+            exit_code=result_data.get("exit_code"),
+            duration_seconds=result_data.get("duration_seconds"),
+            stdout=stdout,
+            stderr=stderr,
+            error=error,
+            task_outcome=task_outcome,
+            max_output_chars=max_output_chars,
+        )
 
     async def stop(self, run_id: str) -> bool:
         run = self.run_manager.get_run(run_id)
@@ -528,17 +542,13 @@ class CommandExecutor:
         self,
         *,
         run_id: str,
-        conversation_id: str,
         command: str,
         cwd: str,
-        shell_snapshot: Dict[str, Any],
-        anchor_node_id: Optional[str],
     ) -> None:
         final_status = RunStatus.COMPLETED
         error: str | None = None
         exit_code: int | None = None
         started_at = time()
-        completion_handled_by_fallback = False
         argv = self.shell_profile.command_argv(command)
         process: asyncio.subprocess.Process | None = None
         try:
@@ -554,29 +564,19 @@ class CommandExecutor:
             except NotImplementedError:
                 await self._run_process_with_popen(
                     run_id=run_id,
-                    conversation_id=conversation_id,
                     command=command,
                     cwd=cwd,
-                    shell=shell_snapshot,
                     started_at=started_at,
-                    anchor_node_id=anchor_node_id,
                 )
                 run = self.run_manager.get_run(run_id) or {}
                 final_status = RunStatus(str(run.get("status") or RunStatus.FAILED.value))
                 error = (run.get("metadata") or {}).get("error")
-                completion_handled_by_fallback = True
                 return
             self._processes[run_id] = process
-            await self.run_manager.append_event(run_id, {
-                "event_type": "command_started",
-                "status": "content",
-                "content": "",
-                "command": command,
-                "cwd": cwd,
-                "shell": shell_snapshot,
-                "shell_id": self.shell_profile.id,
-                "pid": process.pid,
-            })
+            await self.run_manager.append_event(
+                run_id,
+                canonical_run_event("command_started", {"pid": process.pid}),
+            )
             if await self.run_manager.is_stop_requested(run_id):
                 await self._kill_process_tree(process)
             readers = [
@@ -600,38 +600,16 @@ class CommandExecutor:
             if final_status == RunStatus.FAILED and not error:
                 stderr_tail = self._tail_text(run_id, "stderr").strip()
                 error = stderr_tail or f"command exited with code {exit_code}: {command}"
-            await self.run_manager.append_event(run_id, {
-                "event_type": "command_stopped" if final_status == RunStatus.CANCELLED else "command_exited",
-                "status": "stopped" if final_status == RunStatus.CANCELLED else "content",
-                "content": "",
-                "exit_code": exit_code,
-                "duration_seconds": round(time() - started_at, 3),
-                "command_status": final_status.value,
-                "error": error,
-                "shell": shell_snapshot,
-                "shell_id": self.shell_profile.id,
-            })
+            await self._append_result(run_id, exit_code, started_at)
         except asyncio.CancelledError:
             final_status = RunStatus.CANCELLED
             error = "command producer cancelled"
+            await asyncio.shield(self._append_result(run_id, exit_code, started_at))
             raise
         except Exception as exc:
             final_status = RunStatus.FAILED
             error = f"{type(exc).__name__}: {exc} while starting Command {command!r} in {cwd}"
-            try:
-                await self.run_manager.append_event(run_id, {
-                    "event_type": "command_error",
-                    "status": "error",
-                    "content": "",
-                    "error": error,
-                    "command": command,
-                    "cwd": cwd,
-                    "shell": shell_snapshot,
-                    "shell_id": self.shell_profile.id,
-                })
-            except Exception:
-                # finish_run owns recovery when this run's event writer failed.
-                pass
+            await self._append_result(run_id, exit_code, started_at)
         finally:
             owned_process = self._processes.get(run_id, process)
             if owned_process is not None and owned_process.returncode is None:
@@ -670,23 +648,21 @@ class CommandExecutor:
                 break
             text = _decode_bytes(chunk)
             self._append_tail(run_id, channel, text)
-            await self.run_manager.append_event(run_id, {
-                "event_type": f"command_{channel}",
-                "status": "content",
-                "content": text,
-                "channel": channel,
-            })
+            await self.run_manager.append_event(
+                run_id,
+                canonical_run_event("command_output", {
+                    "channel": channel,
+                    "text": text,
+                }),
+            )
 
     async def _run_process_with_popen(
         self,
         *,
         run_id: str,
-        conversation_id: str,
         command: str,
         cwd: str,
-        shell: Dict[str, Any],
         started_at: float,
-        anchor_node_id: Optional[str],
     ) -> None:
         argv = self.shell_profile.command_argv(command)
         # Popen and handle registration must be one non-cancellable handoff.
@@ -700,17 +676,10 @@ class CommandExecutor:
             **_subprocess_group_kwargs(),
         )
         self._processes[run_id] = process
-        await self.run_manager.append_event(run_id, {
-            "event_type": "command_started",
-            "status": "content",
-            "content": "",
-            "command": command,
-            "cwd": cwd,
-            "shell": shell,
-            "shell_id": self.shell_profile.id,
-            "pid": process.pid,
-            "backend": "popen",
-        })
+        await self.run_manager.append_event(
+            run_id,
+            canonical_run_event("command_started", {"pid": process.pid}),
+        )
         if await self.run_manager.is_stop_requested(run_id):
             await self._kill_process_tree(process)
         readers = [
@@ -741,18 +710,7 @@ class CommandExecutor:
         if final_status == RunStatus.FAILED and not error:
             stderr_tail = self._tail_text(run_id, "stderr").strip()
             error = stderr_tail or f"command exited with code {exit_code}: {command}"
-        await self.run_manager.append_event(run_id, {
-            "event_type": "command_stopped" if final_status == RunStatus.CANCELLED else "command_exited",
-            "status": "stopped" if final_status == RunStatus.CANCELLED else "content",
-            "content": "",
-            "exit_code": exit_code,
-            "duration_seconds": round(time() - started_at, 3),
-            "command_status": final_status.value,
-            "error": error,
-            "shell": shell,
-            "shell_id": self.shell_profile.id,
-            "backend": "popen",
-        })
+        await self._append_result(run_id, exit_code, started_at)
         await self.run_manager.finish_run(run_id, final_status, error)
     async def _read_blocking_stream(
         self,
@@ -768,13 +726,29 @@ class CommandExecutor:
                 break
             text = _decode_bytes(chunk)
             self._append_tail(run_id, channel, text)
-            await self.run_manager.append_event(run_id, {
-                "event_type": f"command_{channel}",
-                "status": "content",
-                "content": text,
-                "channel": channel,
-                "backend": "popen",
-            })
+            await self.run_manager.append_event(
+                run_id,
+                canonical_run_event("command_output", {
+                    "channel": channel,
+                    "text": text,
+                }),
+            )
+
+    async def _append_result(
+        self,
+        run_id: str,
+        exit_code: int | None,
+        started_at: float,
+    ) -> None:
+        await self.run_manager.append_event(
+            run_id,
+            canonical_run_event("run_result", {
+                "data": {
+                    "exit_code": exit_code,
+                    "duration_seconds": round(time() - started_at, 3),
+                },
+            }),
+        )
 
     def _append_tail(self, run_id: str, channel: str, text: str) -> None:
         target = self._stdout_tail if channel == "stdout" else self._stderr_tail

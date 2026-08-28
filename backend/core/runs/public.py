@@ -23,18 +23,3 @@ def public_run_dict(run: Dict[str, Any]) -> Dict[str, Any]:
     if step is not None:
         data["step"] = step
     return data
-
-
-def public_run_event(event: Dict[str, Any]) -> Dict[str, Any]:
-    data = deepcopy(dict(event))
-    for key, value in list(data.items()):
-        if isinstance(value, dict):
-            data[key] = public_run_event(value)
-        elif isinstance(value, list):
-            data[key] = [
-                public_run_event(item) if isinstance(item, dict) else deepcopy(item)
-                for item in value
-            ]
-    if isinstance(data.get("metadata"), dict):
-        data = public_run_dict(data)
-    return data

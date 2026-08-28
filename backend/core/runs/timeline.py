@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from time import time
 from typing import Any, Iterable
 
+from backend.core.chat.tool_result_format import tool_result_preview
 from backend.core.tool_visibility import is_housekeeping_tool
+from backend.core.runs.events import (
+    canonical_run_event,
+    indexed_run_event,
+    validate_event_payload,
+)
+from backend.core.runs.types import TerminalRunResult
 
 TIMELINE_SNAPSHOT_VERSION = 1
 
@@ -18,36 +26,14 @@ TERMINAL_SEMANTIC_STATUSES = {
     "interrupted": "stopped",
 }
 
-TERMINAL_RESULT_EVENT_TYPES = {
-    "command": {"command_exited", "command_stopped", "command_error"},
-    "subagent": {"subagent_result", "subagent_error"},
-    "workflow_step": {"subagent_result", "subagent_error"},
-    "workflow": {"workflow_result", "workflow_error", "workflow_cancelled"},
-}
-
-
 def is_empty_timeline_delta(payload: dict[str, Any]) -> bool:
-    event_type = str(payload.get("event_type") or payload.get("type") or "")
-    status = str(payload.get("status") or "")
+    event_type = str(payload.get("event_type") or "")
     if event_type not in {
-        "",
-        "reasoning",
         "reasoning_delta",
-        "process_content",
-        "content_delta",
-        "text",
+        "process_content_delta",
     }:
         return False
-    if event_type in {"reasoning", "reasoning_delta"} or status == "reasoning":
-        return not str(
-            payload.get("reasoning")
-            or payload.get("content")
-            or payload.get("text")
-            or ""
-        )
-    if event_type in {"process_content", "content_delta", "text"} or status == "content":
-        return not str(payload.get("content") or payload.get("text") or "")
-    return False
+    return not str(payload.get("text") or "")
 
 
 def validate_terminal_timeline_snapshot(
@@ -72,10 +58,8 @@ def validate_terminal_timeline_snapshot(
     if run_status is None or snapshot_status != run_status:
         raise ValueError("run timeline snapshot status mismatch")
     if terminal_event is not None:
-        if terminal_event.get("type") != "run_finished":
+        if terminal_event.get("event_type") != "run_finished":
             raise ValueError("terminal event must be run_finished")
-        if str(terminal_event.get("run_id") or "") != run_id:
-            raise ValueError("terminal event belongs to another run")
         if int(terminal_event.get("event_index", -1)) != revision - 1:
             raise ValueError("terminal event must end the timeline snapshot")
         event_status = TERMINAL_SEMANTIC_STATUSES.get(
@@ -84,6 +68,33 @@ def validate_terminal_timeline_snapshot(
         if event_status != run_status:
             raise ValueError("terminal event status mismatch")
     return revision
+
+
+def terminal_run_result(
+    run: dict[str, Any],
+    snapshot: dict[str, Any],
+) -> TerminalRunResult:
+    """Return the single public terminal result projected from a SQL timeline snapshot."""
+    validate_terminal_timeline_snapshot(run, snapshot)
+    state = snapshot["state"]
+    result_payload = state.get("run_result")
+    if not isinstance(result_payload, dict):
+        result_payload = {}
+    result: TerminalRunResult = {
+        "status": str(run.get("status") or "completed"),
+    }
+    content = str(result_payload.get("content") or state.get("answer") or "")
+    if content:
+        result["content"] = content
+    if "data" in result_payload:
+        result["result"] = deepcopy(result_payload["data"])
+    error = str(state.get("error_message") or "")
+    if error:
+        result["error"] = error
+    task_outcome = (run.get("metadata") or {}).get("task_outcome")
+    if isinstance(task_outcome, dict) and task_outcome:
+        result["task_outcome"] = deepcopy(task_outcome)
+    return result
 
 
 def persistent_tool_call_id(
@@ -101,53 +112,35 @@ def persistent_tool_call_id(
     return value
 
 
-def select_terminal_result(
-    run_kind: str,
-    events: Iterable[dict[str, Any]],
-) -> dict[str, Any] | None:
-    accepted = TERMINAL_RESULT_EVENT_TYPES.get(str(run_kind), set())
-    selected: dict[str, Any] | None = None
-    for event in events:
-        payload = event.get("payload") if isinstance(event.get("payload"), dict) else event
-        event_type = str(payload.get("event_type") or payload.get("type") or "")
-        if event_type in accepted:
-            selected = deepcopy(payload)
-    return selected
-
-
 def build_terminal_snapshot(
     run: dict[str, Any],
     events: Iterable[dict[str, Any]],
     status: str,
     error: str | None = None,
-    *,
-    terminal_result: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Materialize the semantic timeline and its real terminal fact."""
     revision = int(run.get("event_count") or 0) + 1
-    terminal_event: dict[str, Any] = {
-        "type": "run_finished",
-        "run_id": str(run.get("run_id") or run.get("id") or ""),
-        "conversation_id": run.get("conversation_id"),
-        "kind": run.get("kind"),
-        "target_node_id": run.get("target_node_id"),
+    run_id = str(run.get("run_id") or run.get("id") or "")
+    terminal_data: dict[str, Any] = {
         "status": str(status),
-        "error": error,
-        "event_index": revision - 1,
+        "finished_at": time(),
     }
-    if terminal_result:
-        terminal_event["terminal_result"] = deepcopy(terminal_result)
+    if error:
+        terminal_data["error"] = error
+    terminal_event = indexed_run_event(
+        revision - 1,
+        canonical_run_event("run_finished", terminal_data),
+    )
     reducer = RunTimelineReducer(
-        terminal_event["run_id"],
+        run_id,
         conversation_id=run.get("conversation_id"),
-        node_id=run.get("target_node_id"),
+        node_id=run.get("target_node_id") or run.get("anchor_node_id"),
         run_kind=run.get("kind"),
-        assistant_message_id=f"run-answer:{terminal_event['run_id']}",
+        assistant_message_id=f"run-answer:{run_id}",
     )
     for event in events:
         reducer.apply(event)
     reducer.apply(terminal_event)
-    reducer.finish(str(status), error)
     return reducer.export(revision), terminal_event
 
 
@@ -172,75 +165,97 @@ class RunTimelineReducer:
         self.entries: list[dict[str, Any]] = []
         self.tool_calls: list[dict[str, Any]] = []
         self._tool_call_by_id: dict[str, dict[str, Any]] = {}
+        self._tool_call_by_ref: dict[int, dict[str, Any]] = {}
         self._active_block_type: str | None = None
         self.answer = ""
         self.error_message = ""
         self.usage_info: dict[str, Any] | None = None
+        self.command_output = {"stdout": "", "stderr": ""}
+        self.workflow_phases: list[dict[str, Any]] = []
+        self.workflow_logs: list[dict[str, Any]] = []
+        self.run_result: dict[str, Any] | None = None
         self.result_overrides_by_call_id: dict[str, dict[str, Any]] = {}
         self.result_call_ids_seen: set[str] = set()
 
     def apply(self, event: dict[str, Any]) -> None:
-        payload = dict(event.get("payload") if isinstance(event.get("payload"), dict) else event)
-        self.conversation_id = str(payload.get("conversation_id") or self.conversation_id or "") or None
-        self.node_id = str(payload.get("target_node_id") or payload.get("node_id") or self.node_id or "") or None
-        if payload.get("assistant_message_id"):
+        payload = dict(event)
+        payload.pop("event_index", None)
+        event_type = payload.pop("event_type", None)
+        if not isinstance(event_type, str) or not event_type:
+            raise ValueError("timeline reducer requires canonical event_type")
+        validate_event_payload(event_type, payload)
+        if event_type == "run_target_bound":
+            self.node_id = str(payload.get("target_node_id") or "") or None
+        if event_type == "assistant_message_bound":
             self.assistant_message_id = str(payload["assistant_message_id"])
-        if isinstance(payload.get("usage_info"), dict):
-            self.usage_info = dict(payload["usage_info"])
+        if event_type == "usage_updated":
+            self.usage_info = {
+                key: value
+                for key, value in payload.items()
+                if key in {
+                    "input_tokens",
+                    "output_tokens",
+                    "total_tokens",
+                    "cached_tokens",
+                    "reasoning_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                }
+            }
         if payload.get("error"):
             self.error_message = str(payload["error"])
 
-        event_type = str(payload.get("event_type") or payload.get("type") or "")
-        self._apply_status(str(payload.get("status") or ""), event_type)
+        self._apply_status(event_type, payload)
 
-        if event_type == "subagent_result":
-            self._promote_answer(str(payload.get("content") or ""))
-        elif event_type not in {"run_complete", "run_finished", "tool_result"}:
-            reasoning = payload.get("reasoning")
-            if isinstance(reasoning, str) and reasoning:
-                self._append_text("reasoning", reasoning)
-            content = payload.get("content")
-            if event_type == "reasoning" and isinstance(content, str) and content:
-                self._append_text("reasoning", content)
-            elif isinstance(content, str) and content and event_type != "process_content":
-                self._append_text("content", content)
-            elif event_type == "process_content" and isinstance(content, str) and content:
-                self._append_text("content", content)
+        if event_type == "reasoning_delta":
+            self._append_text("reasoning", str(payload.get("text") or ""))
+        elif event_type == "process_content_delta":
+            self._append_text("content", str(payload.get("text") or ""))
+        elif event_type == "command_output":
+            channel = str(payload.get("channel") or "")
+            text = str(payload.get("text") or "")
+            if channel in self.command_output:
+                self.command_output[channel] += text
+            self._append_text("content", text)
+        elif event_type == "workflow_phase":
+            self.workflow_phases.append({
+                key: deepcopy(value)
+                for key, value in payload.items()
+                if key in {"state", "name", "data"}
+            })
+        elif event_type == "workflow_log":
+            log = {
+                key: deepcopy(value)
+                for key, value in payload.items()
+                if key in {"message", "data"}
+            }
+            self.workflow_logs.append(log)
+            self._append_text("content", str(payload.get("message") or ""))
+        elif event_type == "run_result":
+            self.run_result = {
+                key: deepcopy(value)
+                for key, value in payload.items()
+                if key in {"content", "data"}
+            }
 
-        if event_type in {"tool_calls_committed", "tool_call_start", "tool_call"}:
+        if event_type == "tool_call_declared":
             self._active_block_type = None
-            for index, call in enumerate(self._event_tool_calls(payload)):
-                self._upsert_tool_call(call, index)
-
-        if event_type in {"tool_approval_request", "tool_approval_result"}:
+            self._declare_tool_call(payload)
+        elif event_type == "tool_call_arguments":
+            self._apply_tool_arguments(payload)
+        elif event_type == "tool_calls_committed":
             self._active_block_type = None
-            self._apply_approval(payload, event_type)
-
-        if event_type == "tool_result":
-            call = payload.get("tool_call") if isinstance(payload.get("tool_call"), dict) else {}
-            call_id = self._storage_call_id(call.get("tool_call_id") or call.get("id"))
-            if call_id:
-                self.result_call_ids_seen.add(call_id)
-
-        if event_type == "tool_call_error":
-            result = self._event_tool_error(payload)
-            if result:
-                self.result_call_ids_seen.add(str(result["tool_call_id"]))
-                self.result_overrides_by_call_id[str(result["tool_call_id"])] = result
+        elif event_type == "tool_execution_started":
+            self._update_tool_call(payload, status="running")
+        elif event_type == "tool_progress":
+            self._update_tool_call(payload, status="running", progress=payload)
+        elif event_type == "tool_approval":
+            self._active_block_type = None
+            self._apply_approval(payload)
+        elif event_type == "tool_result":
+            self._apply_tool_result(payload)
 
         if self.status in {"stopping", "finalizing", "complete", "error", "stopped"}:
-            self._promote_answer("")
-
-    def finish(self, status: str, error: str | None = None) -> None:
-        if status in {"complete", "completed"}:
-            self.status = "complete"
-        elif status in {"error", "failed"}:
-            self.status = "error"
-        elif status in {"stopped", "cancelled", "interrupted"}:
-            self.status = "stopped"
-        if error:
-            self.error_message = error
-        if self.status in {"complete", "error", "stopped"}:
             self._promote_answer("")
 
     def snapshot(self) -> dict[str, Any]:
@@ -268,6 +283,10 @@ class RunTimelineReducer:
             "answer": self.answer,
             "error_message": self.error_message or None,
             "usage_info": self.usage_info,
+            "command_output": dict(self.command_output),
+            "workflow_phases": deepcopy(self.workflow_phases),
+            "workflow_logs": deepcopy(self.workflow_logs),
+            "run_result": deepcopy(self.run_result),
         }
 
     def export(self, revision: int) -> dict[str, Any]:
@@ -305,10 +324,22 @@ class RunTimelineReducer:
             for call in reducer.tool_calls
             if call.get("id")
         }
+        reducer._tool_call_by_ref = {
+            int(call["call_index"]): call
+            for call in reducer.tool_calls
+            if isinstance(call.get("call_index"), int)
+        }
         reducer._active_block_type = str(snapshot.get("active_block_type") or "") or None
         reducer.answer = str(state.get("answer") or "")
         reducer.error_message = str(state.get("error_message") or "")
         reducer.usage_info = deepcopy(state.get("usage_info"))
+        reducer.command_output = {
+            "stdout": str((state.get("command_output") or {}).get("stdout") or ""),
+            "stderr": str((state.get("command_output") or {}).get("stderr") or ""),
+        }
+        reducer.workflow_phases = deepcopy(state.get("workflow_phases") or [])
+        reducer.workflow_logs = deepcopy(state.get("workflow_logs") or [])
+        reducer.run_result = deepcopy(state.get("run_result"))
         reducer.result_overrides_by_call_id = deepcopy(
             state.get("result_overrides_by_call_id") or {}
         )
@@ -317,17 +348,22 @@ class RunTimelineReducer:
         }
         return reducer
 
-    def _apply_status(self, status: str, event_type: str) -> None:
-        if event_type == "run_finished" and status in {"complete", "completed"}:
-            self.status = "complete"
-        elif status in {"complete", "completed"}:
-            self.status = "finalizing"
-        elif status in {"error", "failed"}:
-            self.status = "error"
-        elif status in {"stopped", "cancelled", "interrupted"}:
-            self.status = "stopped"
-        elif status == "stopping":
+    def _apply_status(self, event_type: str, payload: dict[str, Any]) -> None:
+        if event_type == "run_status_changed":
+            self.status = str(payload["status"])
+            return
+        if event_type == "run_stop_requested":
             self.status = "stopping"
+            return
+        if event_type != "run_finished":
+            return
+        status = str(payload["status"])
+        if status == "completed":
+            self.status = "complete"
+        elif status == "failed":
+            self.status = "error"
+        else:
+            self.status = "stopped"
 
     def _append_text(self, block_type: str, content: str) -> None:
         if not content.strip() and self._active_block_type != block_type:
@@ -358,81 +394,113 @@ class RunTimelineReducer:
         if not self.answer and fallback.strip():
             self.answer = fallback.strip()
 
-    def _upsert_tool_call(self, raw_call: dict[str, Any], index: int) -> None:
-        function = raw_call.get("function") if isinstance(raw_call.get("function"), dict) else {}
-        provider_id = self._provider_call_id(raw_call.get("id") or raw_call.get("tool_call_id"))
+    def _declare_tool_call(self, event: dict[str, Any]) -> None:
+        ref = int(event["ref"])
+        provider_id = str(event["tool_call_id"])
         call_id = self._storage_call_id(provider_id)
-        if not call_id:
-            return
         call = {
             "id": call_id,
             "provider_tool_call_id": provider_id,
             "conversation_id": self.conversation_id,
             "node_id": self.node_id,
             "run_id": self.run_id,
-            "name": str(raw_call.get("name") or function.get("name") or ""),
-            "args_inline": function.get("arguments") or raw_call.get("arguments") or "",
-            "args_preview": str(function.get("arguments") or raw_call.get("arguments") or "")[:4096],
-            "call_index": raw_call.get("call_index") if raw_call.get("call_index") is not None else index,
-            "status": str(raw_call.get("status") or "running"),
-            "created_at": raw_call.get("created_at"),
+            "name": str(event["name"]),
+            "args_inline": "",
+            "args_preview": "",
+            "call_index": ref,
+            "status": "running",
+            "created_at": None,
         }
         if is_housekeeping_tool(call["name"]):
             return
-        existing = self._tool_call_by_id.get(call_id)
-        if existing is not None:
-            existing.update({key: value for key, value in call.items() if value not in (None, "")})
-            return
         self._tool_call_by_id[call_id] = call
+        self._tool_call_by_ref[ref] = call
         self.tool_calls.append(call)
         self.entries.append({"type": "tool_call", "call": call})
 
-    def _apply_approval(self, event: dict[str, Any], event_type: str) -> None:
-        approval = event.get("approval") if isinstance(event.get("approval"), dict) else {}
-        provider_id = self._provider_call_id(approval.get("tool_call_id"))
-        call_id = self._storage_call_id(provider_id)
-        if not call_id:
+    def _apply_tool_arguments(self, event: dict[str, Any]) -> None:
+        call = self._tool_call_by_ref.get(int(event["ref"]))
+        if call is None:
             return
-        approval_status = str(approval.get("status") or "")
-        call_status = "waiting_approval"
-        if event_type == "tool_approval_result":
-            call_status = "approved" if approval_status == "approved" else "rejected"
-            self.result_call_ids_seen.add(call_id)
+        text = str(event["text"])
+        arguments = (
+            str(call.get("args_inline") or "") + text
+            if event["mode"] == "append"
+            else text
+        )
+        call["args_inline"] = arguments
+        call["args_preview"] = arguments[:4096]
+
+    def _update_tool_call(
+        self,
+        event: dict[str, Any],
+        *,
+        status: str,
+        progress: dict[str, Any] | None = None,
+    ) -> None:
+        call = self._tool_call_by_ref.get(int(event["ref"]))
+        if call is None:
+            return None
+        call["status"] = status
+        if progress is not None:
+            call["progress"] = {
+                key: deepcopy(value)
+                for key, value in progress.items()
+                if key != "ref"
+            }
+
+    def _apply_approval(self, event: dict[str, Any]) -> None:
+        call = self._tool_call_by_ref.get(int(event["ref"]))
+        if call is None:
+            return
+        phase = str(event["phase"])
+        if phase == "requested":
+            call["status"] = "waiting_approval"
+            call["approval"] = {
+                key: deepcopy(value)
+                for key, value in event.items()
+                if key not in {"ref", "phase"}
+            }
+            return
+        if phase == "reused":
+            call["status"] = "approved"
+            return
+        decision = str(event["decision"])
+        call["status"] = "approved" if decision == "approved" else "rejected"
+        call_id = str(call["id"])
+        if decision != "approved":
             self.result_overrides_by_call_id[call_id] = {
                 "id": f"approval-result:{call_id}",
                 "tool_call_id": call_id,
-                "output_preview": json.dumps({"approval_status": call_status}, ensure_ascii=False),
+                "output_preview": json.dumps({"approval_status": decision}, ensure_ascii=False),
                 "status": "complete",
                 "metadata": {},
             }
-        self._upsert_tool_call({
-            "id": provider_id,
-            "name": str(approval.get("tool_name") or ""),
-            "arguments": str(approval.get("arguments_preview") or ""),
-            "status": call_status,
-            "created_at": approval.get("created_at"),
-        }, len(self.tool_calls))
 
-    @staticmethod
-    def _event_tool_calls(event: dict[str, Any]) -> list[dict[str, Any]]:
-        raw_calls = event.get("tool_calls")
-        if isinstance(raw_calls, list):
-            return [call for call in raw_calls if isinstance(call, dict)]
-        raw_call = event.get("tool_call")
-        return [raw_call] if isinstance(raw_call, dict) else []
-
-    def _event_tool_error(self, event: dict[str, Any]) -> dict[str, Any] | None:
-        call = event.get("tool_call")
-        if not isinstance(call, dict):
-            return None
-        call_id = self._storage_call_id(call.get("tool_call_id") or call.get("id"))
-        if not call_id:
-            return None
-        return {
-            "id": f"error:{call_id}",
+    def _apply_tool_result(self, event: dict[str, Any]) -> None:
+        call = self._tool_call_by_ref.get(int(event["ref"]))
+        if call is None:
+            return
+        call_id = str(call["id"])
+        self.result_call_ids_seen.add(call_id)
+        status = str(event["status"])
+        call["status"] = "complete" if status == "completed" else status
+        self.result_overrides_by_call_id[call_id] = {
+            "id": str(event.get("result_id") or f"result:{call_id}"),
             "tool_call_id": call_id,
-            "output_preview": str(call.get("error") or event.get("error") or "")[:4096],
-            "status": "error",
+            "output_preview": tool_result_preview(str(
+                event.get("raw_output")
+                or event.get("output")
+                or event.get("error")
+                or ""
+            )),
+            "status": (
+                "complete"
+                if status == "completed"
+                else "error"
+                if status == "failed"
+                else "stopped"
+            ),
             "metadata": {},
         }
 

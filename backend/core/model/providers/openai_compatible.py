@@ -308,8 +308,8 @@ class OpenAICompatibleProvider(BaseProvider):
                     reasoning_effort=reasoning_effort,
                     extra_kwargs=kwargs,
                 ):
-                    if chunk["status"] == StreamStatus.CONTENT and chunk.get("content"):
-                        total_content += chunk["content"] or ""
+                    if chunk.get("event_type") == "content_delta":
+                        total_content += str(chunk.get("text") or "")
                     if chunk["status"] in {StreamStatus.COMPLETE, StreamStatus.ERROR, StreamStatus.STOPPED}:
                         usage_info = chunk.get("usage_info") or usage_info
                         total_tokens = chunk.get("tokens_used") or total_tokens
@@ -352,7 +352,6 @@ class OpenAICompatibleProvider(BaseProvider):
             attempts.append(no_stream_usage)
             last_error: Optional[Exception] = None
             tool_call_accumulator: Dict[int, Dict[str, Any]] = {}
-            last_emitted_tool_calls = ""
             finish_reason: Optional[str] = None
             stream_policy = RetryPolicy.from_config(self.config)
             for attempt_index, current_kwargs in enumerate(attempts):
@@ -360,8 +359,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 fallback_to_next_params = False
                 while True:
                     attempt_had_output = False
+                    tool_calls_emitted = False
                     try:
-                        tool_call_started = False
                         async for event in self._iter_sse_events(
                             self.route["endpoint"],
                             current_kwargs,
@@ -386,38 +385,10 @@ class OpenAICompatibleProvider(BaseProvider):
                             choice = (event.get("choices") or [{}])[0]
                             delta = choice.get("delta") or {}
                             delta_tool_calls = delta.get("tool_calls") or []
-                            if delta_tool_calls and not tool_call_started:
-                                tool_call_started = True
-                                attempt_had_output = True
-                                yield StreamChunk(
-                                    status=StreamStatus.CONTENT,
-                                    content=None,
-                                    node_id=stream_controller.node_id if stream_controller else None,
-                                    conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                    error=None,
-                                    tokens_used=0,
-                                    event_type="tool_call_start",
-                                )
                             for tool_call in delta_tool_calls:
                                 self._merge_openai_tool_call_delta(tool_call_accumulator, tool_call)
                             if delta_tool_calls:
-                                tool_calls = self._finalize_openai_tool_calls(tool_call_accumulator)
-                                if tool_calls:
-                                    serialized_tool_calls = json.dumps(tool_calls, ensure_ascii=False, sort_keys=True)
-                                    if serialized_tool_calls != last_emitted_tool_calls:
-                                        last_emitted_tool_calls = serialized_tool_calls
-                                        attempt_had_output = True
-                                        yield StreamChunk(
-                                            status=StreamStatus.CONTENT,
-                                            content=None,
-                                            node_id=stream_controller.node_id if stream_controller else None,
-                                            conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                            error=None,
-                                            tokens_used=0,
-                                            event_type="tool_call",
-                                            tool_call={"tool_calls": tool_calls},
-                                            tool_calls=tool_calls,
-                                        )
+                                attempt_had_output = True
                             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                             if reasoning:
                                 attempt_had_output = True
@@ -429,8 +400,8 @@ class OpenAICompatibleProvider(BaseProvider):
                                     conversation_id=stream_controller.conversation_id if stream_controller else None,
                                     error=None,
                                     tokens_used=0,
-                                    event_type="reasoning",
-                                    reasoning=reasoning,
+                                    event_type="reasoning_delta",
+                                    text=reasoning,
                                 )
 
                             content = delta.get("content") or ""
@@ -441,32 +412,35 @@ class OpenAICompatibleProvider(BaseProvider):
                                 total_tokens += token_delta
                                 yield StreamChunk(
                                     status=StreamStatus.CONTENT,
-                                    content=content,
+                                    content=None,
                                     node_id=stream_controller.node_id if stream_controller else None,
                                     conversation_id=stream_controller.conversation_id if stream_controller else None,
                                     error=None,
                                     tokens_used=token_delta,
+                                    event_type="content_delta",
+                                    text=content,
                                 )
                             observed_finish_reason = choice.get("finish_reason")
                             if observed_finish_reason is not None:
                                 finish_reason = str(observed_finish_reason).strip().lower()
-                            if finish_reason == "tool_calls" and tool_call_accumulator:
+                            if (
+                                finish_reason == "tool_calls"
+                                and tool_call_accumulator
+                                and not tool_calls_emitted
+                            ):
                                 tool_calls = self._finalize_openai_tool_calls(tool_call_accumulator)
-                                serialized_tool_calls = json.dumps(tool_calls, ensure_ascii=False, sort_keys=True)
-                                if serialized_tool_calls != last_emitted_tool_calls:
-                                    last_emitted_tool_calls = serialized_tool_calls
-                                    attempt_had_output = True
-                                    yield StreamChunk(
-                                        status=StreamStatus.CONTENT,
-                                        content=None,
-                                        node_id=stream_controller.node_id if stream_controller else None,
-                                        conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                        error=None,
-                                        tokens_used=0,
-                                        event_type="tool_call",
-                                        tool_call={"tool_calls": tool_calls},
-                                        tool_calls=tool_calls,
-                                    )
+                                attempt_had_output = True
+                                tool_calls_emitted = True
+                                yield StreamChunk(
+                                    status=StreamStatus.CONTENT,
+                                    content=None,
+                                    node_id=stream_controller.node_id if stream_controller else None,
+                                    conversation_id=stream_controller.conversation_id if stream_controller else None,
+                                    error=None,
+                                    tokens_used=0,
+                                    event_type="tool_calls_committed",
+                                    tool_calls=tool_calls,
+                                )
                         if finish_reason is None and not attempt_had_output:
                             raise ConnectionError("upstream stream ended without finish_reason or output")
                         break
@@ -646,7 +620,6 @@ class OpenAICompatibleProvider(BaseProvider):
                 total_reasoning = ""
                 function_calls = {}
                 response_output_items = {}
-                tool_call_started = False
                 last_emitted_tool_calls = ""
                 attempt_had_output = False
                 finish_reason = None
@@ -709,8 +682,8 @@ class OpenAICompatibleProvider(BaseProvider):
                                         conversation_id=stream_controller.conversation_id if stream_controller else None,
                                         error=None,
                                         tokens_used=0,
-                                        event_type="reasoning",
-                                        reasoning=reasoning,
+                                        event_type="reasoning_delta",
+                                        text=reasoning,
                                     )
                             completed_text = self._extract_responses_text(response)
                             if completed_text and completed_text != total_content:
@@ -728,11 +701,13 @@ class OpenAICompatibleProvider(BaseProvider):
                                     total_tokens += token_delta
                                     yield StreamChunk(
                                         status=StreamStatus.CONTENT,
-                                        content=content,
+                                        content=None,
                                         node_id=stream_controller.node_id if stream_controller else None,
                                         conversation_id=stream_controller.conversation_id if stream_controller else None,
                                         error=None,
                                         tokens_used=token_delta,
+                                        event_type="content_delta",
+                                        text=content,
                                     )
                             completed_tool_calls = self._extract_responses_tool_calls(response)
                             if completed_tool_calls:
@@ -749,8 +724,7 @@ class OpenAICompatibleProvider(BaseProvider):
                                         conversation_id=stream_controller.conversation_id if stream_controller else None,
                                         error=None,
                                         tokens_used=0,
-                                        event_type="tool_call",
-                                        tool_call={"tool_calls": completed_tool_calls},
+                                        event_type="tool_calls_committed",
                                         tool_calls=completed_tool_calls,
                                     )
                             continue
@@ -772,18 +746,6 @@ class OpenAICompatibleProvider(BaseProvider):
                         if event_type == "response.output_item.added":
                             item = event.get("item") or {}
                             if item.get("type") == "function_call":
-                                if not tool_call_started:
-                                    tool_call_started = True
-                                    attempt_had_output = True
-                                    yield StreamChunk(
-                                        status=StreamStatus.CONTENT,
-                                        content=None,
-                                        node_id=stream_controller.node_id if stream_controller else None,
-                                        conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                        error=None,
-                                        tokens_used=0,
-                                        event_type="tool_call_start",
-                                    )
                                 key = str(event.get("output_index", item.get("id") or item.get("call_id") or len(function_calls)))
                                 function_calls[key] = {
                                     "id": item.get("call_id") or item.get("id") or key,
@@ -793,61 +755,17 @@ class OpenAICompatibleProvider(BaseProvider):
                                         "arguments": item.get("arguments", "") or "",
                                     },
                                 }
-                                tool_calls = self._finalize_response_function_calls(function_calls)
-                                if tool_calls:
-                                    serialized_tool_calls = json.dumps(tool_calls, ensure_ascii=False, sort_keys=True)
-                                    if serialized_tool_calls != last_emitted_tool_calls:
-                                        last_emitted_tool_calls = serialized_tool_calls
-                                        attempt_had_output = True
-                                        yield StreamChunk(
-                                            status=StreamStatus.CONTENT,
-                                            content=None,
-                                            node_id=stream_controller.node_id if stream_controller else None,
-                                            conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                            error=None,
-                                            tokens_used=0,
-                                            event_type="tool_call",
-                                            tool_call={"tool_calls": tool_calls},
-                                            tool_calls=tool_calls,
-                                        )
+                                attempt_had_output = True
                             continue
 
                         if event_type == "response.function_call_arguments.delta":
-                            if not tool_call_started:
-                                tool_call_started = True
-                                attempt_had_output = True
-                                yield StreamChunk(
-                                    status=StreamStatus.CONTENT,
-                                    content=None,
-                                    node_id=stream_controller.node_id if stream_controller else None,
-                                    conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                    error=None,
-                                    tokens_used=0,
-                                    event_type="tool_call_start",
-                                )
                             key = str(event.get("output_index", "0"))
                             call = function_calls.setdefault(
                                 key,
                                 {"id": key, "type": "function", "function": {"name": "", "arguments": ""}},
                             )
                             call["function"]["arguments"] += event.get("delta") or ""
-                            tool_calls = self._finalize_response_function_calls(function_calls)
-                            if tool_calls:
-                                serialized_tool_calls = json.dumps(tool_calls, ensure_ascii=False, sort_keys=True)
-                                if serialized_tool_calls != last_emitted_tool_calls:
-                                    last_emitted_tool_calls = serialized_tool_calls
-                                    attempt_had_output = True
-                                    yield StreamChunk(
-                                        status=StreamStatus.CONTENT,
-                                        content=None,
-                                        node_id=stream_controller.node_id if stream_controller else None,
-                                        conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                        error=None,
-                                        tokens_used=0,
-                                        event_type="tool_call",
-                                        tool_call={"tool_calls": tool_calls},
-                                        tool_calls=tool_calls,
-                                    )
+                            attempt_had_output = True
                             continue
 
                         if event_type == "response.output_item.done":
@@ -879,8 +797,8 @@ class OpenAICompatibleProvider(BaseProvider):
                                     conversation_id=stream_controller.conversation_id if stream_controller else None,
                                     error=None,
                                     tokens_used=0,
-                                    event_type="reasoning",
-                                    reasoning=reasoning,
+                                    event_type="reasoning_delta",
+                                    text=reasoning,
                                 )
                             continue
 
@@ -896,11 +814,13 @@ class OpenAICompatibleProvider(BaseProvider):
                         total_tokens += token_delta
                         yield StreamChunk(
                             status=StreamStatus.CONTENT,
-                            content=content,
+                            content=None,
                             node_id=stream_controller.node_id if stream_controller else None,
                             conversation_id=stream_controller.conversation_id if stream_controller else None,
                             error=None,
                             tokens_used=token_delta,
+                            event_type="content_delta",
+                            text=content,
                         )
                     if finish_reason is None and not attempt_had_output:
                         raise ConnectionError("upstream stream ended without finish_reason or output")
@@ -1000,8 +920,7 @@ class OpenAICompatibleProvider(BaseProvider):
                         conversation_id=stream_controller.conversation_id if stream_controller else None,
                         error=None,
                         tokens_used=0,
-                        event_type="tool_call",
-                        tool_call={"tool_calls": tool_calls},
+                        event_type="tool_calls_committed",
                         tool_calls=tool_calls,
                     )
 

@@ -20,6 +20,7 @@ require.extensions['.ts'] = function loadTs(module, filename) {
 const {
   SIDE_RUN_GROUP_ORDER,
   groupDetachedSideRuns,
+  getWorkflowProgressSteps,
   getWorkflowStepOrder,
 } = require(path.join(__dirname, '../src/utils/sideRunGrouping.ts'));
 
@@ -104,9 +105,44 @@ function testParentedSubagentFromMainRunStillAppearsAsTopLevelFork() {
   assert.deepEqual(forkGroup.runs.map((item) => item.run.runId), ['main-child-fork', 'top-fork']);
 }
 
+function testWorkflowProgressUsesCanonicalReducerPhases() {
+  const steps = getWorkflowProgressSteps({
+    runId: 'workflow-1',
+    kind: 'workflow',
+    status: 'streaming',
+    createdAt: 1000,
+    timeline: {
+      revision: 3,
+      workflow_phases: [
+        { state: 'started', name: 'collect', data: { batch: 1 } },
+        { state: 'finished', name: 'collect', data: { batch: 1 } },
+        { state: 'started', name: 'summarize' },
+      ],
+    },
+  });
+
+  assert.deepEqual(steps, [
+    {
+      key: 'phase:collect',
+      label: 'collect',
+      status: 'completed',
+      eventIndex: 0,
+      childRunId: null,
+    },
+    {
+      key: 'phase:summarize',
+      label: 'summarize',
+      status: 'running',
+      eventIndex: 2,
+      childRunId: null,
+    },
+  ]);
+}
+
 testTopLevelRunsAreGroupedInDefinitionOrderAndSortedNewestFirst();
 testWorkflowStepsAttachToParentWorkflowAndUseDefinitionOrder();
 testParentedSubagentRunsAttachToWorkflowInsteadOfTopLevelForks();
 testParentedSubagentFromMainRunStillAppearsAsTopLevelFork();
+testWorkflowProgressUsesCanonicalReducerPhases();
 
 console.log('sideRunGrouping tests passed');

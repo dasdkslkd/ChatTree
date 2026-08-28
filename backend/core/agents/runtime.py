@@ -88,7 +88,6 @@ class AgentRuntime:
             source=source,
             source_run_id=source_run_id,
             agent_name=agent_name,
-            task_text=task,
             context_mode=normalized_context,
             delivery_policy=normalized_delivery,
         )
@@ -111,17 +110,9 @@ class AgentRuntime:
             runtime_metadata=runtime_metadata,
         )
         run_id = str(run.get("run_id") or "")
-        return {
-            "run_id": run_id,
-            "kind": run.get("kind", RunKind.SUBAGENT.value),
-            "status": run.get("status"),
-            "agent_name": agent_name,
-            "task": task,
-            "step": step,
-            "context_mode": normalized_context,
-            "delivery_policy": normalized_delivery,
-            "message": "Agent spawned.",
-        }
+        if not run_id:
+            raise RuntimeError("subagent executor did not return a run id")
+        return {"run_id": run_id}
 
     async def spawn_agent_idempotent(
         self,
@@ -150,7 +141,6 @@ class AgentRuntime:
         )
         if isinstance(input_data, str) and not input_data.strip():
             raise RunStartValidationError("input is required")
-        task_text = self._render_task_text(input_data)
         coordinator = self.subagent_executor.run_start_coordinator
         if coordinator is not None:
             replay = await coordinator.replay_existing(idempotency)
@@ -180,7 +170,6 @@ class AgentRuntime:
             source=source,
             source_run_id=source_run_id,
             agent_name=normalized_agent_name,
-            task_text=task_text,
             context_mode=normalized_context,
             delivery_policy=normalized_delivery,
         )
@@ -237,36 +226,17 @@ class AgentRuntime:
         normalized = str(value or "fresh")
         return normalized if normalized in {"fresh", "fork"} else "fresh"
 
-    @staticmethod
-    def _render_task_text(input_data: Any) -> str:
-        if isinstance(input_data, str):
-            return input_data.strip()
-        try:
-            return json.dumps(
-                input_data,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
-        except (TypeError, ValueError) as exc:
-            raise RunStartValidationError(
-                "agent input must contain finite JSON values"
-            ) from exc
-
     def _agent_runtime_metadata(
         self,
         *,
         source: AgentSource,
         source_run_id: Optional[str],
         agent_name: str,
-        task_text: str,
         context_mode: str,
         delivery_policy: str,
     ) -> Dict[str, Any]:
         return {
             "agent_name": agent_name,
-            "task": task_text,
             "context_mode": context_mode,
             "delivery_policy": delivery_policy,
             "root_run_id": self._normalize_optional_id(source.root_run_id)
@@ -313,34 +283,30 @@ class AgentRuntime:
             task_binding=task_binding,
         )
         run_id = str(run.get("run_id") or "")
+        if not run_id:
+            raise RuntimeError("workflow manager did not return a run id")
         metadata = {
                 "delivery_policy": delivery_policy,
                 "root_run_id": source.root_run_id or source.run_id,
                 "source_run_id": source.run_id,
         }
         await self.run_manager.update_metadata(run_id, metadata)
-        run["step"] = step
-        return run
+        return {"run_id": run_id}
 
-    def _compact_event_for_status(self, event: Dict[str, Any] | None) -> Optional[Dict[str, Any]]:
+    def _compact_event_for_status(
+        self,
+        event: Dict[str, Any] | None,
+        tool_names_by_ref: Optional[Dict[int, str]] = None,
+    ) -> Optional[Dict[str, Any]]:
         if not event:
             return None
         compact: Dict[str, Any] = {}
-        for key in ("event_index", "type", "event_type", "status"):
+        for key in ("event_index", "event_type", "status"):
             if event.get(key) is not None:
                 compact[key] = event.get(key)
-        tool_name = None
-        tool_call = event.get("tool_call")
-        if isinstance(tool_call, dict):
-            tool_name = tool_call.get("name")
-        if tool_name is None:
-            tool_calls = event.get("tool_calls")
-            if isinstance(tool_calls, list) and tool_calls:
-                first_call = tool_calls[0]
-                if isinstance(first_call, dict):
-                    function = first_call.get("function")
-                    if isinstance(function, dict):
-                        tool_name = function.get("name")
+        tool_name = event.get("name") if event.get("event_type") == "tool_call_declared" else None
+        if tool_name is None and isinstance(event.get("ref"), int):
+            tool_name = (tool_names_by_ref or {}).get(int(event["ref"]))
         if tool_name:
             compact["tool_name"] = tool_name
         content = event.get("content")
@@ -357,6 +323,13 @@ class AgentRuntime:
             events = self.run_manager.read_events(run_id)
         except Exception:
             events = []
+        tool_names_by_ref = {
+            int(event["ref"]): str(event["name"])
+            for event in events
+            if event.get("event_type") == "tool_call_declared"
+            and isinstance(event.get("ref"), int)
+            and event.get("name")
+        }
         created_at = current.get("created_at")
         updated_at = current.get("updated_at")
         snapshot: Dict[str, Any] = {
@@ -370,7 +343,10 @@ class AgentRuntime:
             "updated_at": updated_at,
             "elapsed_seconds": max(0.0, time.time() - float(created_at)) if created_at else None,
             "last_activity_at": updated_at,
-            "last_event": self._compact_event_for_status(events[-1] if events else None),
+            "last_event": self._compact_event_for_status(
+                events[-1] if events else None,
+                tool_names_by_ref,
+            ),
         }
         return {key: value for key, value in snapshot.items() if value is not None}
 
@@ -387,63 +363,37 @@ class AgentRuntime:
                 return {
                     "run_id": run_id,
                     "status": "missing",
-                    "message_type": "error",
-                    "content": "",
-                    "result": None,
                     "error": "run not found",
                 }
             try:
                 terminal = await self.run_manager.wait_for_terminal_result(
                     run_id,
-                    result_event_types={"subagent_result", "workflow_result"},
-                    error_event_types={"subagent_error", "workflow_error"},
                     timeout=timeout_seconds,
                 )
             except asyncio.TimeoutError:
                 current = self.run_manager.get_run(run_id) or run
-                snapshot = self._run_progress_snapshot(run_id, current)
-                snapshot.update({
-                    "wait_status": "timeout",
-                    "message_type": "in_progress",
-                    "content": "",
-                    "result": None,
-                    "error": None,
+                return {
+                    "run_id": run_id,
+                    "status": str(current.get("status") or "missing"),
                     "timed_out": True,
-                    "message": "wait_agent reached its wait timeout; the run is still active unless status is terminal.",
-                })
-                return snapshot
+                }
             current = self.run_manager.get_run(run_id) or run
             await self.run_manager.mark_observed(
                 run_id,
                 observer_run_id=source.run_id,
                 via="wait_agent",
             )
-            terminal["agent_name"] = (current.get("metadata") or {}).get("agent_name")
-            terminal["step"] = (current.get("metadata") or {}).get("task_step_position")
-            task_outcome = (current.get("metadata") or {}).get("task_outcome")
-            if isinstance(task_outcome, dict):
-                terminal["task_outcome"] = dict(task_outcome)
-            terminal["wait_status"] = "completed"
-            terminal["timed_out"] = False
-            return terminal
+            public_result: Dict[str, Any] = {
+                "run_id": run_id,
+                "status": str(terminal.get("status") or current.get("status") or "missing"),
+            }
+            for field_name in ("content", "result", "error", "task_outcome"):
+                if field_name in terminal:
+                    public_result[field_name] = terminal[field_name]
+            return public_result
 
         runs = list(await asyncio.gather(*(wait_one(str(run_id)) for run_id in run_ids)))
-        if any(run.get("wait_status") == "timeout" for run in runs):
-            if any(run.get("status") in {"running", "waiting", "stopping"} for run in runs):
-                status = "running"
-            else:
-                status = "timeout"
-            wait_status = "timeout"
-        elif any(run.get("status") == "missing" for run in runs):
-            status = "error"
-            wait_status = "completed"
-        elif all(run.get("message_type") != "error" for run in runs):
-            status = "completed"
-            wait_status = "completed"
-        else:
-            status = "completed"
-            wait_status = "completed"
-        return {"status": status, "wait_status": wait_status, "runs": runs}
+        return {"runs": runs}
 
     async def list_agents(
         self,
@@ -465,7 +415,7 @@ class AgentRuntime:
 
     def _public_agent_run(self, run: Dict[str, Any]) -> Dict[str, Any]:
         metadata = dict(run.get("metadata") or {})
-        delegated_task = metadata.get("delegated_task") or metadata.get("task")
+        delegated_task = metadata.get("delegated_task")
         result = {
             "run_id": run.get("run_id"),
             "kind": run.get("kind"),

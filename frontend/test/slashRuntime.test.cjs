@@ -165,7 +165,7 @@ function testForegroundCommandWithOutputDoesNotRenderAsDraft() {
   assert.equal(shouldRenderRunDraft(run({
     kind: 'command',
     status: 'error',
-    command: { stdout: 'output', stderr: 'error', events: [{ eventType: 'command_exited' }] },
+    timeline: { command_output: { stdout: 'output', stderr: 'error' } },
     metadata: { tool_name: 'shell', shell_managed: true },
   })), false);
 }
@@ -174,7 +174,7 @@ function testUnobservedCompletedBackgroundCommandRendersAsDraft() {
   assert.equal(shouldRenderRunDraft(run({
     kind: 'command',
     status: 'completed',
-    command: { stdout: 'done', stderr: '', events: [] },
+    timeline: { command_output: { stdout: 'done', stderr: '' } },
     metadata: { shell_auto_backgrounded: true },
   })), true);
 }
@@ -218,10 +218,10 @@ function testRunningWorkflowWithoutEventsRendersAsDraft() {
   assert.equal(shouldRenderRunDraft(run({ kind: 'workflow_step', status: 'streaming' })), true);
 }
 
-function testWorkflowEventsRenderAsDraftState() {
+function testWorkflowPhasesRenderAsDraftState() {
   assert.equal(shouldRenderRunDraft(run({
     kind: 'workflow',
-    workflowEvents: [{ eventType: 'phase_start', eventIndex: 1, phase: '检查' }],
+    timeline: { workflow_phases: [{ state: 'started', name: '检查' }] },
   })), true);
 }
 
@@ -229,7 +229,7 @@ function testObservedCompletedCommandDoesNotRenderAsDraftState() {
   assert.equal(shouldRenderRunDraft(run({
     kind: 'command',
     status: 'completed',
-    command: { stdout: 'short command output\n', stderr: '', events: [] },
+    timeline: { command_output: { stdout: 'short command output\n', stderr: '' } },
     metadata: { result_observed_at: 1 },
   })), false);
 }
@@ -238,7 +238,7 @@ function testObservedFailedCommandDoesNotRenderAsDraftState() {
   assert.equal(shouldRenderRunDraft(run({
     kind: 'command',
     status: 'failed',
-    command: { stdout: '', stderr: 'command failed\n', events: [] },
+    timeline: { command_output: { stdout: '', stderr: 'command failed\n' } },
     metadata: { result_observed_at: 1 },
   })), false);
 }
@@ -247,7 +247,7 @@ function testObservedCancelledCommandDoesNotRenderAsDraftState() {
   assert.equal(shouldRenderRunDraft(run({
     kind: 'command',
     status: 'cancelled',
-    command: { stdout: 'stopped\n', stderr: '', events: [] },
+    timeline: { command_output: { stdout: 'stopped\n', stderr: '' } },
     metadata: { result_observed_at: 1 },
   })), false);
 }
@@ -274,7 +274,7 @@ testSidePanelRunLabelsUseSlashNames();
 testUnknownBackgroundRunWithoutTranscriptStateDoesNotRenderAsDraft();
 testCompletedBackgroundWorkflowWithoutTranscriptStateDoesNotRenderAsDraft();
 testRunningWorkflowWithoutEventsRendersAsDraft();
-testWorkflowEventsRenderAsDraftState();
+testWorkflowPhasesRenderAsDraftState();
 testObservedCompletedCommandDoesNotRenderAsDraftState();
 testObservedFailedCommandDoesNotRenderAsDraftState();
 testObservedCancelledCommandDoesNotRenderAsDraftState();

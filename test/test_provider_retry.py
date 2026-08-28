@@ -254,7 +254,8 @@ def test_openai_stream_retries_before_any_output(monkeypatch):
         StreamStatus.CONTENT,
         StreamStatus.COMPLETE,
     ]
-    assert chunks[0]["content"] == "ok"
+    assert chunks[0]["event_type"] == "content_delta"
+    assert chunks[0]["text"] == "ok"
 
 
 def test_openai_stream_does_not_retry_after_output(monkeypatch):
@@ -312,7 +313,8 @@ def test_openai_responses_stream_retries_before_any_output(monkeypatch):
     chunks = asyncio.run(run())
 
     assert len(calls) == 2
-    assert chunks[0]["content"] == "responses ok"
+    assert chunks[0]["event_type"] == "content_delta"
+    assert chunks[0]["text"] == "responses ok"
     assert chunks[-1]["status"] == StreamStatus.COMPLETE
 
 

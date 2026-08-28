@@ -23,6 +23,7 @@ from backend.core.plans import PlanLedger
 from backend.core.plans.ledger import PlanNotFoundError
 from backend.core.runs import RunKind, RunManager, RunRecord, RunStatus
 from backend.core.transcript import TranscriptAssembler
+from .messages import build_run_event_data
 
 
 router = APIRouter()
@@ -34,26 +35,6 @@ class PlanAnswerRequest(BaseModel):
 
 class PlanRejectRequest(BaseModel):
     feedback: str = ""
-
-
-PLAN_ACTION_EVENT_KEYS = (
-    "event_type",
-    "reasoning",
-    "tool_call",
-    "tool_calls",
-    "tool_round",
-    "tool_round_id",
-    "approval",
-    "child_run_id",
-    "child_kind",
-    "child_status",
-    "child_summary",
-    "payload",
-    "plan_id",
-    "tool_permission_mode",
-    "task_context_mode",
-    "metadata",
-)
 
 
 def _format_sse_data(payload: dict[str, Any] | str) -> str:
@@ -157,28 +138,6 @@ def _patch_for_tool_call(
     }
 
 
-def _stream_chunk_payload(chunk: dict[str, Any], conversation_id: str) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "status": chunk.get("status", "content"),
-        "content": chunk.get("content", ""),
-        "node_id": chunk.get("node_id"),
-        "target_node_id": chunk.get("target_node_id") or chunk.get("node_id"),
-        "anchor_node_id": chunk.get("anchor_node_id"),
-        "run_id": chunk.get("run_id"),
-        "assistant_message_id": chunk.get("assistant_message_id"),
-        "event_index": chunk.get("event_index"),
-        "conversation_id": chunk.get("conversation_id", conversation_id),
-        "error": chunk.get("error"),
-        "tokens_used": chunk.get("tokens_used", 0),
-        "usage_info": chunk.get("usage_info"),
-    }
-    for key in PLAN_ACTION_EVENT_KEYS:
-        value = chunk.get(key)
-        if value is not None:
-            payload[key] = value
-    return payload
-
-
 def _set_node_permission_mode(
     chat_manager: ChatManager,
     conversation_id: str,
@@ -214,7 +173,10 @@ async def _plan_action_stream(
     permission_mode: str,
 ) -> AsyncIterator[str]:
     yield _format_sse_data(first_patch)
-    patch_session = assembler.patch_session(run.run_id, int(first_patch["revision"]))
+    patch_session = assembler.patch_session(
+        run.to_dict(),
+        int(first_patch["revision"]),
+    )
     final_status = RunStatus.COMPLETED
     final_error: str | None = None
     try:
@@ -230,17 +192,20 @@ async def _plan_action_stream(
             continuation_messages=[tool_message],
             run_id=run.run_id,
         ):
-            payload = _stream_chunk_payload(dict(chunk), conversation_id)
-            persisted = await run_manager.append_event(run.run_id, payload)
-            if persisted is None:
-                continue
-            patch = patch_session.feed(persisted)
-            if patch is not None:
-                yield _format_sse_data(patch)
-            if payload.get("status") == "error":
+            chunk_status = str(
+                getattr(chunk.get("status"), "value", chunk.get("status")) or ""
+            )
+            payload = build_run_event_data(chunk)
+            if payload is not None:
+                persisted = await run_manager.append_event(run.run_id, payload)
+                if persisted is not None:
+                    patch = patch_session.feed(persisted)
+                    if patch is not None:
+                        yield _format_sse_data(patch)
+            if chunk_status == "error":
                 final_status = RunStatus.FAILED
-                final_error = str(payload.get("error") or "")
-            elif payload.get("status") in {"stopped", "cancelled", "interrupted"}:
+                final_error = str(chunk.get("error") or "")
+            elif chunk_status in {"stopped", "cancelled", "interrupted"}:
                 final_status = RunStatus.CANCELLED
     except BaseException as exc:
         final_status = RunStatus.CANCELLED if isinstance(exc, (asyncio.CancelledError, GeneratorExit)) else RunStatus.FAILED

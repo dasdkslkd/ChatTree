@@ -82,34 +82,43 @@ class FakeChatManager:
     def _provider_for_model(self, model):
         return "fake-provider"
 
-    def _merge_tool_call_lists(self, existing, incoming):
-        return [*existing, *incoming]
-
     async def _execute_tool_calls(self, tool_calls, **kwargs):
         results = []
+        emit_event = kwargs.get("emit_event")
+        tool_refs = kwargs.get("tool_refs") or {}
         for call in tool_calls:
             function = call.get("function", {})
             arguments = function.get("arguments") or {}
             if isinstance(arguments, str):
                 arguments = json.loads(arguments)
             name = function.get("name", "tool")
+            ref = tool_refs.get(str(call.get("id") or ""))
+            if emit_event is not None and ref is not None:
+                await emit_event({"event_type": "tool_execution_started", "ref": ref})
             content = await self.tool_manager.execute_tool(
                 name,
                 arguments,
                 workspace=kwargs.get("workspace"),
                 runtime_context=kwargs.get("run_context"),
             )
+            if emit_event is not None and ref is not None:
+                try:
+                    parsed = json.loads(content)
+                except (TypeError, json.JSONDecodeError):
+                    parsed = {}
+                await emit_event({
+                    "event_type": "tool_result",
+                    "ref": ref,
+                    "status": "failed" if parsed.get("error") else "completed",
+                    "output": content,
+                    **(
+                        {"error": str(parsed["error"])}
+                        if parsed.get("error")
+                        else {}
+                    ),
+                })
             results.append({"tool_call_id": call.get("id"), "name": name, "content": content})
         return results
-
-    def _tool_event_stream_chunk(self, event, node_id, conversation_id):
-        return {
-            "status": "content",
-            "event_type": event.get("event_type", "tool_result"),
-            "content": None,
-            "node_id": node_id,
-            "conversation_id": conversation_id,
-        }
 
 
 def make_executor(agent, provider):
@@ -224,7 +233,9 @@ def test_subagent_timeout_seconds_fails_run():
         state, events = await wait_terminal(run_manager, "conv", record["run_id"])
         assert state["status"] == "failed"
         assert "timeout" in state["metadata"]["error"].lower()
-        assert any(event.get("event_type") == "subagent_error" for event in events)
+        assert [event.get("event_type") for event in events].count("run_finished") == 1
+        assert events[-1]["event_type"] == "run_finished"
+        assert events[-1]["status"] == "failed"
 
     asyncio.run(run())
 
@@ -235,6 +246,7 @@ def test_subagent_max_turns_limits_model_rounds():
         [
             {
                 "status": StreamStatus.COMPLETE,
+                "event_type": "tool_calls_committed",
                 "tool_calls": [
                     {"id": "call-1", "function": {"name": "read"}},
                 ],
@@ -269,6 +281,7 @@ def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):
     provider = FakeProvider([
         [{
             "status": StreamStatus.COMPLETE,
+            "event_type": "tool_calls_committed",
             "tool_calls": [{
                 "id": "read-1",
                 "function": {"name": "read", "arguments": json.dumps({"path": "file.txt"})},
@@ -276,6 +289,7 @@ def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):
         }],
         [{
             "status": StreamStatus.COMPLETE,
+            "event_type": "tool_calls_committed",
             "tool_calls": [{
                 "id": "write-1",
                 "function": {
@@ -291,6 +305,7 @@ def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):
         [{"status": StreamStatus.COMPLETE, "content": "first done"}],
         [{
             "status": StreamStatus.COMPLETE,
+            "event_type": "tool_calls_committed",
             "tool_calls": [{
                 "id": "write-2",
                 "function": {
@@ -338,8 +353,8 @@ def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):
         second_state, second_events = await wait_terminal(executor.run_manager, "conv", second["run_id"])
 
         assert first_state["status"] == second_state["status"] == "completed"
-        first_results = [json.loads(event["tool_call"]["content"]) for event in first_events if event.get("event_type") == "tool_result"]
-        second_results = [json.loads(event["tool_call"]["content"]) for event in second_events if event.get("event_type") == "tool_result"]
+        first_results = [json.loads(event["output"]) for event in first_events if event.get("event_type") == "tool_result"]
+        second_results = [json.loads(event["output"]) for event in second_events if event.get("event_type") == "tool_result"]
         assert "error" not in first_results[-1]
         assert second_results[0]["error"]["type"] == "stale_file"
         assert target.read_text(encoding="utf-8") == "first\n"
@@ -381,6 +396,8 @@ def test_subagent_output_schema_validates_json_result():
         state, events = await wait_terminal(run_manager, "conv", record["run_id"])
         assert state["status"] == "failed"
         assert "output_schema" in state["metadata"]["error"]
-        assert any(event.get("event_type") == "subagent_error" for event in events)
+        assert [event.get("event_type") for event in events].count("run_finished") == 1
+        assert events[-1]["event_type"] == "run_finished"
+        assert events[-1]["status"] == "failed"
 
     asyncio.run(run())

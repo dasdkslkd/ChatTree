@@ -29,7 +29,13 @@ from backend.core.runs import (
     RunStartSpec,
     RunStartValidationError,
     RunStatus,
+    STREAM_TEXT_EVENT_TYPES,
+    ToolRefRegistry,
+    canonical_run_event,
+    canonical_stream_text_event,
+    canonical_usage_event,
 )
+from backend.core.tool_visibility import is_housekeeping_tool
 from backend.core.tools.exposure import ToolExposureContext
 from backend.core.tools.security.permissions import normalize_permission_mode
 from backend.core.tools.task_tools import filter_task_tools_for_context
@@ -285,6 +291,7 @@ class SubagentExecutor:
             "original_slash_input": original_slash_input,
             "delivery_policy": normalized_delivery,
             "context_mode": normalized_context,
+            "task_context_mode": "detached",
         }
         if runtime_metadata is not None:
             metadata.update(dict(runtime_metadata))
@@ -420,13 +427,12 @@ class SubagentExecutor:
     ) -> None:
         final_status = RunStatus.COMPLETED
         final_error: Optional[str] = None
-        notification_payload: Optional[Dict[str, Any]] = None
         try:
             agent = self._scoped_registry(workspace).get_agent(agent_name)
             if agent is None:
                 raise KeyError(agent_name)
             if agent.timeout_seconds:
-                notification_payload = await asyncio.wait_for(
+                await asyncio.wait_for(
                     self._produce_inner(
                         run_id=run_id,
                         conversation_id=conversation_id,
@@ -443,7 +449,7 @@ class SubagentExecutor:
                     timeout=agent.timeout_seconds,
                 )
             else:
-                notification_payload = await self._produce_inner(
+                await self._produce_inner(
                     run_id=run_id,
                     conversation_id=conversation_id,
                     agent_name=agent_name,
@@ -458,37 +464,13 @@ class SubagentExecutor:
                 )
         except asyncio.CancelledError:
             final_status = RunStatus.CANCELLED
-            notification_payload = {
-                "status": "stopped",
-                "event_type": "subagent_result",
-                "agent_name": agent_name,
-                "content": "",
-                "reasoning": None,
-            }
-            await self.run_manager.append_event(run_id, notification_payload)
         except asyncio.TimeoutError:
             final_status = RunStatus.FAILED
             agent = self._scoped_registry(workspace).get_agent(agent_name)
             final_error = f"subagent timeout after {agent.timeout_seconds if agent else 'configured'} seconds"
-            notification_payload = {
-                "status": "error",
-                "event_type": "subagent_error",
-                "agent_name": agent_name,
-                "content": "",
-                "error": final_error,
-            }
-            await self.run_manager.append_event(run_id, notification_payload)
         except Exception as exc:
             final_status = RunStatus.FAILED
             final_error = str(exc) or exc.__class__.__name__
-            notification_payload = {
-                "status": "error",
-                "event_type": "subagent_error",
-                "agent_name": agent_name,
-                "content": "",
-                "error": final_error,
-            }
-            await self.run_manager.append_event(run_id, notification_payload)
         finally:
             self._controllers.pop(run_id, None)
             await self.run_manager.finish_run(run_id, final_status, final_error)
@@ -507,286 +489,257 @@ class SubagentExecutor:
         permission_mode: Optional[str],
         workspace: Optional[Dict[str, Any]],
         context_mode: str = "fresh",
-    ) -> Dict[str, Any]:
-            conversation = self.chat_manager.get_conversation(conversation_id)
-            if conversation is None:
-                raise ValueError("对话不存在")
+    ) -> None:
+        conversation = self.chat_manager.get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError("对话不存在")
 
-            target_provider = provider_id or agent.provider_id or conversation.metadata.get("provider_id") or conversation.current_provider
-            target_model = model_id or agent.model_id or agent.model or conversation.metadata.get("model_id") or conversation.current_model
-            if not target_model:
-                for candidate_provider, models in self.chat_manager.model_manager.model_list.items():
-                    if models:
-                        target_provider = target_provider or candidate_provider
-                        target_model = models[0]
-                        break
-            if target_model and not target_provider:
-                target_provider = self.chat_manager._provider_for_model(target_model)
-            if not target_provider or not target_model:
-                raise ValueError("无法确定 subagent 模型")
-
-            provider = self.chat_manager.model_manager.get_model(
-                target_provider,
-                target_model,
-                True,
-            )
-            if provider is None:
-                raise ValueError(f"无法初始化提供商 {target_provider}")
-            route = self.chat_manager.model_manager.get_route(target_provider, target_model)
-
-            messages = self._build_messages(
-                agent_name,
-                input_data,
-                parent_node_id,
-                conversation=conversation,
-                context_mode=context_mode,
-            )
-            tools = self._filter_tools(
-                agent.tools,
-                workspace=conversation.metadata.get("workspace"),
-                disallowed_names=agent.disallowed_tools,
-            )
-            permission = normalize_permission_mode(permission_mode or agent.permission_mode)
-            max_tool_rounds = agent.max_tool_rounds or DEFAULT_MAX_TOOL_ROUNDS
-            max_turns = agent.max_turns or DEFAULT_MAX_TURNS
-            file_observations: Dict[str, str] = {}
-            controller = StreamController(run_id, conversation_id, run_id=run_id)
-            self._controllers[run_id] = controller
-
-            await self.run_manager.append_event(run_id, {
-                "status": "start",
-                "event_type": "run_start",
-                "agent_name": agent_name,
-                "provider_id": target_provider,
-                "model_id": target_model,
-                "content": None,
-            })
-
-            total_content = ""
-            total_reasoning = ""
-            tool_round = 0
-            tool_call_sequence = 0
-            model_turn = 0
-            while True:
-                if model_turn >= max_turns:
-                    raise RuntimeError(f"max_turns exceeded: {max_turns}")
-                model_turn += 1
-                round_content = ""
-                round_reasoning = ""
-                round_tool_calls: list[dict[str, Any]] = []
-                round_output_items: list[dict[str, Any]] = []
-                complete_seen = False
-
-                async for chunk in provider.generate_response_stream(
-                    model=target_model,
-                    messages=messages,
-                    stream_controller=controller,
-                    tools=tools or None,
-                    tool_choice="auto" if tools else None,
-                ):
-                    if await self.run_manager.is_stop_requested(run_id):
-                        await controller.stop()
-                    if chunk.get("output_item"):
-                        output_item = dict(chunk["output_item"])
-                        output_item["round_index"] = tool_round
-                        output_item["index"] = len(round_output_items)
-                        if output_item.get("route_id") != route["route_id"]:
-                            raise RuntimeError(
-                                "continuation_invalid: subagent 输出项路由不一致"
-                            )
-                        round_output_items.append(output_item)
-                        continue
-                    if chunk.get("reasoning"):
-                        text = chunk.get("reasoning") or ""
-                        total_reasoning += text
-                        round_reasoning += text
-                    if chunk.get("content"):
-                        text = chunk.get("content") or ""
-                        total_content += text
-                        round_content += text
-                    if chunk.get("tool_calls"):
-                        round_tool_calls = self.chat_manager._merge_tool_call_lists(
-                            round_tool_calls,
-                            chunk.get("tool_calls") or [],
-                        )
-                    elif chunk.get("tool_call", {}).get("tool_calls"):
-                        round_tool_calls = self.chat_manager._merge_tool_call_lists(
-                            round_tool_calls,
-                            chunk.get("tool_call", {}).get("tool_calls") or [],
-                        )
-
-                    status = chunk.get("status")
-                    if status == StreamStatus.COMPLETE:
-                        complete_seen = True
-                        continue
-                    if status == StreamStatus.ERROR:
-                        raise RuntimeError(chunk.get("error") or "subagent provider error")
-                    elif status == StreamStatus.STOPPED:
-                        raise asyncio.CancelledError()
-                    payload = dict(chunk)
-                    payload.update({
-                        "run_id": run_id,
-                        "conversation_id": conversation_id,
-                        "agent_name": agent_name,
-                        "target_node_id": None,
-                    })
-                    await self.run_manager.append_event(run_id, payload)
-
-                if not round_tool_calls:
-                    if complete_seen:
-                        await self.run_manager.append_event(run_id, {
-                            "status": "complete",
-                            "event_type": "run_complete",
-                            "content": "",
-                            "agent_name": agent_name,
-                        })
+        target_provider = provider_id or agent.provider_id or conversation.metadata.get("provider_id") or conversation.current_provider
+        target_model = model_id or agent.model_id or agent.model or conversation.metadata.get("model_id") or conversation.current_model
+        if not target_model:
+            for candidate_provider, models in self.chat_manager.model_manager.model_list.items():
+                if models:
+                    target_provider = target_provider or candidate_provider
+                    target_model = models[0]
                     break
-                if tool_round >= max_tool_rounds:
-                    raise RuntimeError(f"工具调用轮数超过上限 {max_tool_rounds}")
-                tool_round += 1
-                if (
-                    (route.get("reasoning_profile") or {}).get("strict")
-                    and (route.get("reasoning_profile") or {}).get("carrier")
-                    not in {"none", "chat_reasoning_content"}
-                    and getattr(provider, "route", None)
-                    and not round_output_items
-                ):
-                    raise RuntimeError(
-                        "continuation_invalid: subagent 适配器未封存工具续接状态"
-                    )
-                for call in round_tool_calls:
-                    call["call_index"] = tool_call_sequence
-                    tool_call_sequence += 1
-                await self.run_manager.append_event(run_id, {
-                    "status": "content",
-                    "event_type": "tool_calls_committed",
-                    "content": None,
-                    "agent_name": agent_name,
-                    "tool_calls": round_tool_calls,
-                    "tool_round": tool_round,
-                })
-                messages.append({
-                    "role": "assistant",
-                    "content": round_content,
-                    "reasoning": round_reasoning or None,
-                    "tool_calls": round_tool_calls,
-                    "model_route_id": route["route_id"],
-                    "model_state_items": round_output_items,
-                })
-                approval_events: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
-                run_snapshot = self.run_manager.get_run(run_id) or {}
-                run_metadata = dict(run_snapshot.get("metadata") or {})
-                tool_node_id = str(
-                    parent_node_id
-                    or run_snapshot.get("target_node_id")
-                    or run_snapshot.get("anchor_node_id")
-                    or run_id
-                )
+        if target_model and not target_provider:
+            target_provider = self.chat_manager._provider_for_model(target_model)
+        if not target_provider or not target_model:
+            raise ValueError("无法确定 subagent 模型")
 
-                async def emit_tool_event(event: Dict[str, Any]):
-                    event = dict(event)
-                    event["run_id"] = run_id
-                    event["agent_name"] = agent_name
-                    if event.get("event_type") == "tool_approval_request":
-                        await self.run_manager.update_status(run_id, RunStatus.WAITING_APPROVAL)
-                        event["status"] = RunStatus.WAITING_APPROVAL.value
-                    elif event.get("event_type") == "tool_approval_result":
-                        if not await self.run_manager.is_stop_requested(run_id):
-                            await self.run_manager.update_status(run_id, RunStatus.RUNNING)
-                        event["status"] = RunStatus.RUNNING.value
-                    await approval_events.put(event)
+        provider = self.chat_manager.model_manager.get_model(
+            target_provider,
+            target_model,
+            True,
+        )
+        if provider is None:
+            raise ValueError(f"无法初始化提供商 {target_provider}")
+        route = self.chat_manager.model_manager.get_route(target_provider, target_model)
 
-                execute_task = asyncio.create_task(
-                    self.chat_manager._execute_tool_calls(
-                        round_tool_calls,
-                        node_id=tool_node_id,
-                        conversation_id=conversation_id,
-                        emit_event=emit_tool_event,
-                        workspace=workspace or conversation.metadata.get("workspace"),
-                        permission_mode=permission or "default",
-                        run_context={
-                            "run_id": run_id,
-                            "run_kind": RunKind.SUBAGENT.value,
-                            "created_by_run_id": run_snapshot.get("created_by_run_id"),
-                            "cancellation_parent_run_id": run_snapshot.get("cancellation_parent_run_id"),
-                            "root_run_id": run_metadata.get("root_run_id") or run_id,
-                            "conversation_id": conversation_id,
-                            "anchor_node_id": tool_node_id,
-                            "node_id": tool_node_id,
-                            "agent_name": agent_name,
-                            "delivery_policy": run_metadata.get("delivery_policy"),
-                            "task_context_mode": "detached",
-                            "task_summary": self._render_input_summary(
-                                input_data,
-                                limit=160,
-                            ),
-                            "file_observations": file_observations,
-                        },
-                    )
-                )
-                event_get_task = asyncio.create_task(approval_events.get())
-                stop_task = asyncio.create_task(self.run_manager.stop_event(run_id).wait())
-                try:
-                    while True:
-                        done, _ = await asyncio.wait(
-                            {execute_task, event_get_task, stop_task},
-                            return_when=asyncio.FIRST_COMPLETED,
+        messages = self._build_messages(
+            agent_name,
+            input_data,
+            parent_node_id,
+            conversation=conversation,
+            context_mode=context_mode,
+        )
+        tools = self._filter_tools(
+            agent.tools,
+            workspace=conversation.metadata.get("workspace"),
+            disallowed_names=agent.disallowed_tools,
+        )
+        permission = normalize_permission_mode(permission_mode or agent.permission_mode)
+        max_tool_rounds = agent.max_tool_rounds or DEFAULT_MAX_TOOL_ROUNDS
+        max_turns = agent.max_turns or DEFAULT_MAX_TURNS
+        file_observations: Dict[str, str] = {}
+        controller = StreamController(run_id, conversation_id, run_id=run_id)
+        self._controllers[run_id] = controller
+
+        total_content = ""
+        last_usage_info: dict[str, Any] | None = None
+        tool_refs = ToolRefRegistry()
+        tool_round = 0
+        tool_call_sequence = 0
+        model_turn = 0
+        while True:
+            if model_turn >= max_turns:
+                raise RuntimeError(f"max_turns exceeded: {max_turns}")
+            model_turn += 1
+            round_content = ""
+            round_reasoning = ""
+            round_tool_calls: list[dict[str, Any]] = []
+            round_output_items: list[dict[str, Any]] = []
+
+            async for chunk in provider.generate_response_stream(
+                model=target_model,
+                messages=messages,
+                stream_controller=controller,
+                tools=tools or None,
+                tool_choice="auto" if tools else None,
+            ):
+                if await self.run_manager.is_stop_requested(run_id):
+                    await controller.stop()
+                if chunk.get("output_item"):
+                    output_item = dict(chunk["output_item"])
+                    output_item["round_index"] = tool_round
+                    output_item["index"] = len(round_output_items)
+                    if output_item.get("route_id") != route["route_id"]:
+                        raise RuntimeError(
+                            "continuation_invalid: subagent 输出项路由不一致"
                         )
-                        if stop_task in done and stop_task.result():
-                            execute_task.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await execute_task
-                            raise asyncio.CancelledError()
-                        if event_get_task in done:
-                            event = event_get_task.result()
-                            await self.run_manager.append_event(run_id, self._tool_event_payload(event, agent_name, tool_node_id))
-                            event_get_task = asyncio.create_task(approval_events.get())
-                        if execute_task in done:
-                            while not approval_events.empty():
-                                event = approval_events.get_nowait()
-                                await self.run_manager.append_event(run_id, self._tool_event_payload(event, agent_name, tool_node_id))
-                            tool_messages = await execute_task
-                            break
-                finally:
-                    if not event_get_task.done():
-                        event_get_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await event_get_task
-                    if not stop_task.done():
-                        stop_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await stop_task
-                    if not execute_task.done():
+                    round_output_items.append(output_item)
+                    continue
+                event_type = str(chunk.get("event_type") or "")
+                if event_type in STREAM_TEXT_EVENT_TYPES:
+                    text = str(chunk.get("text") or "")
+                    if text:
+                        if event_type == "reasoning_delta":
+                            round_reasoning += text
+                        else:
+                            total_content += text
+                            round_content += text
+                        text_event = canonical_stream_text_event(event_type, text)
+                        assert text_event is not None
+                        await self.run_manager.append_event(
+                            run_id,
+                            text_event,
+                        )
+                chunk_usage = chunk.get("usage_info")
+                if isinstance(chunk_usage, dict) and chunk_usage != last_usage_info:
+                    last_usage_info = dict(chunk_usage)
+                    await self.run_manager.append_event(
+                        run_id,
+                        canonical_usage_event(chunk_usage),
+                    )
+                if chunk.get("tool_calls"):
+                    if event_type != "tool_calls_committed":
+                        raise RuntimeError(
+                            "provider tool calls must use tool_calls_committed"
+                        )
+                    if round_tool_calls:
+                        raise RuntimeError(
+                            "provider emitted more than one tool call batch in a round"
+                        )
+                    round_tool_calls = [
+                        dict(call)
+                        for call in chunk.get("tool_calls") or []
+                    ]
+                status = chunk.get("status")
+                if status == StreamStatus.COMPLETE:
+                    continue
+                if status == StreamStatus.ERROR:
+                    raise RuntimeError(chunk.get("error") or "subagent provider error")
+                elif status == StreamStatus.STOPPED:
+                    raise asyncio.CancelledError()
+            if not round_tool_calls:
+                break
+            if tool_round >= max_tool_rounds:
+                raise RuntimeError(f"工具调用轮数超过上限 {max_tool_rounds}")
+            tool_round += 1
+            if (
+                (route.get("reasoning_profile") or {}).get("strict")
+                and (route.get("reasoning_profile") or {}).get("carrier")
+                not in {"none", "chat_reasoning_content"}
+                and getattr(provider, "route", None)
+                and not round_output_items
+            ):
+                raise RuntimeError(
+                    "continuation_invalid: subagent 适配器未封存工具续接状态"
+                )
+            for call in round_tool_calls:
+                call["call_index"] = tool_call_sequence
+                tool_call_sequence += 1
+            public_tool_calls = [
+                call
+                for call in round_tool_calls
+                if not is_housekeeping_tool(str((call.get("function") or {}).get("name") or ""))
+            ]
+            tool_events, _ = tool_refs.declare_round(public_tool_calls)
+            await self.run_manager.append_events(run_id, tool_events)
+            tool_ref_by_call_id = {
+                str(call.get("id") or ""): tool_refs.ref_for(call.get("id"))
+                for call in public_tool_calls
+            }
+            messages.append({
+                "role": "assistant",
+                "content": round_content,
+                "reasoning": round_reasoning or None,
+                "tool_calls": round_tool_calls,
+                "model_route_id": route["route_id"],
+                "model_state_items": round_output_items,
+            })
+            approval_events: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+            run_snapshot = self.run_manager.get_run(run_id) or {}
+            run_metadata = dict(run_snapshot.get("metadata") or {})
+            tool_node_id = str(
+                parent_node_id
+                or run_snapshot.get("target_node_id")
+                or run_snapshot.get("anchor_node_id")
+                or run_id
+            )
+
+            async def emit_tool_event(event: Dict[str, Any]):
+                if event.get("event_type") == "tool_approval" and event.get("phase") == "requested":
+                    await self.run_manager.update_status(run_id, RunStatus.WAITING_APPROVAL)
+                elif event.get("event_type") == "tool_approval" and event.get("phase") == "resolved":
+                    if not await self.run_manager.is_stop_requested(run_id):
+                        await self.run_manager.update_status(run_id, RunStatus.RUNNING)
+                await approval_events.put(event)
+
+            execute_task = asyncio.create_task(
+                self.chat_manager._execute_tool_calls(
+                    round_tool_calls,
+                    node_id=tool_node_id,
+                    conversation_id=conversation_id,
+                    emit_event=emit_tool_event,
+                    workspace=workspace or conversation.metadata.get("workspace"),
+                    permission_mode=permission or "default",
+                    tool_refs=tool_ref_by_call_id,
+                    run_context={
+                        "run_id": run_id,
+                        "run_kind": RunKind.SUBAGENT.value,
+                        "created_by_run_id": run_snapshot.get("created_by_run_id"),
+                        "cancellation_parent_run_id": run_snapshot.get("cancellation_parent_run_id"),
+                        "root_run_id": run_metadata.get("root_run_id") or run_id,
+                        "conversation_id": conversation_id,
+                        "anchor_node_id": tool_node_id,
+                        "node_id": tool_node_id,
+                        "agent_name": agent_name,
+                        "delivery_policy": run_metadata.get("delivery_policy"),
+                        "task_context_mode": "detached",
+                        "task_summary": self._render_input_summary(
+                            input_data,
+                            limit=160,
+                        ),
+                        "file_observations": file_observations,
+                    },
+                )
+            )
+            event_get_task = asyncio.create_task(approval_events.get())
+            stop_task = asyncio.create_task(self.run_manager.stop_event(run_id).wait())
+            try:
+                while True:
+                    done, _ = await asyncio.wait(
+                        {execute_task, event_get_task, stop_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stop_task in done and stop_task.result():
                         execute_task.cancel()
                         with suppress(asyncio.CancelledError):
                             await execute_task
-                model_tool_messages = apply_round_tool_result_budget(tool_messages)
-                messages.extend(model_tool_messages)
-                for tool_msg in tool_messages:
-                    await self.run_manager.append_event(run_id, {
-                        "status": "content",
-                        "event_type": "tool_result",
-                        "content": None,
-                        "agent_name": agent_name,
-                        "tool_call": {
-                            "tool_call_id": tool_msg.get("tool_call_id"),
-                            "name": tool_msg.get("name"),
-                            "content": tool_msg.get("content"),
-                            "raw_content": tool_msg.get("raw_content"),
-                            "model_visible_content": tool_msg.get("model_visible_content"),
-                            "tool_result_id": tool_msg.get("tool_result_id"),
-                        },
-                    })
-            self._validate_output_schema(agent.output_schema, total_content)
-            result_payload = {
-                "status": "complete",
-                "event_type": "subagent_result",
-                "agent_name": agent_name,
-                "content": total_content,
-                "reasoning": total_reasoning or None,
-            }
-            await self.run_manager.append_event(run_id, result_payload)
-            return result_payload
+                        raise asyncio.CancelledError()
+                    if event_get_task in done:
+                        event = event_get_task.result()
+                        await self.run_manager.append_event(
+                            run_id,
+                            event,
+                        )
+                        event_get_task = asyncio.create_task(approval_events.get())
+                    if execute_task in done:
+                        while not approval_events.empty():
+                            event = approval_events.get_nowait()
+                            await self.run_manager.append_event(
+                                run_id,
+                                event,
+                            )
+                        tool_messages = await execute_task
+                        break
+            finally:
+                if not event_get_task.done():
+                    event_get_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await event_get_task
+                if not stop_task.done():
+                    stop_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await stop_task
+                if not execute_task.done():
+                    execute_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await execute_task
+            model_tool_messages = apply_round_tool_result_budget(tool_messages)
+            messages.extend(model_tool_messages)
+        self._validate_output_schema(agent.output_schema, total_content)
 
     def _build_messages(
         self,
@@ -1066,18 +1019,3 @@ class SubagentExecutor:
         if expected_type == "null":
             return value is None
         return True
-
-    def _tool_event_payload(
-        self,
-        event: Dict[str, Any],
-        agent_name: str,
-        node_id: str,
-    ) -> Dict[str, Any]:
-        chunk = self.chat_manager._tool_event_stream_chunk(
-            event,
-            node_id=node_id,
-            conversation_id=str(event.get("conversation_id") or ""),
-        )
-        payload = dict(chunk)
-        payload["agent_name"] = agent_name
-        return payload

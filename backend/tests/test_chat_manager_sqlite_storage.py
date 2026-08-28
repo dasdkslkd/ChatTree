@@ -87,7 +87,8 @@ class StaticProvider:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
                 content=None,
-                reasoning=self.reasoning,
+                event_type="reasoning_delta",
+                text=self.reasoning,
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -95,7 +96,9 @@ class StaticProvider:
             )
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content=self.content,
+            content=None,
+            event_type="content_delta",
+            text=self.content,
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,
@@ -500,6 +503,7 @@ class ToolCallingProvider:
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=1,
+                event_type="tool_calls_committed",
                 tool_calls=[{
                     "id": "call_large_tool",
                     "type": "function",
@@ -512,7 +516,9 @@ class ToolCallingProvider:
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="done",
+                content=None,
+                event_type="content_delta",
+                text="done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -526,6 +532,70 @@ class ToolCallingProvider:
             error=None,
             tokens_used=1,
             metadata={"finish_reason": "tool_calls" if self.calls == 1 else "stop"},
+        )
+
+
+class CumulativeUsageToolCallingProvider:
+    def __init__(self):
+        self.calls = 0
+
+    async def generate_response_stream(
+        self,
+        model,
+        messages,
+        stream_controller: StreamController = None,
+        **kwargs,
+    ):
+        self.calls += 1
+        if self.calls == 1:
+            yield StreamChunk(
+                status=StreamStatus.CONTENT,
+                content=None,
+                node_id=stream_controller.node_id,
+                conversation_id=stream_controller.conversation_id,
+                error=None,
+                tokens_used=1,
+                event_type="tool_calls_committed",
+                tool_calls=[{
+                    "id": "call_usage_tool",
+                    "type": "function",
+                    "function": {"name": "large_tool", "arguments": "{}"},
+                }],
+            )
+            usage_info = {
+                "input_tokens": 3,
+                "output_tokens": 4,
+                "total_tokens": 7,
+                "cached_tokens": 1,
+            }
+            finish_reason = "tool_calls"
+        else:
+            yield StreamChunk(
+                status=StreamStatus.CONTENT,
+                content=None,
+                event_type="content_delta",
+                text="done",
+                node_id=stream_controller.node_id,
+                conversation_id=stream_controller.conversation_id,
+                error=None,
+                tokens_used=1,
+            )
+            usage_info = {
+                "input_tokens": 5,
+                "output_tokens": 6,
+                "total_tokens": 11,
+                "cached_tokens": 2,
+            }
+            finish_reason = "stop"
+        yield StreamChunk(
+            status=StreamStatus.COMPLETE,
+            content=None,
+            node_id=stream_controller.node_id,
+            conversation_id=stream_controller.conversation_id,
+            error=None,
+            tokens_used=usage_info["total_tokens"],
+            usage_info=usage_info,
+            metadata={"finish_reason": finish_reason},
         )
 
 
@@ -544,7 +614,9 @@ class PreambleToolCallingProvider:
         if self.calls == 1:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="I will inspect first. ",
+                content=None,
+                event_type="content_delta",
+                text="I will inspect first. ",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -557,6 +629,7 @@ class PreambleToolCallingProvider:
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=0,
+                event_type="tool_calls_committed",
                 tool_calls=[{
                     "id": "call_large_tool",
                     "type": "function",
@@ -569,7 +642,9 @@ class PreambleToolCallingProvider:
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="done",
+                content=None,
+                event_type="content_delta",
+                text="done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -606,6 +681,7 @@ class SpuriousStepProvider:
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=1,
+                event_type="tool_calls_committed",
                 tool_calls=[{
                     "id": "call_shell",
                     "type": "function",
@@ -618,7 +694,9 @@ class SpuriousStepProvider:
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="done",
+                content=None,
+                event_type="content_delta",
+                text="done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -962,7 +1040,11 @@ def test_tool_preamble_content_persists_as_process_content(tmp_path: Path):
         parent_node_id=conversation.current_node_id,
     )))
 
-    assert any(chunk.get("content") == "I will inspect first. " for chunk in chunks)
+    assert any(
+        chunk.get("event_type") == "process_content_delta"
+        and chunk.get("text") == "I will inspect first. "
+        for chunk in chunks
+    )
     assert chunks[-1]["status"] == "complete"
     reloaded = manager.get_conversation(conversation.metadata["id"])
     assert "assistant_message" not in reloaded.nodes[reloaded.current_node_id]
@@ -982,6 +1064,51 @@ def test_tool_preamble_content_persists_as_process_content(tmp_path: Path):
     assert by_subtype["assistant_answer"] == "done"
 
 
+def test_tool_round_usage_is_accumulated_for_stream_and_persistence(tmp_path: Path):
+    manager, repository, _persistence = _make_manager(tmp_path)
+    manager.tool_manager = LargeToolManager(tmp_path)
+    manager.model_manager.provider = CumulativeUsageToolCallingProvider()
+    conversation = manager.create_conversation("sqlite cumulative usage")
+
+    chunks = asyncio.run(collect_chunks(manager.send_message_stream(
+        conversation.metadata["id"],
+        "run tool with usage",
+        model_id="fake-model",
+        parent_node_id=conversation.current_node_id,
+    )))
+
+    usage_updates = [
+        chunk["usage_info"]
+        for chunk in chunks
+        if chunk.get("event_type") == "usage_updated"
+    ]
+    assert [
+        (
+            usage["input_tokens"],
+            usage["output_tokens"],
+            usage["total_tokens"],
+            usage["cached_tokens"],
+        )
+        for usage in usage_updates
+    ] == [
+        (3, 4, 7, 1),
+        (8, 10, 18, 3),
+    ]
+
+    with repository.persistence.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT metadata_json
+            FROM messages
+            WHERE conversation_id = ? AND subtype = 'assistant_answer'
+            """,
+            (conversation.metadata["id"],),
+        ).fetchone()
+    generation = json.loads(row["metadata_json"])["generation_info"]
+    assert generation["tokens_used"] == 18
+    assert generation["usage_info"]["total_tokens"] == 18
+
+
 class TwoToolCallingProvider:
     def __init__(self):
         self.calls = []
@@ -997,7 +1124,9 @@ class TwoToolCallingProvider:
         if len(self.calls) > 1:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="done",
+                content=None,
+                event_type="content_delta",
+                text="done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -1020,6 +1149,7 @@ class TwoToolCallingProvider:
             conversation_id=stream_controller.conversation_id,
             error=None,
             tokens_used=1,
+            event_type="tool_calls_committed",
             tool_calls=[
                 {"id": "call_first", "type": "function", "function": {"name": "first_tool", "arguments": "{\"a\":1}"}},
                 {"id": "call_second", "type": "function", "function": {"name": "second_tool", "arguments": "{\"b\":2}"}},
@@ -1118,7 +1248,8 @@ class InterleavedToolCallingProvider:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
                 content=None,
-                reasoning="reasoning one",
+                event_type="reasoning_delta",
+                text="reasoning one",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -1126,7 +1257,9 @@ class InterleavedToolCallingProvider:
             )
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="preamble one",
+                content=None,
+                event_type="content_delta",
+                text="preamble one",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -1139,6 +1272,7 @@ class InterleavedToolCallingProvider:
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=1,
+                event_type="tool_calls_committed",
                 tool_calls=[{
                     "id": "call_first",
                     "type": "function",
@@ -1149,7 +1283,8 @@ class InterleavedToolCallingProvider:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
                 content=None,
-                reasoning="reasoning two",
+                event_type="reasoning_delta",
+                text="reasoning two",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -1157,7 +1292,9 @@ class InterleavedToolCallingProvider:
             )
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="preamble two",
+                content=None,
+                event_type="content_delta",
+                text="preamble two",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -1170,6 +1307,7 @@ class InterleavedToolCallingProvider:
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=1,
+                event_type="tool_calls_committed",
                 tool_calls=[{
                     "id": "call_second",
                     "type": "function",
@@ -1179,7 +1317,9 @@ class InterleavedToolCallingProvider:
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="done",
+                content=None,
+                event_type="content_delta",
+                text="done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,

@@ -43,6 +43,12 @@ from ...core.runs import (
     RunStartValidationError,
     RunStatus,
     fingerprint_run_request,
+    STREAM_TEXT_EVENT_TYPES,
+    TEXT_EVENT_TYPES,
+    TOOL_EVENT_TYPES,
+    canonical_run_event,
+    canonical_stream_text_event,
+    canonical_usage_event,
 )
 from ...core.slash import SlashCommandDispatcher, SlashDispatchKind, SlashCommandRegistry
 from ...core.slash.direct_response import build_direct_response_text
@@ -68,13 +74,10 @@ def _enum_value(value: Any) -> Any:
 
 
 def _should_flush_run_event_immediately(payload: Dict[str, Any]) -> bool:
-    status = str(_enum_value(payload.get("status")) or "")
-    event_type = str(payload.get("event_type") or payload.get("type") or "")
-    if status in {"start", "complete", "error", "stopped"}:
-        return True
+    event_type = str(payload.get("event_type") or "")
     if event_type.startswith("tool_") or event_type.startswith("child_"):
         return True
-    return event_type not in {"", "text", "reasoning", "process_content"}
+    return event_type not in TEXT_EVENT_TYPES
 
 
 class RunEventBatcher:
@@ -134,61 +137,38 @@ class SendMessageRequest(BaseModel):
     task_context_mode: Optional[str] = None
 
 
-def build_stream_chunk_data(chunk: StreamChunk, conversation_id: str) -> Dict[str, Any]:
-    """将内部 StreamChunk 转成 SSE JSON payload。"""
-    chunk_data: Dict[str, Any] = {
-        "status": _enum_value(chunk.get("status", "content")),
-        "content": chunk.get("content", ""),
-        "node_id": chunk.get("node_id"),
-        "target_node_id": chunk.get("target_node_id") or chunk.get("node_id"),
-        "run_id": chunk.get("run_id"),
-        "assistant_message_id": chunk.get("assistant_message_id"),
-        "event_index": chunk.get("event_index"),
-        "conversation_id": chunk.get("conversation_id", conversation_id),
-        "error": chunk.get("error"),
-        "tokens_used": chunk.get("tokens_used", 0),
-        "usage_info": chunk.get("usage_info")
-    }
-    # 仅在存在时转发可扩展字段，保持当前文本路径 JSON 形状不变
-    for opt_key in (
-        "event_type",
-        "reasoning",
-        "tool_call",
-        "tool_calls",
-        "tool_round",
-        "tool_round_id",
-        "approval",
-        "child_run_id",
-        "child_kind",
-        "child_status",
-        "child_summary",
-        "payload",
-        "plan_id",
-        "tool_permission_mode",
-        "task_context_mode",
-        "metadata",
+def build_run_event_data(
+    chunk: StreamChunk,
+) -> Dict[str, Any] | None:
+    """将内部模型/控制流事件投影为一个 run 事件。"""
+    event_type = str(chunk.get("event_type") or "")
+    if event_type in STREAM_TEXT_EVENT_TYPES:
+        return canonical_stream_text_event(
+            event_type,
+            str(chunk.get("text") or ""),
+        )
+    if event_type == "usage_updated":
+        usage_info = chunk.get("usage_info")
+        if not isinstance(usage_info, dict):
+            raise ValueError("usage_updated stream event requires usage_info")
+        return canonical_usage_event(usage_info)
+    if event_type == "permission_mode_changed":
+        return canonical_run_event("permission_mode_changed", {
+            "permission_mode": str(chunk.get("tool_permission_mode") or ""),
+        })
+    if event_type in TOOL_EVENT_TYPES:
+        payload = chunk.get("payload")
+        if not isinstance(payload, dict):
+            raise ValueError(f"{event_type} stream event requires payload")
+        return canonical_run_event(event_type, payload)
+    if (
+        str(_enum_value(chunk.get("status")) or "") == "start"
+        and chunk.get("assistant_message_id")
     ):
-        val = chunk.get(opt_key)
-        if val is not None:
-            chunk_data[opt_key] = val
-    if chunk_data.get("event_type") == "tool_result" and isinstance(chunk_data.get("tool_call"), dict):
-        chunk_data["tool_call"] = slim_tool_result_for_ui(chunk_data["tool_call"])
-    return chunk_data
-
-
-def _stream_error_chunk(
-    conversation_id: str,
-    error: str,
-    node_id: str | None,
-) -> Dict[str, Any]:
-    return {
-        "status": "error",
-        "content": "",
-        "node_id": node_id,
-        "conversation_id": conversation_id,
-        "error": error,
-        "tokens_used": 0,
-    }
+        return canonical_run_event("assistant_message_bound", {
+            "assistant_message_id": str(chunk["assistant_message_id"]),
+        })
+    return None
 
 
 def _direct_response_runtime_context(
@@ -275,18 +255,6 @@ async def _create_visible_slash_anchor_node(
         slash_metadata=_slash_command_metadata(slash_result),
     )
 
-_HEAVY_TOOL_RESULT_FIELDS = {"raw_content", "model_visible_content"}
-
-
-def slim_tool_result_for_ui(tool_message: Dict[str, Any]) -> Dict[str, Any]:
-    """Return a UI-safe tool message without model-only or raw result payloads."""
-    return {
-        key: value
-        for key, value in dict(tool_message).items()
-        if key not in _HEAVY_TOOL_RESULT_FIELDS
-    }
-
-
 def _message_run_metadata(request: SendMessageRequest, slash_result: Any) -> Dict[str, Any]:
     return {
         "slash_command": (
@@ -359,25 +327,23 @@ async def _consume_chat_stream(
     event_batcher = RunEventBatcher(run_manager, run.run_id)
     try:
         async for chunk in chat_manager.send_message_stream(**stream_kwargs):
-            chunk_data = build_stream_chunk_data(chunk, conversation_id)
-            node_id = chunk_data.get("node_id")
+            chunk_status = str(_enum_value(chunk.get("status")) or "")
+            node_id = chunk.get("node_id")
             if node_id and node_id != bound_node_id:
-                bound_node_id = node_id
-                await run_manager.bind_target_node(run.run_id, node_id)
-                chunk_data["target_node_id"] = node_id
+                bound_node_id = str(node_id)
+                await run_manager.bind_target_node(run.run_id, bound_node_id)
                 if await run_manager.is_stop_requested(run.run_id):
-                    await chat_manager.stop_stream(node_id)
-            chunk_status = str(_enum_value(chunk_data.get("status")) or "")
-            has_stream_node = bool(chunk_data.get("node_id") or bound_node_id)
+                    await chat_manager.stop_stream(bound_node_id)
+            chunk_data = build_run_event_data(chunk)
             if (
-                chunk_status not in _CHAT_TERMINAL_CHUNK_STATUSES
-                or not has_stream_node
+                chunk_data is not None
+                and chunk_status not in _CHAT_TERMINAL_CHUNK_STATUSES
             ):
                 await event_batcher.append(chunk_data)
             if chunk_status == "error":
                 final_status = RunStatus.FAILED
-                final_error = chunk_data.get("error") or "unknown error"
-                final_retryable = bool((chunk_data.get("metadata") or {}).get("retryable"))
+                final_error = chunk.get("error") or "unknown error"
+                final_retryable = bool((chunk.get("metadata") or {}).get("retryable"))
             elif chunk_status == "stopped":
                 final_status = RunStatus.CANCELLED
     except asyncio.CancelledError:
@@ -513,20 +479,10 @@ async def _produce_direct_response(
         await run_manager.append_events(
             run.run_id,
             [
-                {
-                    "status": "start",
-                    "content": None,
-                    "conversation_id": conversation_id,
-                    "node_id": request.parent_node_id,
-                    "tokens_used": 0,
-                },
-                {
-                    "status": "content",
-                    "content": content,
-                    "conversation_id": conversation_id,
-                    "node_id": request.parent_node_id,
-                    "tokens_used": 0,
-                },
+                canonical_run_event("assistant_message_bound", {
+                    "assistant_message_id": f"{run.run_id}:assistant",
+                }),
+                canonical_run_event("process_content_delta", {"text": content}),
             ],
         )
         await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
@@ -534,10 +490,6 @@ async def _produce_direct_response(
         await run_manager.finish_run(run.run_id, RunStatus.CANCELLED)
     except Exception as exc:
         error = str(exc) or exc.__class__.__name__
-        await run_manager.append_event(
-            run.run_id,
-            _stream_error_chunk(conversation_id, error, request.parent_node_id),
-        )
         await run_manager.finish_run(run.run_id, RunStatus.FAILED, error)
 
 
@@ -555,17 +507,6 @@ async def _produce_prune_summary(
         request.parent_node_id,
     )
     try:
-        await run_manager.append_event(
-            run.run_id,
-            {
-                "status": "start",
-                "content": None,
-                "conversation_id": conversation_id,
-                "node_id": target_node_id,
-                "anchor_node_id": target_node_id or request.parent_node_id,
-                "tokens_used": 0,
-            },
-        )
         if not target_node_id:
             raise ValueError("缺少目标节点")
         result = await chat_manager.prune_summary(
@@ -595,14 +536,10 @@ async def _produce_prune_summary(
         await run_manager.append_events(
             run.run_id,
             [
-                {
-                    "status": "content",
-                    "content": content,
-                    "conversation_id": conversation_id,
-                    "node_id": target_node_id,
-                    "anchor_node_id": target_node_id,
-                    "tokens_used": 0,
-                },
+                canonical_run_event("assistant_message_bound", {
+                    "assistant_message_id": f"{run.run_id}:assistant",
+                }),
+                canonical_run_event("process_content_delta", {"text": content}),
             ],
         )
         await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
@@ -610,14 +547,6 @@ async def _produce_prune_summary(
         await run_manager.finish_run(run.run_id, RunStatus.CANCELLED)
     except Exception as exc:
         error = str(exc) or exc.__class__.__name__
-        await run_manager.append_event(
-            run.run_id,
-            _stream_error_chunk(
-                conversation_id,
-                error,
-                target_node_id or request.parent_node_id,
-            ),
-        )
         await run_manager.finish_run(run.run_id, RunStatus.FAILED, error)
 
 

@@ -13,6 +13,7 @@ from backend.core.perf.config import PerfConfig
 from backend.core.runs import RunKind, RunManager, RunStatus
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
+from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.transcript import TranscriptAssembler, TranscriptPatchSession
 
 
@@ -85,12 +86,15 @@ def test_run_manager_emits_perf_spans_when_enabled(tmp_path):
         try:
             manager = RunManager()
             record = await manager.create_run(conversation_id="conv", kind=RunKind.CHAT)
-            await manager.append_event(record.run_id, {"status": "content", "content": "hello"})
+            await manager.append_event(record.run_id, {
+                "event_type": "process_content_delta",
+                "text": "hello",
+            })
             batch = await manager.append_events(record.run_id, [
-                {"status": "content", "content": "a"},
-                {"status": "content", "content": "b"},
+                {"event_type": "process_content_delta", "text": "a"},
+                {"event_type": "process_content_delta", "text": "b"},
             ])
-            assert [item["event_index"] for item in batch] == [2, 3]
+            assert [item["event_index"] for item in batch] == [1, 2]
             await manager.finish_run(record.run_id, RunStatus.COMPLETED)
         finally:
             configure_profiler(PerfConfig(enabled=False, output_dir=tmp_path))
@@ -148,13 +152,18 @@ def test_transcript_patch_session_feed_records_perf_span(tmp_path):
         repository = ChatRepository(persistence)
         conversation_id = repository.create_conversation(title="feed")
         node_id = repository.create_node(conversation_id, parent_id=None, child_order=0)
-        session = TranscriptPatchSession(TranscriptAssembler(persistence), run_id="run-1")
+        run_id = SQLiteRunRepository(persistence).create_run(
+            conversation_id,
+            kind="chat",
+            target_node_id=node_id,
+        )
+        session = TranscriptPatchSession(
+            TranscriptAssembler(persistence),
+            SQLiteRunRepository(persistence).get_run(run_id),
+        )
         patch = session.feed({
-            "conversation_id": conversation_id,
-            "node_id": node_id,
-            "type": "text",
-            "status": "content",
-            "content": "hello",
+            "event_type": "process_content_delta",
+            "text": "hello",
         })
         assert patch is not None
         assert patch["type"] == "transcript_patch"
@@ -175,6 +184,6 @@ def test_transcript_patch_session_feed_records_perf_span(tmp_path):
         "transcript.patch.revision",
     } <= names
     span = next(row for row in rows if row["name"] == "transcript.patch.feed")
-    assert span["attrs"]["run_id"] == "run-1"
+    assert span["attrs"]["run_id"] == run_id
     assert span["attrs"]["conversation_id"] == conversation_id
     assert span["attrs"]["node_id"] == node_id

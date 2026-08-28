@@ -77,7 +77,7 @@ def test_shell_uses_workspace_cwd_instead_of_global_tool_root(tmp_path):
     payload = json.loads(result)
     assert payload["exit_code"] == 0
     assert payload["stdout"].strip() == "from project"
-    assert payload["cwd"] == "."
+    assert "cwd" not in payload
 
 
 def test_workspace_contexts_do_not_share_code_tool_cwd_state(tmp_path):

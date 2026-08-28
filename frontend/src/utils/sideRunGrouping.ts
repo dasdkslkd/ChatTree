@@ -1,4 +1,5 @@
 import type { StreamState } from '../services/streamManager';
+import type { RunTimelineProjection } from '../types/run';
 import { getSlashRunLabel } from './slashRuntime';
 
 export const SIDE_RUN_GROUP_ORDER = ['side_question', 'subagent', 'command', 'workflow', 'direct_response'] as const;
@@ -8,22 +9,12 @@ export type SideRunGroupKind = typeof SIDE_RUN_GROUP_ORDER[number];
 export interface SideRunLike {
   runId: string;
   kind: string;
+  status?: string;
   createdAt: number;
   createdByRunId?: string | null;
   summary?: string;
   metadata?: Record<string, unknown>;
-  workflowEvents?: WorkflowEventLike[];
-}
-
-export interface WorkflowEventLike {
-  eventIndex: number;
-  eventType: string;
-  phase?: string | null;
-  childRunId?: string | null;
-  childKind?: string | null;
-  status?: string | null;
-  content?: string | null;
-  payload?: unknown;
+  timeline?: RunTimelineProjection | null;
 }
 
 export interface SideRunDraftLike {
@@ -121,48 +112,27 @@ export function groupDetachedSideRuns<TDraft extends SideRunDraftLike>(drafts: T
 
 export function getWorkflowProgressSteps(run: SideRunLike): WorkflowProgressStep[] {
   const phases = new Map<string, WorkflowProgressStep>();
-  const childRuns = new Map<string, WorkflowProgressStep>();
-  for (const event of [...(run.workflowEvents || [])].sort((a, b) => a.eventIndex - b.eventIndex)) {
-    if ((event.eventType === 'phase_start' || event.eventType === 'phase_end') && event.phase) {
-      const existing = phases.get(event.phase);
-      phases.set(event.phase, {
-        key: `phase:${event.phase}`,
-        label: event.phase,
-        status: event.eventType === 'phase_end' ? 'completed' : (existing?.status === 'completed' ? 'completed' : 'running'),
-        eventIndex: existing?.eventIndex ?? event.eventIndex,
-        childRunId: null,
-      });
-    }
-    if (event.eventType === 'workflow_child_event' && event.childRunId) {
-      const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
-      const payloadType = typeof payload.event_type === 'string' ? payload.event_type : '';
-      const payloadStatus = typeof payload.status === 'string' ? payload.status : '';
-      const existing = childRuns.get(event.childRunId);
-      childRuns.set(event.childRunId, {
-        key: `child:${event.childRunId}`,
-        label: typeof payload.agent_name === 'string'
-          ? payload.agent_name
-          : `${event.childKind || 'child'} ${event.childRunId.slice(0, 8)}`,
-        status: payloadType === 'subagent_error' || payloadStatus === 'failed'
-          ? 'error'
-          : payloadType === 'subagent_result' || payloadStatus === 'completed'
-            ? 'completed'
-            : existing?.status === 'completed'
-              ? 'completed'
-              : 'running',
-        eventIndex: existing?.eventIndex ?? event.eventIndex,
-        childRunId: event.childRunId,
-      });
-    }
+  for (const [eventIndex, phase] of (run.timeline?.workflow_phases || []).entries()) {
+    const existing = phases.get(phase.name);
+    phases.set(phase.name, {
+      key: `phase:${phase.name}`,
+      label: phase.name,
+      status: phase.state === 'finished'
+        ? 'completed'
+        : existing?.status === 'completed'
+          ? 'completed'
+          : 'running',
+      eventIndex: existing?.eventIndex ?? eventIndex,
+      childRunId: null,
+    });
   }
-  const resultEvent = run.workflowEvents?.find((event) => event.eventType === 'workflow_result' || event.eventType === 'workflow_cancelled');
-  const allSteps = [...phases.values(), ...childRuns.values()].sort((a, b) => a.eventIndex - b.eventIndex);
-  if (allSteps.length === 0 && resultEvent) {
+  const allSteps = [...phases.values()].sort((a, b) => a.eventIndex - b.eventIndex);
+  if (allSteps.length === 0 && run.timeline?.run_result) {
     return [{
-      key: `result:${resultEvent.eventIndex}`,
-      label: resultEvent.eventType === 'workflow_cancelled' ? '已取消' : '完成',
-      status: resultEvent.eventType === 'workflow_cancelled' ? 'stopped' : 'completed',
-      eventIndex: resultEvent.eventIndex,
+      key: 'result',
+      label: '完成',
+      status: 'completed',
+      eventIndex: 0,
       childRunId: null,
     }];
   }

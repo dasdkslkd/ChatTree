@@ -37,7 +37,9 @@ class SequencedUsageProvider:
         )
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content=f"ok {total}",
+            content=None,
+            event_type="content_delta",
+            text=f"ok {total}",
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,
@@ -194,7 +196,9 @@ class TimeoutAfterSuccessProvider:
             return
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="ok",
+            content=None,
+            event_type="content_delta",
+            text="ok",
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,

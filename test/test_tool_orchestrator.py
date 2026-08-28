@@ -77,6 +77,17 @@ def make_permission_context(tool_name="filesystem__read", arguments=None):
     )
 
 
+def is_approval_request(event):
+    return (
+        event.get("event_type") == "tool_approval"
+        and event.get("phase") == "requested"
+    )
+
+
+def approval_phases(events):
+    return [event["phase"] for event in events]
+
+
 async def _allowed_tool_executes_manager(tmp_path):
     orchestrator, tool_manager = make_orchestrator(
         PermissionEngine.default(),
@@ -252,22 +263,17 @@ async def _ask_approval_approve_once_executes_manager(tmp_path):
 
     async def emit_event(event):
         events.append(event)
-        if event["event_type"] == "tool_approval_request":
-            approval = event["approval"]
-            assert approval["conversation_id"] == "conv-1"
-            assert approval["node_id"] == "node-1"
-            assert approval["tool_call_id"] == "call-1"
-            assert approval["tool_name"] == "filesystem__read"
-            assert approval["arguments_preview"] == '{"path": "notes.txt"}'
-            assert approval["risk_level"] == "medium"
-            assert approval["suggested_actions"] == [
+        if is_approval_request(event):
+            assert event["ref"] == 0
+            assert event["risk_level"] == "medium"
+            assert event["suggested_actions"] == [
                 "allow_once",
                 "allow_session",
                 "deny",
             ]
             asyncio.get_running_loop().call_soon(
                 approval_manager.decide,
-                approval["id"],
+                event["approval_id"],
                 "approve",
                 "once",
             )
@@ -277,24 +283,19 @@ async def _ask_approval_approve_once_executes_manager(tmp_path):
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
 
-    assert [event["event_type"] for event in events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-    ]
-    result_event = events[1]["approval"]
-    assert result_event == {
-        "id": events[0]["approval"]["id"],
-        "status": "approved",
-        "grant_scope": "once",
-        "tool_name": "filesystem__read",
-        "tool_call_id": "call-1",
-        "conversation_id": "conv-1",
-        "node_id": "node-1",
+    assert {event["event_type"] for event in events} == {"tool_approval"}
+    assert approval_phases(events) == ["requested", "resolved"]
+    assert events[1] == {
+        "event_type": "tool_approval",
+        "ref": 0,
+        "phase": "resolved",
+        "approval_id": events[0]["approval_id"],
+        "decision": "approved",
+        "scope": "once",
     }
-    assert result_event["status"] == "approved"
-    assert result_event["grant_scope"] == "once"
     assert tool_manager.calls == [("filesystem__read", {"path": "notes.txt"})]
     assert json.loads(message["content"]) == {
         "ok": True,
@@ -317,9 +318,9 @@ async def _ask_approval_can_be_decided_synchronously_in_emit_event(tmp_path):
 
     async def emit_event(event):
         events.append(event)
-        if event["event_type"] == "tool_approval_request":
+        if is_approval_request(event):
             approval_manager.decide(
-                event["approval"]["id"],
+                event["approval_id"],
                 decision="approve",
                 scope="once",
             )
@@ -329,13 +330,11 @@ async def _ask_approval_can_be_decided_synchronously_in_emit_event(tmp_path):
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
 
-    assert [event["event_type"] for event in events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-    ]
-    assert events[1]["approval"]["status"] == "approved"
+    assert approval_phases(events) == ["requested", "resolved"]
+    assert events[1]["decision"] == "approved"
     assert tool_manager.calls == [("filesystem__read", {"path": "notes.txt"})]
     assert json.loads(message["content"]) == {
         "ok": True,
@@ -358,11 +357,10 @@ async def _ask_approval_deny_returns_permission_denied(tmp_path):
 
     async def emit_event(event):
         events.append(event)
-        if event["event_type"] == "tool_approval_request":
-            approval = event["approval"]
+        if is_approval_request(event):
             asyncio.get_running_loop().call_soon(
                 approval_manager.decide,
-                approval["id"],
+                event["approval_id"],
                 "deny",
                 "once",
             )
@@ -372,13 +370,11 @@ async def _ask_approval_deny_returns_permission_denied(tmp_path):
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
 
-    assert [event["event_type"] for event in events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-    ]
-    assert events[1]["approval"]["status"] == "denied"
+    assert approval_phases(events) == ["requested", "resolved"]
+    assert events[1]["decision"] == "denied"
     assert tool_manager.calls == []
     error = json.loads(message["content"])["error"]
     assert error["type"] == "permission_denied"
@@ -407,14 +403,12 @@ async def _ask_approval_timeout_returns_permission_denied(tmp_path):
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
 
-    assert [event["event_type"] for event in events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-    ]
-    assert events[1]["approval"]["status"] == "expired"
-    assert events[1]["approval"]["grant_scope"] is None
+    assert approval_phases(events) == ["requested", "resolved"]
+    assert events[1]["decision"] == "expired"
+    assert "scope" not in events[1]
     assert tool_manager.calls == []
     error = json.loads(message["content"])["error"]
     assert error["type"] == "permission_denied"
@@ -437,11 +431,10 @@ async def _ask_approval_session_scope_bypasses_second_prompt(tmp_path):
 
     async def emit_event(event):
         events.append(event)
-        if event["event_type"] == "tool_approval_request":
-            approval = event["approval"]
+        if is_approval_request(event):
             asyncio.get_running_loop().call_soon(
                 approval_manager.decide,
-                approval["id"],
+                event["approval_id"],
                 "approve",
                 "session",
             )
@@ -451,27 +444,24 @@ async def _ask_approval_session_scope_bypasses_second_prompt(tmp_path):
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
     second_message = await orchestrator.execute_tool_call(
         make_tool_call("filesystem__read", {"path": "two.txt"}),
         conversation_id="conv-1",
         node_id="node-2",
         emit_event=emit_event,
+        tool_ref=1,
     )
 
-    assert [event["event_type"] for event in events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-        "tool_approval_reused",
-    ]
-    assert events[1]["approval"]["status"] == "approved"
-    assert events[1]["approval"]["grant_scope"] == "session"
-    assert events[2]["approval"] == {
-        "conversation_id": "conv-1",
-        "node_id": "node-2",
-        "tool_call_id": "call-1",
-        "tool_name": "filesystem__read",
-        "grant_scope": "session",
+    assert approval_phases(events) == ["requested", "resolved", "reused"]
+    assert events[1]["decision"] == "approved"
+    assert events[1]["scope"] == "session"
+    assert events[2] == {
+        "event_type": "tool_approval",
+        "ref": 1,
+        "phase": "reused",
+        "scope": "session",
         "reason": "Session approval grant reused.",
     }
     assert tool_manager.calls == [
@@ -507,10 +497,10 @@ async def _session_scope_does_not_bypass_explicit_ask_rule(tmp_path):
 
     async def emit_event(event):
         events.append(event)
-        if event["event_type"] == "tool_approval_request":
+        if is_approval_request(event):
             asyncio.get_running_loop().call_soon(
                 approval_manager.decide,
-                event["approval"]["id"],
+                event["approval_id"],
                 "approve",
                 "session",
             )
@@ -520,19 +510,21 @@ async def _session_scope_does_not_bypass_explicit_ask_rule(tmp_path):
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
     await orchestrator.execute_tool_call(
         make_tool_call("filesystem__read", {"path": "two.txt"}),
         conversation_id="conv-1",
         node_id="node-2",
         emit_event=emit_event,
+        tool_ref=1,
     )
 
-    assert [event["event_type"] for event in events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-        "tool_approval_request",
-        "tool_approval_result",
+    assert approval_phases(events) == [
+        "requested",
+        "resolved",
+        "requested",
+        "resolved",
     ]
     assert tool_manager.calls == [
         ("filesystem__read", {"path": "one.txt"}),
@@ -664,15 +656,15 @@ async def _compact_shell_arguments_are_normalized_before_policy_and_execution(tm
 
     async def emit_event(event):
         events.append(event)
-        if event["event_type"] == "tool_approval_request":
-            assert event["approval"]["arguments_preview"] == '{"command": "python custom_script.py"}'
-            approval_manager.decide(event["approval"]["id"], "approve", "once")
+        if is_approval_request(event):
+            approval_manager.decide(event["approval_id"], "approve", "once")
 
     await orchestrator.execute_tool_call(
         make_raw_tool_call("shell", "python custom_script.py"),
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
 
     assert tool_manager.calls == [("shell", {"command": "python custom_script.py"})]
@@ -893,20 +885,18 @@ async def _shell_unknown_command_requests_approval(tmp_path):
 
     async def emit_event(event):
         events.append(event)
-        if event["event_type"] == "tool_approval_request":
-            approval_manager.decide(event["approval"]["id"], "approve", "once")
+        if is_approval_request(event):
+            approval_manager.decide(event["approval_id"], "approve", "once")
 
     await orchestrator.execute_tool_call(
         make_tool_call("shell", {"command": "python custom_script.py"}),
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
 
-    assert [event["event_type"] for event in events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-    ]
+    assert approval_phases(events) == ["requested", "resolved"]
     assert tool_manager.calls == [("shell", {"command": "python custom_script.py"})]
 
 
@@ -927,35 +917,32 @@ async def _shell_session_scope_bypasses_second_command_policy_prompt(tmp_path):
 
     async def emit_event(event):
         events.append(event)
-        if event["event_type"] == "tool_approval_request":
-            approval_manager.decide(event["approval"]["id"], "approve", "session")
+        if is_approval_request(event):
+            approval_manager.decide(event["approval_id"], "approve", "session")
 
     first_message = await orchestrator.execute_tool_call(
         make_tool_call("shell", {"command": "python custom_script.py"}),
         conversation_id="conv-1",
         node_id="node-1",
         emit_event=emit_event,
+        tool_ref=0,
     )
     second_message = await orchestrator.execute_tool_call(
         make_tool_call("shell", {"command": "python another_script.py"}),
         conversation_id="conv-1",
         node_id="node-2",
         emit_event=emit_event,
+        tool_ref=1,
     )
 
-    assert [event["event_type"] for event in events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-        "tool_approval_reused",
-    ]
-    assert events[1]["approval"]["status"] == "approved"
-    assert events[1]["approval"]["grant_scope"] == "session"
-    assert events[2]["approval"] == {
-        "conversation_id": "conv-1",
-        "node_id": "node-2",
-        "tool_call_id": "call-1",
-        "tool_name": "shell",
-        "grant_scope": "session",
+    assert approval_phases(events) == ["requested", "resolved", "reused"]
+    assert events[1]["decision"] == "approved"
+    assert events[1]["scope"] == "session"
+    assert events[2] == {
+        "event_type": "tool_approval",
+        "ref": 1,
+        "phase": "reused",
+        "scope": "session",
         "reason": "Session approval grant reused.",
     }
     assert tool_manager.calls == [

@@ -4,6 +4,7 @@ import unittest
 
 from backend.core.agents.runtime import AgentRuntime
 from backend.core.runs import RunKind, RunManager
+from backend.core.runs.public import public_run_dict
 from backend.core.tasks import ActiveTaskService
 from backend.core.tools.agent_tools import AgentTool
 from backend.core.tools.code import CodeToolConfig, RunCommandTool
@@ -24,25 +25,33 @@ class FakeCommandExecutor:
     async def wait(self, run_id, timeout):
         return None
 
-    def snapshot(self, run_id):
-        return {"status": "completed", "exit_code": 0, "stdout": "", "stderr": "", "shell": {"id": "test"}}
+    def snapshot(self, run_id, *, max_output_chars=None):
+        return {"status": "completed", "exit_code": 0}
 
     async def mark_observed(self, run_id, *, observer_run_id=None, via=""):
         return self.snapshot(run_id)
 
 
 class FakeAgentRuntime:
+    default_wait_timeout_seconds = 900.0
+
     def __init__(self) -> None:
         self.spawned = None
         self.workflow = None
+        self.waited = None
+        self.wait_result = {"runs": []}
 
     async def spawn_agent(self, **kwargs):
         self.spawned = kwargs
-        return {"run_id": "agent_run_1", "kind": "subagent", "status": "running", "step": kwargs.get("step")}
+        return {"run_id": "agent_run_1"}
 
     async def start_workflow(self, **kwargs):
         self.workflow = kwargs
-        return {"run_id": "workflow_run_1", "kind": "workflow", "status": "running", "step": kwargs.get("step")}
+        return {"run_id": "workflow_run_1"}
+
+    async def wait_agent(self, **kwargs):
+        self.waited = kwargs
+        return self.wait_result
 
 
 class FakeAgentRunManager:
@@ -137,7 +146,7 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
         }
 
         runtime = FakeAgentRuntime()
-        await AgentTool(agent_runtime=runtime).execute(
+        spawn_output = await AgentTool(agent_runtime=runtime).execute(
             action="spawn",
             agent_name="implementer",
             task="do work",
@@ -150,9 +159,10 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.spawned["task_revision"], 4)
         self.assertEqual(runtime.spawned["source"].anchor_node_id, "parent_node_1")
         self.assertFalse(REMOVED_FIELDS & set(runtime.spawned))
+        self.assertEqual(spawn_output, '{"run_id":"agent_run_1"}')
 
         runtime = FakeAgentRuntime()
-        await AgentTool(agent_runtime=runtime).execute(
+        workflow_output = await AgentTool(agent_runtime=runtime).execute(
             action="workflow",
             script="export default async function workflow(ctx) { return {}; }",
             step=3,
@@ -161,6 +171,53 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(runtime.workflow["step"], 3)
         self.assertFalse(REMOVED_FIELDS & set(runtime.workflow))
+        self.assertEqual(workflow_output, '{"run_id":"workflow_run_1"}')
+
+    async def test_agent_wait_model_visible_result_has_one_status_vocabulary(self):
+        context = {
+            "conversation_id": "conv_1",
+            "node_id": "node_1",
+            "run_id": "parent_run_1",
+        }
+        runtime = FakeAgentRuntime()
+        runtime.wait_result = {
+            "runs": [
+                {
+                    "run_id": "agent_run_1",
+                    "status": "completed",
+                    "content": "completed result",
+                    "task_outcome": {"task_status": "completed"},
+                },
+                {
+                    "run_id": "agent_run_2",
+                    "status": "running",
+                    "timed_out": True,
+                },
+            ],
+        }
+
+        output = await AgentTool(agent_runtime=runtime).execute(
+            action="wait",
+            run_ids=["agent_run_1", "agent_run_2"],
+            timeout_seconds=60,
+            _runtime_context=context,
+        )
+
+        self.assertEqual(json.loads(output), {
+            "runs": [
+                {
+                    "run_id": "agent_run_1",
+                    "status": "completed",
+                    "content": "completed result",
+                    "task_outcome": {"task_status": "completed"},
+                },
+                {
+                    "run_id": "agent_run_2",
+                    "status": "running",
+                    "timed_out": True,
+                },
+            ],
+        })
 
     async def test_agent_status_results_expose_step_without_internal_task_metadata(self):
         run_manager = FakeAgentRunManager()
@@ -206,6 +263,11 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
             conversation_id="conv_1",
             kind=RunKind.COMMAND,
             created_by_run_id=parent.run_id,
+            metadata={
+                "command": "echo test",
+                "cwd": ".",
+                "shell": "powershell",
+            },
             task_binding=binding,
         )
 
@@ -216,9 +278,10 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("task_generation_id", serialized)
         self.assertNotIn("task_revision", serialized)
         self.assertNotIn("task_step_position", serialized)
-        self.assertEqual(child_events[0]["step"], 1)
+        self.assertEqual(public_run_dict(run_manager.get_run(child.run_id))["step"], 1)
         child_started = next(
             event for event in parent_events
-            if event.get("type") == "child_run_started"
+            if event.get("event_type") == "child_run_started"
         )
-        self.assertEqual(child_started["child_run"]["step"], 1)
+        self.assertEqual(child_started["child_run_id"], child.run_id)
+        self.assertNotIn("step", child_started)

@@ -140,12 +140,10 @@ def test_single_tool_call_does_not_emit_running_heartbeat_for_short_tool():
         conversation_id="conv-1",
         emit_event=collect,
         run_context={"run_id": "run-1"},
+        tool_ref=0,
     ))
 
-    progress_phases = [
-        ((event.get("tool_call") or {}).get("progress") or {}).get("phase")
-        for event in events
-        if event.get("event_type") == "tool_progress"
+    assert [event["event_type"] for event in events] == [
+        "tool_execution_started",
+        "tool_result",
     ]
-    assert "started" in progress_phases
-    assert "running" not in progress_phases

@@ -201,14 +201,20 @@ async def _finished_run_creates_canonical_notification(tmp_path):
         kind=RunKind.SUBAGENT,
         anchor_node_id=node_id,
         summary="实现子任务",
-        metadata={"delivery_policy": "notify"},
+        metadata={
+            "delegated_task": "实现子任务",
+            "agent_name": "implementer",
+            "context_mode": "fresh",
+            "task_context_mode": "detached",
+            "delivery_policy": "notify",
+            "permission_mode": "default",
+        },
     )
     await run_manager.append_event(
         run.run_id,
         {
-            "status": "complete",
-            "event_type": "subagent_result",
-            "content": "子任务完成",
+            "event_type": "process_content_delta",
+            "text": "子任务完成",
         },
     )
     await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
@@ -234,13 +240,17 @@ async def _silent_finished_run_does_not_create_notification(tmp_path):
         kind=RunKind.WORKFLOW,
         anchor_node_id=node_id,
         summary="silent workflow",
-        metadata={"delivery_policy": "silent"},
+        metadata={
+            "script": "export default () => null",
+            "args": {},
+            "budget": {},
+            "delivery_policy": "silent",
+        },
     )
     await run_manager.append_event(
         run.run_id,
         {
-            "status": "complete",
-            "event_type": "workflow_result",
+            "event_type": "run_result",
             "content": "done",
         },
     )

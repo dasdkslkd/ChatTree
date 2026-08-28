@@ -62,7 +62,9 @@ class CompactProvider:
         )
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="streamed answer",
+            content=None,
+            event_type="content_delta",
+            text="streamed answer",
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,

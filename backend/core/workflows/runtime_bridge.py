@@ -4,7 +4,7 @@ import asyncio
 from typing import Any, Dict
 
 from backend.core.agents import AgentSource, SubagentExecutor
-from backend.core.runs import RunManager, RunStatus
+from backend.core.runs import RunManager, canonical_run_event
 
 
 class WorkflowRuntimeBridge:
@@ -41,21 +41,26 @@ class WorkflowRuntimeBridge:
         raise ValueError(f"unsupported workflow host method: {method}")
 
     async def _log(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        await self.run_manager.append_event(self.workflow_run_id, {
-            "status": "content",
-            "event_type": "workflow_log",
-            "content": str(params.get("message") or ""),
-            "payload": params.get("data"),
-        })
+        payload: Dict[str, Any] = {"message": str(params.get("message") or "")}
+        if params.get("data") is not None:
+            payload["data"] = params["data"]
+        await self.run_manager.append_event(
+            self.workflow_run_id,
+            canonical_run_event("workflow_log", payload),
+        )
         return {"ok": True}
 
     async def _phase(self, event_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        await self.run_manager.append_event(self.workflow_run_id, {
-            "status": "content",
-            "event_type": event_type,
-            "phase": str(params.get("name") or ""),
-            "payload": params.get("data"),
-        })
+        payload: Dict[str, Any] = {
+            "state": "started" if event_type == "phase_start" else "finished",
+            "name": str(params.get("name") or ""),
+        }
+        if params.get("data") is not None:
+            payload["data"] = params["data"]
+        await self.run_manager.append_event(
+            self.workflow_run_id,
+            canonical_run_event("workflow_phase", payload),
+        )
         return {"ok": True}
 
     async def _agent(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -103,14 +108,8 @@ class WorkflowRuntimeBridge:
             try:
                 result = await self.run_manager.wait_for_terminal_result(
                     run_id,
-                    result_event_types={"subagent_result"},
-                    error_event_types={"subagent_error"},
                 )
             except asyncio.CancelledError:
                 await self.subagent_executor.stop(run_id)
                 raise
-            return {
-                "run_id": run_id,
-                "status": result.get("status") or RunStatus.COMPLETED.value,
-                "content": result.get("content") or "",
-            }
+            return {"run_id": run_id, **result}

@@ -537,11 +537,8 @@ def test_live_patch_keeps_canonical_tool_card_when_stream_entries_exist(tmp_path
     )
 
     patch = TranscriptAssembler(persistence).patch_session(run_id).feed({
-        "type": "message_delta",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "assistant_message_id": "assistant-live",
-        "content": "running text",
+        "event_type": "process_content_delta",
+        "text": "running text",
     })
 
     items = [operation["item"] for operation in patch["operations"] if operation["op"] == "upsert"]
@@ -665,16 +662,14 @@ def test_live_stream_aggregates_previous_run_blocks_into_single_process_item(tmp
 
     session = TranscriptAssembler(persistence).patch_session(second_run)
     first_patch = session.feed({
-        "status": "start",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "assistant_message_bound",
         "assistant_message_id": "assistant-2",
     })
     second_patch = session.feed({
-        "event_type": "tool_call",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "tool_call": {"id": "call-write", "name": "write", "arguments": "{}"},
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "call-write",
+        "name": "write",
     })
 
     first_process = next(
@@ -760,14 +755,12 @@ def test_patch_streams_plain_text_as_process_content_until_complete(tmp_path):
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "start",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "assistant_message_bound",
         "assistant_message_id": "assistant-1",
     })
 
-    first = session.feed({"type": "message_delta", "conversation_id": conversation_id, "node_id": node_id, "content": "A"})
-    second = session.feed({"type": "message_delta", "conversation_id": conversation_id, "node_id": node_id, "content": "B"})
+    first = session.feed({"event_type": "process_content_delta", "text": "A"})
+    second = session.feed({"event_type": "process_content_delta", "text": "B"})
 
     first_process = next(operation for operation in first["operations"] if operation["item"]["type"] == "assistant_process")
     second_process = next(operation for operation in second["operations"] if operation["item"]["type"] == "assistant_process")
@@ -793,10 +786,9 @@ def test_patch_streams_plain_text_as_process_content_until_complete(tmp_path):
     )
 
     final = session.feed({
-        "status": "complete",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "assistant_message_id": "assistant-1",
+        "event_type": "run_finished",
+        "status": "completed",
+        "finished_at": 1.0,
     })
 
     final_answer = next(
@@ -823,23 +815,17 @@ def test_patch_accumulates_plan_process_content_in_one_block(tmp_path):
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "start",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "assistant_message_bound",
         "assistant_message_id": "assistant-plan",
     })
 
     first = session.feed({
-        "event_type": "process_content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "计划",
+        "event_type": "process_content_delta",
+        "text": "计划",
     })
     second = session.feed({
-        "event_type": "process_content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "内容",
+        "event_type": "process_content_delta",
+        "text": "内容",
     })
 
     first_process = next(operation["item"] for operation in first["operations"] if operation["item"]["type"] == "assistant_process")
@@ -862,34 +848,26 @@ def test_complete_patch_uses_trailing_live_content_as_answer_before_sqlite_assis
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "start",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "assistant_message_bound",
         "assistant_message_id": "assistant-late",
     })
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "reasoning": "thinking",
+        "event_type": "reasoning_delta",
+        "text": "thinking",
     })
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "final ",
+        "event_type": "process_content_delta",
+        "text": "final ",
     })
     live_content = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "answer",
+        "event_type": "process_content_delta",
+        "text": "answer",
     })
 
     final = session.feed({
-        "status": "complete",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "run_finished",
+        "status": "completed",
+        "finished_at": 1.0,
     })
 
     live_items = [
@@ -906,15 +884,11 @@ def test_complete_patch_uses_trailing_live_content_as_answer_before_sqlite_assis
         for operation in final["operations"]
         if operation["op"] == "upsert"
     ]
-    assert [item["type"] for item in items] == ["assistant_process", "assistant_answer"]
-    assert items[0]["blocks"] == [
-        {
-            "type": "reasoning",
-            "id": f"reasoning:{run_id}:0",
-            "content": "thinking",
-            "streaming": False,
-        }
+    assert [item["type"] for item in items] == [
+        "assistant_process",
+        "assistant_answer",
     ]
+    assert [block["type"] for block in items[0]["blocks"]] == ["reasoning"]
     assert items[1]["id"] == "message:assistant-late"
     assert items[1]["content"] == "final answer"
 
@@ -930,19 +904,18 @@ def test_terminal_error_patch_keeps_live_answer_without_canonical_message(tmp_pa
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "assistant_message_bound",
         "assistant_message_id": "assistant-error",
-        "content": "部分回答",
+    })
+    session.feed({
+        "event_type": "process_content_delta",
+        "text": "部分回答",
     })
 
     final = session.feed({
-        "type": "run_finished",
+        "event_type": "run_finished",
         "status": "failed",
-        "conversation_id": conversation_id,
-        "target_node_id": node_id,
-        "assistant_message_id": "assistant-error",
+        "finished_at": 1.0,
     })
 
     operations = final["operations"]
@@ -968,19 +941,18 @@ def test_terminal_stopped_patch_keeps_live_answer_without_canonical_message(tmp_
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "assistant_message_bound",
         "assistant_message_id": "assistant-stopped",
-        "content": "已生成内容",
+    })
+    session.feed({
+        "event_type": "process_content_delta",
+        "text": "已生成内容",
     })
 
     final = session.feed({
-        "type": "run_finished",
+        "event_type": "run_finished",
         "status": "cancelled",
-        "conversation_id": conversation_id,
-        "target_node_id": node_id,
-        "assistant_message_id": "assistant-stopped",
+        "finished_at": 1.0,
     })
 
     answer = next(
@@ -992,7 +964,7 @@ def test_terminal_stopped_patch_keeps_live_answer_without_canonical_message(tmp_
     assert answer["status"] == "stopped"
 
 
-def test_complete_patch_does_not_emit_temporary_answer_without_message_id(tmp_path):
+def test_complete_patch_uses_stable_run_answer_id_without_explicit_binding(tmp_path):
     persistence, repository = _repo(tmp_path)
     conversation_id, node_id = _conversation(repository)
     run_id = SQLiteRunRepository(persistence).create_run(
@@ -1003,23 +975,23 @@ def test_complete_patch_does_not_emit_temporary_answer_without_message_id(tmp_pa
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "最终答案",
+        "event_type": "process_content_delta",
+        "text": "最终答案",
     })
 
     final = session.feed({
-        "status": "complete",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "run_finished",
+        "status": "completed",
+        "finished_at": 1.0,
     })
 
-    assert final is None or "assistant_answer" not in {
-        operation["item"]["type"]
+    answer = next(
+        operation["item"]
         for operation in final["operations"]
         if operation["op"] == "upsert"
-    }
+        and operation["item"]["type"] == "assistant_answer"
+    )
+    assert answer["id"] == f"message:run-answer:{run_id}"
 
 
 def test_final_patch_uses_canonical_process_blocks_instead_of_live_buffer(tmp_path):
@@ -1047,18 +1019,14 @@ def test_final_patch_uses_canonical_process_blocks_instead_of_live_buffer(tmp_pa
     assembler = TranscriptAssembler(persistence)
     session = assembler.patch_session(run_id)
     session.feed({
-        "event_type": "reasoning",
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "reasoning": "已经持久化的过程。",
+        "event_type": "reasoning_delta",
+        "text": "已经持久化的过程。",
     }, emit=False)
 
     patch = session.feed({
-        "type": "run_finished",
+        "event_type": "run_finished",
         "status": "completed",
-        "conversation_id": conversation_id,
-        "target_node_id": node_id,
+        "finished_at": 1.0,
     })
 
     process_items = [
@@ -1094,17 +1062,16 @@ def test_sse_attach_from_event_primes_full_stream_state_without_revision_floor(t
             summary="resume",
         )
         await manager.append_event(run.run_id, {
-            "status": "content",
-            "conversation_id": conversation_id,
-            "node_id": node_id,
+            "event_type": "assistant_message_bound",
             "assistant_message_id": "assistant-resume",
-            "content": "A",
         })
         await manager.append_event(run.run_id, {
-            "status": "content",
-            "conversation_id": conversation_id,
-            "node_id": node_id,
-            "content": "B",
+            "event_type": "process_content_delta",
+            "text": "A",
+        })
+        await manager.append_event(run.run_id, {
+            "event_type": "process_content_delta",
+            "text": "B",
         })
 
         stream = runs_route._subscribe_sse(
@@ -1138,7 +1105,9 @@ def test_chat_producer_withholds_error_chunk_until_run_finished(tmp_path):
         async def send_message_stream(self, **kwargs):
             yield {
                 "status": StreamStatus.CONTENT,
-                "content": "live text",
+                "content": None,
+                "event_type": "process_content_delta",
+                "text": "live text",
                 "node_id": "node-a",
                 "conversation_id": kwargs["conversation_id"],
                 "run_id": kwargs["run_id"],
@@ -1179,7 +1148,7 @@ def test_chat_producer_withholds_error_chunk_until_run_finished(tmp_path):
         events = manager.read_events(run.run_id)
         assert chat_manager.finalized is True
         assert [event.get("status") for event in events].count("error") == 0
-        assert events[-1]["type"] == "run_finished"
+        assert events[-1]["event_type"] == "run_finished"
         assert events[-1]["status"] == RunStatus.FAILED.value
         assert events[-1]["error"] == "boom"
 
@@ -1224,7 +1193,7 @@ def test_direct_response_persists_canonical_assistant_answer(tmp_path):
         assert "ChatTree" in answer["content"]
         assert answer["message_id"] == f"{run.run_id}:assistant"
         assert not any(event.get("status") == "complete" for event in events)
-        assert events[-1]["type"] == "run_finished"
+        assert events[-1]["event_type"] == "run_finished"
 
     asyncio.run(scenario())
 
@@ -1278,7 +1247,7 @@ def test_prune_summary_persists_canonical_assistant_answer(tmp_path):
         assert "durable preview" in answer["content"]
         assert answer["message_id"] == f"{run.run_id}:assistant"
         assert not any(event.get("status") == "complete" for event in events)
-        assert events[-1]["type"] == "run_finished"
+        assert events[-1]["event_type"] == "run_finished"
 
     asyncio.run(scenario())
 
@@ -1294,19 +1263,13 @@ def test_patch_starts_new_turn_with_canonical_user_message(tmp_path):
         summary="stream",
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
-
     first = session.feed({
-        "type": "message_delta",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "assistant_message_id": "assistant-1",
-        "content": "OK",
+        "event_type": "process_content_delta",
+        "text": "OK",
     })
     second = session.feed({
-        "type": "message_delta",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "。",
+        "event_type": "process_content_delta",
+        "text": "。",
     })
 
     first_items = [operation["item"] for operation in first["operations"]]
@@ -1343,18 +1306,12 @@ def test_patch_revisions_are_monotonic_per_conversation_node_across_sessions(tmp
     assembler = TranscriptAssembler(persistence)
 
     first = assembler.patch_session(first_run).feed({
-        "type": "message_delta",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "assistant_message_id": "assistant-1",
-        "content": "一",
+        "event_type": "process_content_delta",
+        "text": "一",
     })
     second = assembler.patch_session(second_run).feed({
-        "type": "message_delta",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "assistant_message_id": "assistant-2",
-        "content": "二",
+        "event_type": "process_content_delta",
+        "text": "二",
     })
     action_revision = assembler.next_revision(conversation_id, node_id)
 
@@ -1372,13 +1329,13 @@ def test_patch_uses_stable_process_ids_without_running_assistant_answer(tmp_path
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
 
+    session.feed({
+        "event_type": "reasoning_delta",
+        "text": "idea",
+    })
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "assistant_message_id": "assistant-1",
-        "content": "done",
-        "reasoning": "idea",
+        "event_type": "process_content_delta",
+        "text": "done",
     })
 
     items = [operation["item"] for operation in patch["operations"]]
@@ -1412,19 +1369,14 @@ def test_patch_moves_text_before_tool_call_into_process_content(tmp_path):
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "我先检查。",
+        "event_type": "process_content_delta",
+        "text": "我先检查。",
     })
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "event_type": "tool_call",
-        "tool_calls": [
-            {"id": "call-files", "function": {"name": "list_files", "arguments": "{\"path\":\".\"}"}},
-        ],
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "call-files",
+        "name": "list_files",
     })
 
     items = [operation["item"] for operation in patch["operations"] if operation["op"] == "upsert"]
@@ -1446,33 +1398,22 @@ def test_patch_drops_whitespace_only_process_content_blocks(tmp_path):
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "reasoning": "先思考。",
+        "event_type": "reasoning_delta",
+        "text": "先思考。",
     })
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "event_type": "process_content",
-        "content": "\n",
+        "event_type": "process_content_delta",
+        "text": "\n",
     })
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "event_type": "process_content",
-        "content": "  ",
+        "event_type": "process_content_delta",
+        "text": "  ",
     })
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "event_type": "tool_calls_committed",
-        "tool_calls": [
-            {"id": "call-files", "function": {"name": "list_files", "arguments": "{}"}},
-        ],
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "call-files",
+        "name": "list_files",
     })
 
     process = next(
@@ -1483,23 +1424,23 @@ def test_patch_drops_whitespace_only_process_content_blocks(tmp_path):
     assert [block["type"] for block in process["blocks"]] == ["reasoning", "tool_call"]
 
     # 中段空白必须保留：hello + \n + world 应合并为一个 content 块
-    session2 = TranscriptAssembler(persistence).patch_session("run-whitespace-middle")
+    second_run_id = SQLiteRunRepository(persistence).create_run(
+        conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        summary="whitespace middle",
+    )
+    session2 = TranscriptAssembler(persistence).patch_session(second_run_id)
     for part in ("hello", "\n", "world"):
         session2.feed({
-            "status": "content",
-            "conversation_id": conversation_id,
-            "node_id": node_id,
-            "event_type": "process_content",
-            "content": part,
+            "event_type": "process_content_delta",
+            "text": part,
         })
     patch2 = session2.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "event_type": "tool_calls_committed",
-        "tool_calls": [
-            {"id": "call-shell", "function": {"name": "shell_command", "arguments": "{}"}},
-        ],
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "call-shell",
+        "name": "shell_command",
     })
     process2 = next(
         operation["item"]
@@ -1521,44 +1462,41 @@ def test_patch_keeps_tool_before_later_reasoning_after_tool_update(tmp_path):
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "reasoning": "先分析。",
+        "event_type": "reasoning_delta",
+        "text": "先分析。",
     })
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "我先检查。",
+        "event_type": "process_content_delta",
+        "text": "我先检查。",
     })
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "call-files",
+        "name": "list_files",
+    })
+    session.feed({
+        "event_type": "tool_call_arguments",
+        "ref": 0,
+        "mode": "replace",
+        "text": "{\"path\":\".\"}",
+    })
+    session.feed({
         "event_type": "tool_calls_committed",
-        "tool_calls": [
-            {"id": "call-files", "function": {"name": "list_files", "arguments": "{\"path\":\".\"}"}},
-        ],
+        "refs": [0],
     })
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "tool_execution_started",
+        "ref": 0,
+    })
+    session.feed({
         "event_type": "tool_progress",
-        "tool_call": {
-            "id": "call-files",
-            "tool_call_id": "call-files",
-            "name": "list_files",
-            "status": "running",
-            "function": {"name": "list_files", "arguments": "{\"path\":\".\"}"},
-        },
+        "ref": 0,
+        "phase": "listing",
     })
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "reasoning": "工具后继续分析。",
+        "event_type": "reasoning_delta",
+        "text": "工具后继续分析。",
     })
 
     process = next(
@@ -1596,15 +1534,12 @@ def test_patch_reads_canonical_results_when_live_tool_events_are_slimmed(tmp_pat
         ),
         (
             "call-shell",
-            "shell_command",
+            "shell",
             json.dumps({
-                "command": "Write-Output ready",
-                "cwd": "D:\\Workspace\\ChatTree",
+                "status": "completed",
                 "exit_code": 0,
                 "stdout": "ready\n",
-                "stderr": "",
-                "timed_out": False,
-            }),
+            }, separators=(",", ":")),
             "stdout",
         ),
     ]
@@ -1622,17 +1557,24 @@ def test_patch_reads_canonical_results_when_live_tool_events_are_slimmed(tmp_pat
             run_id=run_id,
         )
         session.feed({
-            "status": "content",
-            "conversation_id": conversation_id,
-            "node_id": node_id,
+            "event_type": "tool_call_declared",
+            "ref": call_index,
+            "tool_call_id": call_id,
+            "name": name,
+        })
+        session.feed({
+            "event_type": "tool_call_arguments",
+            "ref": call_index,
+            "mode": "replace",
+            "text": json.dumps(arguments),
+        })
+        session.feed({
             "event_type": "tool_calls_committed",
-            "tool_calls": [{
-                "id": call_id,
-                "function": {
-                    "name": name,
-                    "arguments": json.dumps(arguments),
-                },
-            }],
+            "refs": [call_index],
+        })
+        session.feed({
+            "event_type": "tool_execution_started",
+            "ref": call_index,
         })
         persisted = persist_model_visible_tool_result(
             repository,
@@ -1642,30 +1584,25 @@ def test_patch_reads_canonical_results_when_live_tool_events_are_slimmed(tmp_pat
             node_id=node_id,
             tool_call_id=call_id,
         )
-        public_event = messages_route.build_stream_chunk_data({
+        public_event = messages_route.build_run_event_data({
             "status": StreamStatus.CONTENT,
             "conversation_id": conversation_id,
             "node_id": node_id,
             "run_id": run_id,
             "event_type": "tool_result",
-            "tool_call": {
-                "tool_call_id": call_id,
-                "name": name,
-                "content": persisted["content"],
-                "raw_content": raw_result,
-                "model_visible_content": persisted["content"],
-                "tool_result_id": persisted["tool_result_id"],
+            "payload": {
+                "ref": call_index,
+                "status": "completed",
+                "output": persisted["content"],
+                **({"raw_output": raw_result} if raw_result != persisted["content"] else {}),
+                "result_id": persisted["tool_result_id"],
             },
-        }, conversation_id)
+        })
 
-        assert "raw_content" not in public_event["tool_call"]
-        assert "model_visible_content" not in public_event["tool_call"]
-        assert public_event["tool_call"]["content"] == persisted["content"]
-        if name == "list_files":
-            assert persisted["content"] == raw_result
-        else:
-            assert persisted["content"] == "Exit code: 0\nStdout:\nready\n"
-        assert public_event["status"] == "content"
+        assert public_event["output"] == persisted["content"]
+        assert "tool_call_id" not in public_event
+        assert persisted["content"] == raw_result
+        assert public_event["status"] == "completed"
 
         patch = session.feed(public_event)
         process = next(
@@ -1709,37 +1646,51 @@ def test_parallel_tool_results_keep_committed_order_and_call_boundaries(tmp_path
             run_id=run_id,
         )
     session = TranscriptAssembler(persistence).patch_session(run_id)
+    for ref, (call_id, path) in enumerate(calls):
+        session.feed({
+            "event_type": "tool_call_declared",
+            "ref": ref,
+            "tool_call_id": call_id,
+            "name": "read",
+        })
+        session.feed({
+            "event_type": "tool_call_arguments",
+            "ref": ref,
+            "mode": "replace",
+            "text": json.dumps({"path": path}),
+        })
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
         "event_type": "tool_calls_committed",
-        "tool_calls": [
-            {
-                "id": call_id,
-                "call_index": call_index,
-                "function": {"name": "read", "arguments": json.dumps({"path": path})},
-            }
-            for call_index, (call_id, path) in enumerate(calls)
-        ],
+        "refs": [0, 1],
     })
+    for ref in (0, 1):
+        session.feed({
+            "event_type": "tool_execution_started",
+            "ref": ref,
+        })
 
-    patch = None
-    for call_id, path in reversed(calls):
-        repository.add_tool_result(
+        patch = None
+        for ref, (call_id, path) in reversed(list(enumerate(calls))):
+            raw_result = json.dumps({
+                "path": path,
+                "start_line": 1,
+                "line_count": 1,
+                "content": path,
+            })
+            repository.add_tool_result(
             conversation_id,
             node_id,
             tool_call_id=call_id,
-            output=json.dumps({"path": path, "start_line": 1, "line_count": 1, "content": path}),
+                output=raw_result,
             run_id=run_id,
         )
         patch = session.feed({
-            "status": "done",
-            "conversation_id": conversation_id,
-            "node_id": node_id,
             "event_type": "tool_result",
-            "tool_call": {"tool_call_id": call_id},
-        })
+            "ref": ref,
+                "status": "completed",
+                "output": path,
+                "raw_output": raw_result,
+            })
 
     process = next(
         operation["item"]
@@ -1781,14 +1732,24 @@ def test_large_structured_tool_result_stays_renderable_in_live_and_saved_transcr
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": call_id,
+        "name": "read",
+    })
+    session.feed({
+        "event_type": "tool_call_arguments",
+        "ref": 0,
+        "mode": "replace",
+        "text": json.dumps(arguments),
+    })
+    session.feed({
         "event_type": "tool_calls_committed",
-        "tool_calls": [{
-            "id": call_id,
-            "function": {"name": "read", "arguments": json.dumps(arguments)},
-        }],
+        "refs": [0],
+    })
+    session.feed({
+        "event_type": "tool_execution_started",
+        "ref": 0,
     })
     raw_result = json.dumps({
         "files": [
@@ -1827,21 +1788,20 @@ def test_large_structured_tool_result_stays_renderable_in_live_and_saved_transcr
             (raw_result[:4096], call_id),
         )
 
-    public_event = messages_route.build_stream_chunk_data({
+    public_event = messages_route.build_run_event_data({
         "status": StreamStatus.CONTENT,
         "conversation_id": conversation_id,
         "node_id": node_id,
         "run_id": run_id,
         "event_type": "tool_result",
-        "tool_call": {
-            "tool_call_id": call_id,
-            "name": "read",
-            "content": persisted["content"],
-            "raw_content": raw_result,
-            "model_visible_content": persisted["content"],
-            "tool_result_id": persisted["tool_result_id"],
+        "payload": {
+            "ref": 0,
+            "status": "completed",
+            "output": persisted["content"],
+            "raw_output": raw_result,
+            "result_id": persisted["tool_result_id"],
         },
-    }, conversation_id)
+    })
     patch = session.feed(public_event)
     process = next(
         operation["item"]
@@ -1865,7 +1825,7 @@ def test_large_structured_tool_result_stays_renderable_in_live_and_saved_transcr
     assert [file["path"] for file in saved_preview["files"]] == expected_paths
 
 
-def test_patch_updates_live_tool_approval_request_and_result_with_stable_id(tmp_path):
+def test_patch_updates_live_tool_approval_phases_with_stable_id(tmp_path):
     persistence, repository = _repo(tmp_path)
     conversation_id, node_id = _conversation(repository)
     run_id = SQLiteRunRepository(persistence).create_run(
@@ -1876,30 +1836,53 @@ def test_patch_updates_live_tool_approval_request_and_result_with_stable_id(tmp_
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
 
+    session.feed({
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "call-shell",
+        "name": "shell_command",
+    })
+    session.feed({
+        "event_type": "tool_call_arguments",
+        "ref": 0,
+        "mode": "replace",
+        "text": "{\"command\":\"pwd\"}",
+    })
+    session.feed({
+        "event_type": "tool_calls_committed",
+        "refs": [0],
+    })
+    session.feed({
+        "event_type": "tool_execution_started",
+        "ref": 0,
+    })
     request_patch = session.feed({
-        "event_type": "tool_approval_request",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "approval": {
-            "tool_call_id": "call-shell",
-            "tool_name": "shell_command",
-            "arguments_preview": "{\"command\":\"pwd\"}",
-            "status": "pending",
-        },
+        "event_type": "tool_approval",
+        "ref": 0,
+        "phase": "requested",
+        "approval_id": "approval-shell",
+        "risk_level": "medium",
+        "reason": "test approval",
+        "suggested_actions": ["allow_once", "deny"],
+        "created_at": 1,
     })
     result_patch = session.feed({
-        "event_type": "tool_approval_result",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "approval": {
-            "tool_call_id": "call-shell",
-            "tool_name": "shell_command",
-            "status": "approved",
-        },
+        "event_type": "tool_approval",
+        "ref": 0,
+        "phase": "resolved",
+        "approval_id": "approval-shell",
+        "decision": "approved",
+        "scope": "once",
     })
 
-    request_item = request_patch["operations"][0]["item"]
-    result_item = result_patch["operations"][0]["item"]
+    request_item = next(
+        operation["item"] for operation in request_patch["operations"]
+        if operation.get("item", {}).get("type") == "tool_approval"
+    )
+    result_item = next(
+        operation["item"] for operation in result_patch["operations"]
+        if operation.get("item", {}).get("type") == "tool_approval"
+    )
     assert request_item["id"] == "tool-approval:call-shell"
     assert request_item["status"] == "awaiting_approval"
     assert result_item["id"] == "tool-approval:call-shell"
@@ -1917,28 +1900,19 @@ def test_patch_only_upserts_changed_items(tmp_path):
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     session.feed({
-        "status": "start",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "assistant_message_bound",
         "assistant_message_id": "assistant-approval",
     })
     session.feed({
-        "event_type": "tool_approval_request",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "approval": {
-            "tool_call_id": "call-shell",
-            "tool_name": "shell_command",
-            "arguments_preview": '{"command":"pwd"}',
-            "status": "pending",
-        },
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "call-shell",
+        "name": "shell_command",
     })
 
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "waiting explanation",
+        "event_type": "process_content_delta",
+        "text": "waiting explanation",
     })
 
     items = [
@@ -1961,13 +1935,20 @@ def test_patch_keeps_stopping_out_of_assistant_process_status(tmp_path):
         summary="stop",
     )
 
-    patch = TranscriptAssembler(persistence).patch_session(run_id).feed({
-        "status": 'stopping',
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "reasoning": "还在收尾",
+    session = TranscriptAssembler(persistence).patch_session(run_id)
+    status_patch = session.feed({
+        "event_type": "run_status_changed",
+        "status": "stopping",
     })
-    items = [operation["item"] for operation in patch["operations"]]
+    process_patch = session.feed({
+        "event_type": "reasoning_delta",
+        "text": "还在收尾",
+    })
+    items = [
+        operation["item"]
+        for patch in (status_patch, process_patch)
+        for operation in patch["operations"]
+    ]
 
     assert next(item for item in items if item["type"] == "assistant_process")["status"] == "stopped"
     assert next(item for item in items if item["type"] == "run_status")["status"] == 'stopping'
@@ -1986,12 +1967,10 @@ def test_patch_upsert_carries_global_transcript_index(tmp_path):
         summary="index",
     )
 
-    patch = TranscriptAssembler(persistence).patch_session(run_id).feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": child_id,
-        "assistant_message_id": "assistant-1",
-        "content": "answer",
+    session = TranscriptAssembler(persistence).patch_session(run_id)
+    patch = session.feed({
+        "event_type": "process_content_delta",
+        "text": "answer",
     })
 
     index_by_id = {
@@ -2009,7 +1988,6 @@ def test_patch_upsert_carries_global_transcript_index(tmp_path):
 def test_patch_emits_run_status_for_empty_terminal_failure_or_stop(tmp_path):
     for terminal_status, expected in (
         ("failed", "error"),
-        ("error", "error"),
         ("stopped", "stopped"),
         ("cancelled", "stopped"),
         ("interrupted", "stopped"),
@@ -2024,11 +2002,9 @@ def test_patch_emits_run_status_for_empty_terminal_failure_or_stop(tmp_path):
         )
 
         event = {
-            "type": "run_finished",
+            "event_type": "run_finished",
             "status": terminal_status,
-            "conversation_id": conversation_id,
-            "target_node_id": node_id,
-            "run_id": run_id,
+            "finished_at": 1.0,
         }
         if expected == "error":
             event["error"] = "upstream quota exceeded"
@@ -2189,11 +2165,8 @@ def test_unbound_child_notification_does_not_shift_parent_process_patch(tmp_path
     )
     session = TranscriptAssembler(persistence).patch_session(parent_run_id)
     first = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "run_id": parent_run_id,
-        "reasoning": "spawn and wait",
+        "event_type": "reasoning_delta",
+        "text": "spawn and wait",
     })
     first_process = next(
         operation
@@ -2236,11 +2209,8 @@ def test_unbound_child_notification_does_not_shift_parent_process_patch(tmp_path
         )
 
     second = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "run_id": parent_run_id,
-        "content": "continue after wait",
+        "event_type": "process_content_delta",
+        "text": "continue after wait",
     })
     second_process = next(
         operation
@@ -2271,10 +2241,8 @@ def test_patch_on_child_node_after_error_keeps_user_message_at_branch_index(tmp_
     )
     session = TranscriptAssembler(persistence).patch_session(run_id)
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": child_id,
-        "content": "retry answer",
+        "event_type": "process_content_delta",
+        "text": "retry answer",
     })
     assert patch is not None
 
@@ -2343,10 +2311,8 @@ def test_patch_fallback_anchors_user_message_before_stream_items(tmp_path):
     assembler.snapshot = snapshot_without_user_messages
     session = assembler.patch_session(run_id)
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": child_id,
-        "content": "answer",
+        "event_type": "process_content_delta",
+        "text": "answer",
     })
     assert patch is not None
 
@@ -2380,10 +2346,8 @@ def test_snapshot_revision_continues_patch_chain_after_reload(tmp_path):
     assembler = TranscriptAssembler(persistence)
     session = assembler.patch_session(run_id)
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": root_id,
-        "content": "answer",
+        "event_type": "process_content_delta",
+        "text": "answer",
     })
     assert patch is not None
 
@@ -2392,10 +2356,8 @@ def test_snapshot_revision_continues_patch_chain_after_reload(tmp_path):
 
     # 前端重载快照后，下一个 patch 恰好是 revision + 1，可以继续应用
     next_patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": root_id,
-        "content": "answer more",
+        "event_type": "process_content_delta",
+        "text": "answer more",
     })
     assert next_patch is not None
     assert next_patch["revision"] == snapshot["revision"] + 1
@@ -2417,12 +2379,10 @@ def test_continuation_session_clears_stale_run_status_error(tmp_path):
     assembler = TranscriptAssembler(persistence)
     # 失败 run 自身会话：落一条 run_status 错误项
     failed_patch = assembler.patch_session(failed_run).feed({
-        "type": "run_finished",
-        "run_id": failed_run,
+        "event_type": "run_finished",
         "status": "failed",
         "error": "ConnectTimeout",
-        "conversation_id": conversation_id,
-        "target_node_id": node_id,
+        "finished_at": 1.0,
     })
     error_item = next(
         operation["item"] for operation in failed_patch["operations"]
@@ -2446,11 +2406,8 @@ def test_continuation_session_clears_stale_run_status_error(tmp_path):
         conn.execute("UPDATE runs SET created_at = 20 WHERE id = ?", (continue_run,))
     continue_session = assembler.patch_session(continue_run)
     continue_patch = continue_session.feed({
-        "status": "content",
-        "run_id": continue_run,
-        "conversation_id": conversation_id,
-        "target_node_id": node_id,
-        "content": "续写内容",
+        "event_type": "process_content_delta",
+        "text": "续写内容",
     })
     removed = [
         operation for operation in continue_patch["operations"]
@@ -2480,12 +2437,10 @@ def test_snapshot_run_status_not_shadowed_by_later_tool_run(tmp_path):
 
     assembler = TranscriptAssembler(persistence)
     patch = assembler.patch_session(chat_run).feed({
-        "type": "run_finished",
-        "run_id": chat_run,
+        "event_type": "run_finished",
         "status": "failed",
         "error": "模型调用失败",
-        "conversation_id": conversation_id,
-        "target_node_id": node_id,
+        "finished_at": 1.0,
     })
     error_item = next(
         operation["item"] for operation in patch["operations"]
@@ -2520,10 +2475,8 @@ def test_patch_reports_live_duration_for_running_process(tmp_path):
 
     session = TranscriptAssembler(persistence).patch_session(run_id)
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
-        "content": "live",
+        "event_type": "process_content_delta",
+        "text": "live",
     })
     process = next(
         operation["item"]
@@ -2548,23 +2501,39 @@ def test_run_transcript_approval_keeps_provider_id_and_run_scoped_storage_id(tmp
     session = TranscriptAssembler(persistence).run_patch_session(run)
     session.feed({
         "event_index": 0,
-        "status": "content",
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "provider-call",
+        "name": "write",
+    })
+    session.feed({
+        "event_index": 1,
+        "event_type": "tool_call_arguments",
+        "ref": 0,
+        "mode": "replace",
+        "text": '{"path":"out.txt"}',
+    })
+    session.feed({
+        "event_index": 2,
         "event_type": "tool_calls_committed",
-        "tool_calls": [{
-            "id": "provider-call",
-            "function": {"name": "write", "arguments": '{"path":"out.txt"}'},
-        }],
+        "refs": [0],
+    })
+    session.feed({
+        "event_index": 3,
+        "event_type": "tool_execution_started",
+        "ref": 0,
     })
 
     waiting_patch = session.feed({
-        "event_index": 1,
-        "status": "waiting_approval",
-        "event_type": "tool_approval_request",
-        "approval": {
-            "tool_call_id": "provider-call",
-            "tool_name": "write",
-            "arguments_preview": '{"path":"out.txt"}',
-        },
+        "event_index": 4,
+        "event_type": "tool_approval",
+        "ref": 0,
+        "phase": "requested",
+        "approval_id": "approval-write",
+        "risk_level": "medium",
+        "reason": "test approval",
+        "suggested_actions": ["allow_once", "deny"],
+        "created_at": 1,
     })
     waiting = next(
         operation["item"]
@@ -2578,14 +2547,13 @@ def test_run_transcript_approval_keeps_provider_id_and_run_scoped_storage_id(tmp
     assert waiting["status"] == "awaiting_approval"
 
     approved_patch = session.feed({
-        "event_index": 2,
-        "status": "running",
-        "event_type": "tool_approval_result",
-        "approval": {
-            "tool_call_id": "provider-call",
-            "tool_name": "write",
-            "status": "approved",
-        },
+        "event_index": 5,
+        "event_type": "tool_approval",
+        "ref": 0,
+        "phase": "resolved",
+        "approval_id": "approval-write",
+        "decision": "approved",
+        "scope": "once",
     })
     approved = next(
         operation["item"]
@@ -2610,13 +2578,11 @@ def test_live_run_projection_omits_housekeeping_tool_entries(tmp_path):
 
     patch = session.feed({
         "event_index": 0,
-        "status": "content",
-        "event_type": "tool_calls_committed",
-        "tool_calls": [{
-            "id": "provider-memory",
-            "function": {"name": "memory", "arguments": "{}"},
-        }],
-    })
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "provider-memory",
+        "name": "memory",
+    }) or {"operations": []}
 
     process_items = [
         operation["item"]
@@ -2655,8 +2621,8 @@ def test_run_transcript_reducer_does_not_reload_storage_for_text_chunks(tmp_path
     for event_index in range(200):
         session.feed({
             "event_index": event_index,
-            "status": "content",
-            "content": "x",
+            "event_type": "process_content_delta",
+            "text": "x",
         })
 
     state = session.reducer.snapshot()
@@ -2683,9 +2649,8 @@ def test_run_transcript_projects_failed_and_stopped_terminal_states(tmp_path):
         session = assembler.run_patch_session(run)
         session.feed({
             "event_index": 0,
-            "status": "content",
-            "event_type": "reasoning",
-            "content": "working",
+            "event_type": "reasoning_delta",
+            "text": "working",
         })
         terminal_run = {
             **run,
@@ -2693,12 +2658,15 @@ def test_run_transcript_projects_failed_and_stopped_terminal_states(tmp_path):
             "event_count": 2,
             "metadata": {"error": "mock failure"} if terminal_status == "failed" else {},
         }
-        patch = session.feed({
+        terminal_event = {
             "event_index": 1,
-            "type": "run_finished",
+            "event_type": "run_finished",
             "status": terminal_status,
-            "error": "mock failure" if terminal_status == "failed" else None,
-        }, run=terminal_run)
+            "finished_at": 1.0,
+        }
+        if terminal_status == "failed":
+            terminal_event["error"] = "mock failure"
+        patch = session.feed(terminal_event, run=terminal_run)
         items = [
             operation["item"]
             for operation in patch["operations"]

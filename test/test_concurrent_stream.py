@@ -148,18 +148,21 @@ def test_immediate_event_does_not_cancel_an_inflight_delayed_batch():
     async def run():
         manager = BlockingRunManager()
         batcher = RunEventBatcher(manager, "run-1")
+        delayed = {"event_type": "process_content_delta", "text": "first"}
+        immediate_event = {
+            "event_type": "assistant_message_bound",
+            "assistant_message_id": "assistant-last",
+        }
 
-        await batcher.append({"status": "content", "content": "first"})
+        await batcher.append(delayed)
         await asyncio.wait_for(manager.started.wait(), timeout=1)
 
-        immediate = asyncio.create_task(
-            batcher.append({"status": "complete", "content": "last"})
-        )
+        immediate = asyncio.create_task(batcher.append(immediate_event))
         await asyncio.sleep(0)
         manager.release.set()
         await immediate
 
-        assert [event["content"] for event in manager.persisted] == ["first", "last"]
+        assert manager.persisted == [delayed, immediate_event]
 
     asyncio.run(run())
 

@@ -116,6 +116,7 @@ import {
 } from '../utils/composerDraft';
 import {
   getActiveStreamPollingDelay,
+  shouldStartActiveStreamPolling,
   getStreamStatusText as getStreamStatusLabel,
 } from '../utils/streaming';
 import { ChatInput } from '../components/ChatInput';
@@ -1925,6 +1926,8 @@ export default function ChatPage() {
   useEffect(() => {
     let cancelled = false;
     let timer: number | null = null;
+    let syncing = false;
+    let locallyActive = streamManager.isStreaming();
 
     const clearTimer = () => {
       if (timer !== null) {
@@ -1944,7 +1947,10 @@ export default function ChatPage() {
     };
 
     const syncBackendActiveStreams = async () => {
+      if (syncing || cancelled) return;
+      syncing = true;
       if (document.hidden) {
+        syncing = false;
         scheduleNextSync(0);
         return;
       }
@@ -1976,7 +1982,11 @@ export default function ChatPage() {
           void streamManager.resumeStream(item.run_id).catch(() => {});
         }
         setBackendActiveStreamConversationCounts(counts);
-        scheduleNextSync(activeStreams.filter((item) => !item.done).length + unresolvedRunCount);
+        scheduleNextSync(
+          activeStreams.filter((item) => !item.done).length
+          + unresolvedRunCount
+          + (streamManager.isStreaming() ? 1 : 0),
+        );
       } catch {
         if (!cancelled) setBackendActiveStreamConversationCounts(new Map());
         const conversationId = currentConversationIdRef.current;
@@ -1987,8 +1997,23 @@ export default function ChatPage() {
               || run.status === 'stopping'
             ))
           : false;
-        scheduleNextSync(hasUnresolvedRuns ? 1 : 0);
+        scheduleNextSync(hasUnresolvedRuns || streamManager.isStreaming() ? 1 : 0);
+      } finally {
+        syncing = false;
       }
+    };
+
+    const handleStreamStateChange = () => {
+      const isActive = streamManager.isStreaming();
+      const shouldStart = shouldStartActiveStreamPolling({
+        wasActive: locallyActive,
+        isActive,
+        documentHidden: document.hidden,
+      });
+      locallyActive = isActive;
+      if (!shouldStart) return;
+      clearTimer();
+      void syncBackendActiveStreams();
     };
 
     const handleVisibilityChange = () => {
@@ -2006,6 +2031,7 @@ export default function ChatPage() {
         if (!cancelled) void syncBackendActiveStreams();
       }, 1000);
     });
+    const unsubscribeStreamState = streamManager.subscribe(handleStreamStateChange);
 
     void syncBackendActiveStreams();
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -2013,6 +2039,7 @@ export default function ChatPage() {
       cancelled = true;
       clearTimer();
       unsubscribeFinish();
+      unsubscribeStreamState();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, []);
@@ -2667,24 +2694,34 @@ export default function ChatPage() {
     const commandLanguage = typeof shell?.highlighter_language === 'string'
       ? shell.highlighter_language
       : 'bash';
+    const commandOutput = run.timeline?.command_output;
+    const resultData = run.timeline?.run_result?.data;
+    const commandResult = resultData && typeof resultData === 'object'
+      ? resultData as Record<string, unknown>
+      : null;
+    const exitCode = typeof commandResult?.exit_code === 'number'
+      ? commandResult.exit_code
+      : null;
+    const durationSeconds = typeof commandResult?.duration_seconds === 'number'
+      ? commandResult.duration_seconds
+      : null;
     const output = [
-      run.command.stdout ? `$ stdout\n${run.command.stdout}` : '',
-      run.command.stderr ? `$ stderr\n${run.command.stderr}` : '',
+      commandOutput?.stdout ? `$ stdout\n${commandOutput.stdout}` : '',
+      commandOutput?.stderr ? `$ stderr\n${commandOutput.stderr}` : '',
     ].filter(Boolean).join('\n');
-    const command = run.command.command
-      || (typeof run.metadata.command === 'string' ? run.metadata.command : '')
+    const command = (typeof run.metadata.command === 'string' ? run.metadata.command : '')
       || run.summary
       || run.runId;
-    const cwd = run.command.cwd || (typeof run.metadata.cwd === 'string' ? run.metadata.cwd : '');
+    const cwd = typeof run.metadata.cwd === 'string' ? run.metadata.cwd : '';
     return (
       <div className="flex flex-col gap-2">
         <div className="rounded border px-3 py-2 text-xs" style={{ borderColor: 'var(--border)', color: 'var(--fg-tertiary)' }}>
           <div className="truncate">{command}</div>
           {cwd && <div className="truncate">cwd: {cwd}</div>}
-          {(run.command.exitCode !== null || run.command.durationSeconds !== null) && (
+          {(exitCode !== null || durationSeconds !== null) && (
             <div>
-              {run.command.exitCode !== null ? `exit: ${run.command.exitCode}` : ''}
-              {run.command.durationSeconds !== null ? ` · ${run.command.durationSeconds}s` : ''}
+              {exitCode !== null ? `exit: ${exitCode}` : ''}
+              {durationSeconds !== null ? ` · ${durationSeconds}s` : ''}
             </div>
           )}
         </div>

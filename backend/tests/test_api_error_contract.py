@@ -144,6 +144,25 @@ class _FinishedRunManager:
             "metadata": {"error": "upstream quota exceeded"},
         }
 
+    def read_events(self, run_id: str, from_event: int):
+        if from_event > 0:
+            return []
+        return [{
+            "event_index": 0,
+            "event_type": "run_finished",
+            "status": "failed",
+            "error": "upstream quota exceeded",
+            "finished_at": 1.0,
+        }]
+
+    def timeline_snapshot(self, run_id: str):
+        return {
+            "version": 1,
+            "revision": 1,
+            "run_id": run_id,
+            "state": {"status": "error", "error_message": "upstream quota exceeded"},
+        }
+
     async def subscribe(self, run_id: str, from_event: int):
         raise AssertionError("finished runs must not open an attach stream")
 
@@ -162,12 +181,20 @@ class _RaceFinishedRunManager:
             return []
         return [
             {
-                "type": "run_finished",
-                "run_id": run_id,
                 "event_index": 0,
+                "event_type": "run_finished",
                 "status": "completed",
+                "finished_at": 1.0,
             }
         ]
+
+    def timeline_snapshot(self, run_id: str):
+        return {
+            "version": 1,
+            "revision": 1,
+            "run_id": run_id,
+            "state": {"status": "complete"},
+        }
 
     async def subscribe(self, run_id: str, from_event: int):
         if False:
@@ -175,14 +202,23 @@ class _RaceFinishedRunManager:
 
 
 class _PatchSession:
+    def __init__(self):
+        self.snapshot = None
+
     def feed(self, payload, *, emit=True):
         if not emit:
             return None
         return {"type": "transcript_patch", "payload": payload}
 
+    def restore(self, snapshot):
+        self.snapshot = snapshot
+
+    def restored_patch(self):
+        return {"type": "transcript_patch", "payload": self.snapshot}
+
 
 class _TranscriptAssembler:
-    def patch_session(self, run_id: str):
+    def patch_session(self, _run):
         return _PatchSession()
 
 
@@ -229,7 +265,7 @@ def test_production_finished_run_events_replays_terminal_body():
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] == "req_finished_events"
     assert response.headers["content-type"].startswith("text/event-stream")
-    assert '"error": "upstream quota exceeded"' in response.text
+    assert '"error_message": "upstream quota exceeded"' in response.text
 
 
 def test_production_attach_race_finished_run_returns_terminal_body(monkeypatch):
@@ -252,6 +288,7 @@ def test_production_attach_race_finished_run_returns_terminal_body(monkeypatch):
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] == "req_finished_race"
     assert '"type": "transcript_patch"' in response.text
+    assert '"status": "complete"' in response.text
     assert response.text.strip().endswith("data: [DONE]")
 
 

@@ -8,12 +8,13 @@ import uuid
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from backend.api.routes.messages import build_stream_chunk_data
+from backend.api.routes.messages import build_run_event_data
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.chat.canonical_reader import messages_by_node
 from backend.core.config.types import Role, StreamChunk, StreamController, StreamStatus
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
+from backend.core.runs.events import canonical_run_event
 from backend.core.tools.orchestrator import ToolOrchestrator
 from backend.core.tools.security.capabilities import ToolCapability
 from backend.core.tools.security.approval import ApprovalManager
@@ -84,15 +85,19 @@ class FakeOrchestrator:
         workspace=None,
         permission_mode="default",
         run_context=None,
+        tool_ref=None,
     ):
         self.calls.append((tool_call, conversation_id, node_id))
         if emit_event:
-            result = emit_event(
-                {
-                    "event_type": "tool_approval_request",
-                    "approval": {"id": "approval-1", "status": "pending"},
-                }
-            )
+            result = emit_event(canonical_run_event("tool_approval", {
+                "ref": tool_ref,
+                "phase": "requested",
+                "approval_id": "approval-1",
+                "risk_level": "medium",
+                "reason": "test approval",
+                "suggested_actions": ["allow_once", "deny"],
+                "created_at": 1,
+            }))
             if inspect.isawaitable(result):
                 await result
         return {
@@ -128,6 +133,7 @@ class FakeProvider:
             conversation_id=stream_controller.conversation_id,
             error=None,
             tokens_used=0,
+            event_type="tool_calls_committed",
             tool_calls=[make_tool_call("filesystem__read_file", {"path": "notes.txt"})],
         )
         yield StreamChunk(
@@ -175,6 +181,7 @@ class ApprovalPersistenceProvider:
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=0,
+                event_type="tool_calls_committed",
                 tool_calls=[make_tool_call("filesystem__write_file", {"path": "notes.txt"})],
             )
         else:
@@ -283,29 +290,8 @@ class ParallelToolSnapshotProvider:
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=0,
-                event_type="tool_call_start",
-            )
-            yield StreamChunk(
-                status=StreamStatus.CONTENT,
-                content=None,
-                node_id=stream_controller.node_id,
-                conversation_id=stream_controller.conversation_id,
-                error=None,
-                tokens_used=0,
-                event_type="tool_call",
-                tool_calls=[make_indexed_tool_call(index) for index in range(1, 8)],
-                tool_call={"tool_calls": [make_indexed_tool_call(index) for index in range(1, 8)]},
-            )
-            yield StreamChunk(
-                status=StreamStatus.CONTENT,
-                content=None,
-                node_id=stream_controller.node_id,
-                conversation_id=stream_controller.conversation_id,
-                error=None,
-                tokens_used=0,
-                event_type="tool_call",
+                event_type="tool_calls_committed",
                 tool_calls=[make_indexed_tool_call(index) for index in range(1, 9)],
-                tool_call={"tool_calls": [make_indexed_tool_call(index) for index in range(1, 9)]},
             )
         else:
             yield StreamChunk(
@@ -354,6 +340,7 @@ class SequentialToolProvider:
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=0,
+                event_type="tool_calls_committed",
                 tool_calls=[make_indexed_tool_call(self.calls)],
             )
         else:
@@ -457,6 +444,7 @@ class StopAwareApprovalProvider:
             conversation_id=stream_controller.conversation_id,
             error=None,
             tokens_used=0,
+            event_type="tool_calls_committed",
             tool_calls=[make_tool_call("filesystem__read_file", {"path": "notes.txt"})],
         )
         yield StreamChunk(
@@ -490,15 +478,19 @@ class BlockingOrchestrator:
         workspace=None,
         permission_mode="default",
         run_context=None,
+        tool_ref=None,
     ):
         self.task = asyncio.current_task()
         try:
-            await emit_event(
-                {
-                    "event_type": "tool_approval_request",
-                    "approval": {"id": "approval-blocking", "status": "pending"},
-                }
-            )
+            await emit_event(canonical_run_event("tool_approval", {
+                "ref": tool_ref,
+                "phase": "requested",
+                "approval_id": "approval-blocking",
+                "risk_level": "medium",
+                "reason": "test approval",
+                "suggested_actions": ["allow_once", "deny"],
+                "created_at": 1,
+            }))
             await asyncio.Future()
         except asyncio.CancelledError:
             self.cancelled.set()
@@ -515,43 +507,31 @@ class ApprovalPersistenceOrchestrator:
         workspace=None,
         permission_mode="default",
         run_context=None,
+        tool_ref=None,
     ):
         events = [
-            {
-                "event_type": "tool_approval_request",
-                "approval": {
-                    "id": "approval-42",
-                    "status": "pending",
-                    "grant_scope": "once",
-                    "tool_name": tool_call["function"]["name"],
-                    "tool_call_id": tool_call["id"],
-                    "conversation_id": conversation_id,
-                    "node_id": node_id,
-                },
-            },
-            {
-                "event_type": "tool_approval_result",
-                "approval": {
-                    "id": "approval-42",
-                    "status": "approved",
-                    "grant_scope": "once",
-                    "tool_name": tool_call["function"]["name"],
-                    "tool_call_id": tool_call["id"],
-                    "conversation_id": conversation_id,
-                    "node_id": node_id,
-                },
-            },
-            {
-                "event_type": "tool_approval_reused",
-                "approval": {
-                    "conversation_id": conversation_id,
-                    "node_id": node_id,
-                    "tool_call_id": tool_call["id"],
-                    "tool_name": tool_call["function"]["name"],
-                    "grant_scope": "session",
-                    "reason": "Session approval grant reused.",
-                },
-            },
+            canonical_run_event("tool_approval", {
+                "ref": tool_ref,
+                "phase": "requested",
+                "approval_id": "approval-42",
+                "risk_level": "medium",
+                "reason": "test approval",
+                "suggested_actions": ["allow_once", "deny"],
+                "created_at": 1,
+            }),
+            canonical_run_event("tool_approval", {
+                "ref": tool_ref,
+                "phase": "resolved",
+                "approval_id": "approval-42",
+                "decision": "approved",
+                "scope": "once",
+            }),
+            canonical_run_event("tool_approval", {
+                "ref": tool_ref,
+                "phase": "reused",
+                "scope": "session",
+                "reason": "Session approval grant reused.",
+            }),
         ]
         for event in events:
             result = emit_event(event)
@@ -567,8 +547,8 @@ class ApprovalPersistenceOrchestrator:
         }
 
 
-def test_build_stream_chunk_data_preserves_tool_approval_request():
-    data = build_stream_chunk_data(
+def test_build_run_event_data_preserves_canonical_tool_approval():
+    data = build_run_event_data(
         StreamChunk(
             status=StreamStatus.CONTENT,
             content=None,
@@ -576,18 +556,29 @@ def test_build_stream_chunk_data_preserves_tool_approval_request():
             conversation_id="conv-1",
             error=None,
             tokens_used=0,
-            event_type="tool_approval_request",
-            tool_round=3,
-            tool_round_id="run-1:tool-round-3",
-            approval={"id": "approval-1", "status": "pending"},
+            event_type="tool_approval",
+            payload={
+                "ref": 3,
+                "phase": "requested",
+                "approval_id": "approval-1",
+                "risk_level": "medium",
+                "reason": "test approval",
+                "suggested_actions": ["allow_once", "deny"],
+                "created_at": 1,
+            },
         ),
-        conversation_id="fallback-conv",
     )
 
-    assert data["event_type"] == "tool_approval_request"
-    assert data["tool_round"] == 3
-    assert data["tool_round_id"] == "run-1:tool-round-3"
-    assert data["approval"]["id"] == "approval-1"
+    assert data == {
+        "event_type": "tool_approval",
+        "ref": 3,
+        "phase": "requested",
+        "approval_id": "approval-1",
+        "risk_level": "medium",
+        "reason": "test approval",
+        "suggested_actions": ["allow_once", "deny"],
+        "created_at": 1,
+    }
 
 
 async def _execute_tool_calls_uses_orchestrator_and_keeps_events_separate():
@@ -609,20 +600,18 @@ async def _execute_tool_calls_uses_orchestrator_and_keeps_events_separate():
         node_id="node-1",
         conversation_id="conv-1",
         emit_event=events.append,
+        tool_refs={"call-1": 0},
     )
 
     assert tool_manager.calls == []
     assert len(orchestrator.calls) == 1
-    approval_events = [
-        event for event in events
-        if event.get("event_type") == "tool_approval_request"
+    assert [event["event_type"] for event in events] == [
+        "tool_execution_started",
+        "tool_approval",
+        "tool_result",
     ]
-    assert approval_events == [
-        {
-            "event_type": "tool_approval_request",
-            "approval": {"id": "approval-1", "status": "pending"},
-        }
-    ]
+    assert events[1]["phase"] == "requested"
+    assert events[1]["approval_id"] == "approval-1"
     assert len(tool_messages) == 1
     assert tool_messages[0]["role"] == Role.TOOL
     assert tool_messages[0]["name"] == "web_search"
@@ -658,8 +647,8 @@ async def _closing_stream_cancels_pending_tool_execution(tmp_path):
     try:
         while True:
             chunk = await stream.__anext__()
-            if chunk.get("event_type") == "tool_approval_request":
-                assert chunk["approval"]["id"] == "approval-blocking"
+            if chunk.get("event_type") == "tool_approval" and chunk["payload"]["phase"] == "requested":
+                assert chunk["payload"]["approval_id"] == "approval-blocking"
                 break
 
         await stream.aclose()
@@ -695,12 +684,12 @@ async def _stream_emits_tool_approval_events_without_persisting_them_on_assistan
         chunks.append(chunk)
 
     streamed_approval_events = [
-        chunk for chunk in chunks if chunk.get("event_type", "").startswith("tool_approval_")
+        chunk for chunk in chunks if chunk.get("event_type") == "tool_approval"
     ]
-    assert [event["event_type"] for event in streamed_approval_events] == [
-        "tool_approval_request",
-        "tool_approval_result",
-        "tool_approval_reused",
+    assert [event["payload"]["phase"] for event in streamed_approval_events] == [
+        "requested",
+        "resolved",
+        "reused",
     ]
 
     saved = chat_manager.get_conversation(conversation.metadata["id"])
@@ -740,7 +729,10 @@ async def _stream_updates_metadata_updated_at_after_tool_completion(tmp_path, mo
         )
     ]
 
-    tool_event = next(chunk for chunk in chunks if chunk.get("event_type") == "tool_approval_result")
+    tool_event = next(
+        chunk for chunk in chunks
+        if chunk.get("event_type") == "tool_approval" and chunk["payload"]["phase"] == "resolved"
+    )
     saved = chat_manager.get_conversation(conversation.metadata["id"])
     assert saved is not None
     assistant_message = _assistant_messages(chat_manager, conversation.metadata["id"], tool_event["node_id"])[-1]
@@ -810,16 +802,16 @@ async def _stream_commits_parallel_tool_round_once(tmp_path):
     assert [chunk.get("event_type") for chunk in chunks].count("tool_calls_committed") == 1
     assert not any(chunk.get("event_type") == "tool_call" for chunk in chunks)
     committed = next(chunk for chunk in chunks if chunk.get("event_type") == "tool_calls_committed")
-    assert committed["tool_round"] == 1
-    assert committed["tool_round_id"].endswith(":tool-round-1")
-    assert len(committed["tool_calls"]) == 8
+    assert committed["payload"] == {"refs": list(range(8))}
+    declared = [chunk for chunk in chunks if chunk.get("event_type") == "tool_call_declared"]
+    assert len(declared) == 8
 
     tool_events = [
         chunk for chunk in chunks
-        if chunk.get("event_type") in {"tool_call_start", "tool_progress", "tool_result"}
+        if chunk.get("event_type") in {"tool_execution_started", "tool_progress", "tool_result"}
     ]
     assert tool_events
-    assert {event.get("tool_round_id") for event in tool_events} == {committed["tool_round_id"]}
+    assert {event["payload"]["ref"] for event in tool_events} == set(range(8))
 
     saved = chat_manager.get_conversation(conversation.metadata["id"])
     assert saved is not None
@@ -892,8 +884,8 @@ async def _stop_stream_cancels_pending_approval_and_stream_finishes(tmp_path):
     try:
         while True:
             chunk = await asyncio.wait_for(stream.__anext__(), timeout=1)
-            if chunk.get("event_type") == "tool_approval_request":
-                approval_id = chunk["approval"]["id"]
+            if chunk.get("event_type") == "tool_approval" and chunk["payload"]["phase"] == "requested":
+                approval_id = chunk["payload"]["approval_id"]
                 node_id = chunk["node_id"]
                 break
 

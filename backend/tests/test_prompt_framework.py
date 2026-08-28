@@ -48,6 +48,30 @@ from backend.core.runs import (
     RunStartResult,
     RunStatus,
 )
+
+
+def _subagent_metadata(agent_name="implementer", task="test"):
+    return {
+        "delegated_task": task,
+        "agent_name": agent_name,
+        "context_mode": "fresh",
+        "task_context_mode": "detached",
+        "delivery_policy": "notify",
+        "permission_mode": "default",
+    }
+
+
+def _command_metadata(**extra):
+    return {
+        "command": "echo test",
+        "cwd": ".",
+        "shell": "powershell",
+        **extra,
+    }
+
+
+def _workflow_metadata():
+    return {"script": "export default () => null", "args": {}, "budget": {}}
 from backend.core.runs.journal import RunJournal
 from backend.core.plans import PlanLedger
 from backend.core.persistence.database import SQLitePersistence
@@ -63,6 +87,7 @@ from backend.core.workflows.runtime_bridge import WorkflowRuntimeBridge
 class _TestTranscriptPatchSession:
     def __init__(self):
         self.revision = 0
+        self.snapshot = None
 
     def feed(self, payload, *, emit=True):
         if not emit:
@@ -74,6 +99,19 @@ class _TestTranscriptPatchSession:
             "type": "transcript_patch",
             "conversation_id": conversation_id,
             "node_id": node_id,
+            "revision": self.revision,
+            "operations": [],
+        }
+
+    def restore(self, snapshot):
+        self.snapshot = snapshot
+
+    def restored_patch(self):
+        self.revision += 1
+        return {
+            "type": "transcript_patch",
+            "conversation_id": self.snapshot.get("conversation_id") or "conversation-1",
+            "node_id": self.snapshot.get("node_id") or "node-1",
             "revision": self.revision,
             "operations": [],
         }
@@ -680,6 +718,7 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
                     yield {
                         "status": StreamStatus.COMPLETE,
                         "content": "",
+                        "event_type": "tool_calls_committed",
                         "tool_calls": [{
                             "id": "call-step-3",
                             "type": "function",
@@ -1586,33 +1625,18 @@ class SlashTemplateTests(unittest.TestCase):
 
 
 class StreamChunkRoutingTests(unittest.TestCase):
-    def test_child_run_started_chunk_preserves_side_run_fields(self):
-        chunk = {
-            "status": StreamStatus.CONTENT,
-            "content": "",
+    def test_start_chunk_binds_assistant_message_without_copying_stream_context(self):
+        payload = messages_route.build_run_event_data({
+            "status": StreamStatus.START,
+            "assistant_message_id": "assistant-1",
             "node_id": "node-1",
-            "target_node_id": "node-1",
-            "run_id": "run-parent",
             "conversation_id": "conversation-1",
-            "event_type": "child_run_started",
-            "child_run_id": "run-child",
-            "child_kind": RunKind.SUBAGENT.value,
-            "child_status": "running",
-            "child_summary": "检查实现",
-            "payload": {
-                "run_id": "run-child",
-                "kind": RunKind.SUBAGENT.value,
-            },
-        }
+        })
 
-        payload = messages_route.build_stream_chunk_data(chunk, "conversation-1")
-
-        self.assertEqual(payload["event_type"], "child_run_started")
-        self.assertEqual(payload["child_run_id"], "run-child")
-        self.assertEqual(payload["child_kind"], RunKind.SUBAGENT.value)
-        self.assertEqual(payload["child_status"], "running")
-        self.assertEqual(payload["child_summary"], "检查实现")
-        self.assertEqual(payload["payload"]["run_id"], "run-child")
+        self.assertEqual(payload, {
+            "event_type": "assistant_message_bound",
+            "assistant_message_id": "assistant-1",
+        })
 
     def test_chunk_preserves_permission_mode_change(self):
         chunk = {
@@ -1626,10 +1650,11 @@ class StreamChunkRoutingTests(unittest.TestCase):
             "tokens_used": 0,
         }
 
-        payload = messages_route.build_stream_chunk_data(chunk, "conversation-1")
+        payload = messages_route.build_run_event_data(chunk)
 
         self.assertEqual(payload["event_type"], "permission_mode_changed")
-        self.assertEqual(payload["tool_permission_mode"], "modify_only")
+        self.assertEqual(payload["permission_mode"], "modify_only")
+        self.assertNotIn("tool_permission_mode", payload)
 
 
 class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
@@ -1825,7 +1850,7 @@ class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
             anchor_node_id="assistant-node-1",
             created_by_run_id=parent.run_id,
             summary="reviewer: inspect",
-            metadata={"agent_name": "reviewer"},
+            metadata=_subagent_metadata("reviewer", "inspect"),
         )
         await run_manager.finish_run(parent.run_id, RunStatus.COMPLETED)
         events = await stream_task
@@ -1859,7 +1884,7 @@ class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
             created_by_run_id=parent.run_id,
             cancellation_parent_run_id=None,
             summary="reviewer: inspect",
-            metadata={"agent_name": "reviewer"},
+            metadata=_subagent_metadata("reviewer", "inspect"),
         )
 
         parent_events = [
@@ -1872,11 +1897,9 @@ class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
         ]
 
         self.assertEqual(len(child_events), 1)
-        self.assertEqual(child_events[0]["child_run"]["run_id"], child.run_id)
-        self.assertEqual(child_events[0]["child_run"]["kind"], RunKind.SUBAGENT.value)
-        self.assertEqual(child_events[0]["child_run"]["created_by_run_id"], parent.run_id)
-        self.assertIsNone(child_events[0]["child_run"].get("cancellation_parent_run_id"))
-        self.assertEqual(child_events[0]["child_run"]["metadata"]["agent_name"], "reviewer")
+        self.assertEqual(child_events[0]["child_run_id"], child.run_id)
+        self.assertEqual(child_events[0]["kind"], RunKind.SUBAGENT.value)
+        self.assertNotIn("child_run", child_events[0])
 
 class DetachedSlashStopRouteTests(unittest.TestCase):
     class FakeChatManager:
@@ -1942,6 +1965,7 @@ class DetachedSlashStopRouteTests(unittest.TestCase):
             created_by_run_id=parent.run_id,
             cancellation_parent_run_id=parent.run_id,
             summary="child agent",
+            metadata=_subagent_metadata("implementer", "child agent"),
         ))
         chat_manager = self.FakeChatManager()
         subagent_executor = self.FakeSubagentExecutor()
@@ -1972,23 +1996,35 @@ class DetachedSlashStopRouteTests(unittest.TestCase):
         foreground = asyncio.run(run_manager.create_run(
             conversation_id="conversation-1",
             kind=RunKind.COMMAND,
-            metadata={"shell_auto_backgrounded": False},
+            metadata=_command_metadata(shell_auto_backgrounded=False),
         ))
         self.assertEqual(client.post(f"/runs/{foreground.run_id}/observe").status_code, 400)
 
         running = asyncio.run(run_manager.create_run(
             conversation_id="conversation-1",
             kind=RunKind.COMMAND,
-            metadata={"shell_auto_backgrounded": True},
+            metadata=_command_metadata(shell_auto_backgrounded=True),
         ))
         self.assertEqual(client.post(f"/runs/{running.run_id}/observe").status_code, 409)
 
         finished = asyncio.run(run_manager.create_run(
             conversation_id="conversation-1",
             kind=RunKind.COMMAND,
-            metadata={"shell_auto_backgrounded": True},
+            metadata=_command_metadata(shell_auto_backgrounded=True),
         ))
-        asyncio.run(run_manager.finish_run(finished.run_id, RunStatus.COMPLETED))
+
+        async def finish_command():
+            await run_manager.append_event(finished.run_id, {
+                "event_type": "command_started",
+                "pid": 1234,
+            })
+            await run_manager.append_event(finished.run_id, {
+                "event_type": "run_result",
+                "data": {"exit_code": 0, "duration_seconds": 0.1},
+            })
+            await run_manager.finish_run(finished.run_id, RunStatus.COMPLETED)
+
+        asyncio.run(finish_command())
         response = client.post(f"/runs/{finished.run_id}/observe")
 
         self.assertEqual(response.status_code, 200)
@@ -2258,7 +2294,10 @@ class RuntimePolicyTests(unittest.TestCase):
                             created_by_run_id=kwargs.get("created_by_run_id"),
                             cancellation_parent_run_id=kwargs.get("cancellation_parent_run_id"),
                             summary=kwargs.get("delegated_task") or "",
-                            metadata={"agent_name": kwargs.get("agent_name")},
+                            metadata=_subagent_metadata(
+                                kwargs.get("agent_name"),
+                                kwargs.get("delegated_task") or "test",
+                            ),
                         )
                         return child.to_dict()
 
@@ -2290,10 +2329,10 @@ class RuntimePolicyTests(unittest.TestCase):
                     if payload.get("event_type") == "child_run_started"
                 ]
                 self.assertEqual(len(child_events), 1)
-                self.assertEqual(child_events[0]["child_run"]["run_id"], result["run_id"])
-                self.assertEqual(child_events[0]["child_run"]["kind"], RunKind.SUBAGENT.value)
-                self.assertEqual(child_events[0]["child_run"]["created_by_run_id"], parent.run_id)
-                self.assertIsNone(child_events[0]["child_run"].get("cancellation_parent_run_id"))
+                self.assertEqual(child_events[0]["child_run_id"], result["run_id"])
+                self.assertEqual(child_events[0]["kind"], RunKind.SUBAGENT.value)
+                self.assertNotIn("created_by_run_id", child_events[0])
+                self.assertNotIn("cancellation_parent_run_id", child_events[0])
 
         asyncio.run(run_case())
 
@@ -2324,7 +2363,10 @@ class RuntimePolicyTests(unittest.TestCase):
                         anchor_node_id=kwargs.get("parent_node_id"),
                         created_by_run_id=kwargs.get("created_by_run_id"),
                         summary=kwargs.get("delegated_task") or "",
-                        metadata={"agent_name": kwargs.get("agent_name")},
+                        metadata=_subagent_metadata(
+                            kwargs.get("agent_name"),
+                            kwargs.get("delegated_task") or "test",
+                        ),
                         task_binding=kwargs.get("task_binding"),
                     )
                     return run.to_dict()
@@ -2353,7 +2395,7 @@ class RuntimePolicyTests(unittest.TestCase):
                 task_revision=task.revision,
             )
 
-            self.assertEqual(result["step"], 1)
+            self.assertEqual(set(result), {"run_id"})
             self.assertNotIn("task_id", result)
             self.assertNotIn("task_step_id", result)
             active = await task_service.get_active_task("conversation-1")
@@ -2394,6 +2436,7 @@ class RuntimePolicyTests(unittest.TestCase):
                 kind=RunKind.SUBAGENT,
                 anchor_node_id="node-1",
                 summary="reviewer: inspect",
+                metadata=_subagent_metadata("reviewer", "inspect"),
             )
             task = executor.producer_registry.create(
                 run.run_id,
@@ -2425,6 +2468,7 @@ class RuntimePolicyTests(unittest.TestCase):
                 kind=RunKind.SUBAGENT,
                 anchor_node_id="node-1",
                 summary="reviewer: inspect",
+                metadata=_subagent_metadata("reviewer", "inspect"),
             )
 
             class FakeSubagentExecutor:
@@ -2459,6 +2503,7 @@ class RuntimePolicyTests(unittest.TestCase):
                 kind=RunKind.WORKFLOW_STEP,
                 anchor_node_id="node-1",
                 summary="workflow step",
+                metadata=_subagent_metadata("workflow-worker", "workflow step"),
             )
 
             class FakeSubagentExecutor:
@@ -2593,6 +2638,7 @@ class WorkflowRuntimeBridgeTests(unittest.IsolatedAsyncioTestCase):
             kind=RunKind.WORKFLOW,
             anchor_node_id="node-1",
             summary="workflow",
+            metadata=_workflow_metadata(),
         )
         child = await run_manager.create_run(
             conversation_id="conversation-1",
@@ -2601,6 +2647,7 @@ class WorkflowRuntimeBridgeTests(unittest.IsolatedAsyncioTestCase):
             created_by_run_id=workflow.run_id,
             cancellation_parent_run_id=workflow.run_id,
             summary="child",
+            metadata=_subagent_metadata("workflow-worker", "child"),
         )
 
         class FakeSubagentExecutor:

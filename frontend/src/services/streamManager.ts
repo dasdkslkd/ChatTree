@@ -2,7 +2,7 @@ import type {
   SendMessageRequest,
 } from '../types/message';
 import type { TranscriptItem, TranscriptPatch } from '../types/transcript';
-import type { RunRecord, RunStreamEvent } from '../types/run';
+import type { RunRecord, RunStreamEvent, RunTimelineProjection } from '../types/run';
 import { messageApi } from '../api/message';
 import { runsApi, type RunStartResponse } from '../api/runs';
 import { ChatTreeApiError } from '../api/errors';
@@ -26,8 +26,7 @@ export interface StreamState {
   cancellationParentRunId: string | null;
   summary: string;
   metadata: Record<string, unknown>;
-  workflowEvents: WorkflowEventState[];
-  command: CommandRunState;
+  timeline: RunTimelineProjection | null;
   tokensUsed: number;
   errorMessage: string | null;
   abortController: AbortController | null;
@@ -35,43 +34,6 @@ export interface StreamState {
   toolPermissionMode: string | null;
   taskContextMode: 'attached' | 'detached' | null;
   createdAt: number;
-}
-
-export interface CommandRunState {
-  stdout: string;
-  stderr: string;
-  events: CommandEventState[];
-  exitCode: number | null;
-  durationSeconds: number | null;
-  status: string | null;
-  pid: number | null;
-  command: string | null;
-  cwd: string | null;
-}
-
-export interface CommandEventState {
-  eventIndex: number;
-  eventType: string;
-  channel: string | null;
-  content: string | null;
-  exitCode: number | null;
-  durationSeconds: number | null;
-  status: string | null;
-  pid: number | null;
-  command: string | null;
-  cwd: string | null;
-  error: string | null;
-}
-
-export interface WorkflowEventState {
-  eventIndex: number;
-  eventType: string;
-  phase: string | null;
-  childRunId: string | null;
-  childKind: string | null;
-  status: string | null;
-  content: string | null;
-  payload: unknown;
 }
 
 type StatusListener = (conversationId: string) => void;
@@ -99,20 +61,6 @@ function mapRunStatus(status: unknown): 'streaming' | 'waiting_approval' | 'stop
   if (status === 'error' || status === 'failed') return 'error';
   if (status === 'stopped' || status === 'cancelled' || status === 'interrupted') return 'stopped';
   return null;
-}
-
-function createCommandState(): CommandRunState {
-  return {
-    stdout: '',
-    stderr: '',
-    events: [],
-    exitCode: null,
-    durationSeconds: null,
-    status: null,
-    pid: null,
-    command: null,
-    cwd: null,
-  };
 }
 
 function getRequestRunKind(request: SendMessageRequest): string {
@@ -398,8 +346,7 @@ export class StreamManager {
       cancellationParentRunId: null,
       summary: '',
       metadata: {},
-      workflowEvents: [],
-      command: createCommandState(),
+      timeline: null,
       tokensUsed: 0,
       errorMessage: null,
       abortController: controller,
@@ -435,6 +382,10 @@ export class StreamManager {
     const errorMessage = mappedStatus === 'error' && typeof metadata.error === 'string'
       ? metadata.error
       : base.errorMessage;
+    const timeline = run.timeline ?? base.timeline;
+    const timelineContent = typeof timeline?.run_result?.content === 'string'
+      ? timeline.run_result.content
+      : base.content;
     if (
       existing
       && existing.status === mappedStatus
@@ -448,6 +399,8 @@ export class StreamManager {
       && existing.toolPermissionMode === toolPermissionMode
       && existing.createdAt === normalizedCreatedAt
       && existing.errorMessage === errorMessage
+      && existing.content === timelineContent
+      && JSON.stringify(existing.timeline) === JSON.stringify(timeline)
       && JSON.stringify(existing.metadata) === JSON.stringify(metadata)
     ) return;
     const next: StreamState = {
@@ -463,6 +416,8 @@ export class StreamManager {
       cancellationParentRunId: run.cancellation_parent_run_id ?? null,
       summary: run.summary ?? base.summary,
       metadata,
+      timeline,
+      content: timelineContent,
       toolPermissionMode,
       createdAt: normalizedCreatedAt,
       errorMessage,

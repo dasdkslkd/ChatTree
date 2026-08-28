@@ -182,8 +182,8 @@ def test_chat_completions_fails_fast_after_output():
         ):
             if chunk["status"] == StreamStatus.ERROR:
                 error_chunks.append(chunk)
-            elif chunk["status"] == StreamStatus.CONTENT and chunk.get("content"):
-                collected.append(chunk["content"])
+            elif chunk.get("event_type") == "content_delta" and chunk.get("text"):
+                collected.append(chunk["text"])
 
     asyncio.run(run())
 
@@ -294,8 +294,8 @@ def test_responses_api_retries_with_previous_response_id():
         ):
             if chunk["status"] == StreamStatus.ERROR:
                 error_chunks.append(chunk)
-            elif chunk["status"] == StreamStatus.CONTENT and chunk.get("content"):
-                collected.append(chunk["content"])
+            elif chunk.get("event_type") == "content_delta" and chunk.get("text"):
+                collected.append(chunk["text"])
 
     asyncio.run(run())
 
@@ -351,8 +351,8 @@ def test_responses_api_without_created_event_still_retries():
         ):
             if chunk["status"] == StreamStatus.ERROR:
                 error_chunks.append(chunk)
-            elif chunk["status"] == StreamStatus.CONTENT and chunk.get("content"):
-                collected.append(chunk["content"])
+            elif chunk.get("event_type") == "content_delta" and chunk.get("text"):
+                collected.append(chunk["text"])
 
     asyncio.run(run())
 
@@ -393,7 +393,9 @@ def test_auto_continue_triggers_on_recoverable_stream_error(failure):
 
     CHUNK_ACTIVE = StreamChunk(
         status=StreamStatus.CONTENT,
-        content="hi",
+        content=None,
+        event_type="content_delta",
+        text="hi",
         node_id="node-target",
         conversation_id="conv-1",
         error=None,
@@ -419,7 +421,9 @@ def test_auto_continue_triggers_on_recoverable_stream_error(failure):
                     # auto-continue 调用：正常完成
                     yield StreamChunk(
                         status=StreamStatus.CONTENT,
-                        content=" continued",
+                        content=None,
+                        event_type="content_delta",
+                        text=" continued",
                         node_id="node-target",
                         conversation_id="conv-1",
                         error=None,
@@ -563,7 +567,9 @@ def test_auto_continue_triggers_on_error_chunk_with_retryable_metadata():
                 if idx == 0:
                     yield StreamChunk(
                         status=StreamStatus.CONTENT,
-                        content="hi",
+                        content=None,
+                        event_type="content_delta",
+                        text="hi",
                         node_id="node-target",
                         conversation_id="conv-1",
                         error=None,

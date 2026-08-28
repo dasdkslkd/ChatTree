@@ -9,39 +9,34 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterable, Optional
 from backend.core.perf import get_profiler
 
 from .idempotency import RunIdempotencyConflictError
+from .events import (
+    RunEventSequence,
+    canonical_journal_context,
+    canonical_journal_header,
+    canonical_run_event,
+    encode_event_row,
+    indexed_run_event,
+)
 from .journal import RunJournal
-from .public import public_run_dict, public_run_event
+from .public import public_run_dict
 from .repository import MemoryRunRepository, RunRepository
 from .timeline import (
+    RunTimelineReducer,
     build_terminal_snapshot,
     is_empty_timeline_delta,
-    select_terminal_result,
+    terminal_run_result,
     validate_terminal_timeline_snapshot,
 )
-from .types import FINISHED_RUN_STATUSES, RunKind, RunRecord, RunStatus
+from .types import (
+    FINISHED_RUN_STATUSES,
+    RunKind,
+    RunRecord,
+    RunStatus,
+    TerminalRunResult,
+)
 
 
 logger = logging.getLogger(__name__)
-
-
-def _terminal_journal_payload(
-    run_id: str,
-    events: list[dict[str, Any]],
-) -> dict[str, Any] | None:
-    indexes = [int(event.get("event_index", -1)) for event in events]
-    if indexes != list(range(len(events))):
-        raise ValueError(f"run journal indexes are not contiguous for run {run_id}")
-    terminal_positions = [
-        index
-        for index, event in enumerate(events)
-        if isinstance(event.get("payload"), dict)
-        and event["payload"].get("type") == "run_finished"
-    ]
-    if terminal_positions and terminal_positions != [len(events) - 1]:
-        raise ValueError(f"run journal terminal event is not last for run {run_id}")
-    if not terminal_positions:
-        return None
-    return events[-1]["payload"]
 
 
 class RunNotFoundError(Exception):
@@ -69,6 +64,7 @@ class RunManager:
         self.task_service: Any = None
         self._runs: Dict[str, RunRecord] = {}
         self._events: Dict[str, list[Dict[str, Any]]] = {}
+        self._event_sequences: Dict[str, RunEventSequence] = {}
         self._subscribers: Dict[str, set[asyncio.Event]] = {}
         self._writers_by_node: Dict[str, str] = {}
         self._stop_events: Dict[str, asyncio.Event] = {}
@@ -96,6 +92,7 @@ class RunManager:
     ) -> RunRecord:
         profiler = get_profiler()
         run_kind = kind if isinstance(kind, RunKind) else RunKind(str(kind))
+        canonical_journal_context(run_kind, metadata)
         run_id: str | None = None
         try:
             with profiler.span(
@@ -132,6 +129,11 @@ class RunManager:
                         )
                     run_id = str(stored_run["run_id"])
                     record = self._hydrate_record(stored_run)
+                    self.journal.create_journal(
+                        conversation_id,
+                        run_id,
+                        canonical_journal_header(record.to_dict()),
+                    )
 
             if task_binding is not None and not self.repository.manages_task_bindings:
                 task_service = getattr(self, "task_service", None)
@@ -143,20 +145,6 @@ class RunManager:
                 except Exception:
                     await self._discard_cached_run(run_id)
                     raise
-            await self.append_event(run_id, {
-                "type": "run_started",
-                "run_id": run_id,
-                "conversation_id": conversation_id,
-                "kind": record.kind.value,
-                "status": record.status.value,
-                "anchor_node_id": anchor_node_id,
-                "target_node_id": target_node_id,
-                "created_by_run_id": created_by_run_id,
-                "cancellation_parent_run_id": cancellation_parent_run_id,
-                "summary": summary,
-                "metadata": record.metadata,
-                "created_at": record.created_at,
-            })
             if created_by_run_id:
                 await self._append_child_started_event(created_by_run_id, record)
             return deepcopy(record)
@@ -202,6 +190,7 @@ class RunManager:
     def _forget_cached_run_locked(self, run_id: str) -> None:
         self._runs.pop(run_id, None)
         self._events.pop(run_id, None)
+        self._event_sequences.pop(run_id, None)
         for signal in self._subscribers.pop(run_id, set()):
             signal.set()
         self._stop_events.pop(run_id, None)
@@ -266,6 +255,7 @@ class RunManager:
         if not isinstance(request_fingerprint, str) or not request_fingerprint:
             raise ValueError("request fingerprint is required")
         run_kind = kind if isinstance(kind, RunKind) else RunKind(str(kind))
+        canonical_journal_context(run_kind, metadata)
         run_id: str | None = None
         created = False
         try:
@@ -308,6 +298,11 @@ class RunManager:
                 if not created:
                     self._ensure_events_loaded_locked(run_id)
                     return deepcopy(record), False
+                self.journal.create_journal(
+                    conversation_id,
+                    run_id,
+                    canonical_journal_header(record.to_dict()),
+                )
 
             if task_binding is not None and not self.repository.manages_task_bindings:
                 task_service = getattr(self, "task_service", None)
@@ -320,20 +315,6 @@ class RunManager:
                     await self._discard_cached_run(run_id)
                     raise
 
-            await self.append_event(run_id, {
-                "type": "run_started",
-                "run_id": run_id,
-                "conversation_id": conversation_id,
-                "kind": record.kind.value,
-                "status": record.status.value,
-                "anchor_node_id": anchor_node_id,
-                "target_node_id": target_node_id,
-                "created_by_run_id": created_by_run_id,
-                "cancellation_parent_run_id": cancellation_parent_run_id,
-                "summary": summary,
-                "metadata": record.metadata,
-                "created_at": record.created_at,
-            })
             if created_by_run_id:
                 await self._append_child_started_event(created_by_run_id, record)
             return deepcopy(record), True
@@ -349,6 +330,9 @@ class RunManager:
 
     async def _discard_cached_run(self, run_id: str) -> None:
         async with self._lock:
+            record = self._runs.get(run_id)
+            if record is not None:
+                self.journal.delete_journal(record.conversation_id, run_id)
             self._forget_cached_run_locked(run_id)
             delete_run = getattr(self.repository, "delete_run", None)
             if delete_run is not None:
@@ -374,11 +358,14 @@ class RunManager:
         except Exception:
             await self._finish_unhydrated_creation(run_id, reason)
             return
-        await self.finish_run(
-            run_id,
-            RunStatus.INTERRUPTED,
-            reason,
-        )
+        try:
+            await self.finish_run(
+                run_id,
+                RunStatus.INTERRUPTED,
+                reason,
+            )
+        except Exception:
+            await self._finish_unhydrated_creation(run_id, reason)
 
     async def _finish_unhydrated_creation(
         self,
@@ -392,13 +379,11 @@ class RunManager:
             str(stored["conversation_id"]),
             run_id,
         )
-        terminal_result = select_terminal_result(str(stored["kind"]), live_events)
         timeline_snapshot, terminal_event = build_terminal_snapshot(
             stored,
             live_events,
             RunStatus.INTERRUPTED.value,
             reason,
-            terminal_result=terminal_result,
         )
         persisted = self.repository.finish_run(
             run_id,
@@ -465,11 +450,20 @@ class RunManager:
             or RunStatus(str(parent["status"])) in FINISHED_RUN_STATUSES
         ):
             return
-        await self.append_event(created_by_run_id, {
-            "type": "child_run_started",
-            "event_type": "child_run_started",
-            "child_run": child.to_dict(),
-        })
+        payload: Dict[str, Any] = {
+            "child_run_id": child.run_id,
+            "kind": child.kind.value,
+            "summary": child.summary,
+            "created_at": child.created_at,
+        }
+        if child.anchor_node_id:
+            payload["anchor_node_id"] = child.anchor_node_id
+        if child.target_node_id:
+            payload["target_node_id"] = child.target_node_id
+        await self.append_event(
+            created_by_run_id,
+            canonical_run_event("child_run_started", payload),
+        )
 
     async def bind_anchor_node(self, run_id: str, anchor_node_id: str) -> RunRecord:
         async with self._lock:
@@ -480,11 +474,12 @@ class RunManager:
             record.anchor_node_id = anchor_node_id
             record.updated_at = float((persisted or {}).get("updated_at") or time())
             snapshot = deepcopy(record)
-        await self.append_event(run_id, {
-            "type": "run_anchor_bound",
-            "run_id": run_id,
-            "anchor_node_id": anchor_node_id,
-        })
+        await self.append_event(
+            run_id,
+            canonical_run_event("run_anchor_bound", {
+                "anchor_node_id": anchor_node_id,
+            }),
+        )
         return snapshot
 
     async def bind_target_node(self, run_id: str, target_node_id: str) -> RunRecord:
@@ -508,11 +503,12 @@ class RunManager:
             record.target_node_id = target_node_id
             record.updated_at = float((persisted or {}).get("updated_at") or time())
             snapshot = deepcopy(record)
-        await self.append_event(run_id, {
-            "type": "run_target_bound",
-            "run_id": run_id,
-            "target_node_id": target_node_id,
-        })
+        await self.append_event(
+            run_id,
+            canonical_run_event("run_target_bound", {
+                "target_node_id": target_node_id,
+            }),
+        )
         return snapshot
 
     async def update_cancellation_parent(
@@ -531,11 +527,12 @@ class RunManager:
             record.cancellation_parent_run_id = cancellation_parent_run_id
             record.updated_at = float((persisted or {}).get("updated_at") or time())
             snapshot = deepcopy(record)
-        await self.append_event(run_id, {
-            "type": "run_cancellation_parent_updated",
-            "run_id": run_id,
-            "cancellation_parent_run_id": cancellation_parent_run_id,
-        })
+        await self.append_event(
+            run_id,
+            canonical_run_event("run_cancellation_parent_updated", {
+                "parent_run_id": cancellation_parent_run_id,
+            }),
+        )
         return snapshot
 
     async def append_event(
@@ -561,28 +558,33 @@ class RunManager:
             or run_id in self._terminal_journal_indexes
         ):
             raise RuntimeError(f"run {run_id} no longer accepts stream events")
+        sequence = deepcopy(self._event_sequences.get(run_id))
+        if sequence is None:
+            sequence = RunEventSequence(kind=record.kind.value)
+            for current in self._events.get(run_id, []):
+                sequence.append(encode_event_row(current["payload"]))
+        if sequence.next_index != record.event_count:
+            raise RuntimeError(f"run {run_id} event sequence is not loaded")
+
         returned_payloads: list[Dict[str, Any]] = []
         journal_events: list[Dict[str, Any]] = []
-        for item in payloads:
-            event_index = record.event_count
-            payload = dict(item)
-            payload.setdefault("run_id", run_id)
-            payload.setdefault("conversation_id", record.conversation_id)
-            payload.setdefault("kind", record.kind.value)
-            payload.setdefault("target_node_id", record.target_node_id)
-            payload["event_index"] = event_index
-            payload = public_run_event(payload)
+        created_at = time()
+        for offset, item in enumerate(payloads):
+            event_index = record.event_count + offset
+            payload = indexed_run_event(event_index, item)
+            sequence.append(encode_event_row(payload))
             event = {
                 "run_id": run_id,
                 "event_index": event_index,
                 "payload": payload,
-                "created_at": time(),
+                "created_at": created_at,
             }
-            record.event_count = event_index + 1
-            record.updated_at = event["created_at"]
-            self._events.setdefault(run_id, []).append(event)
             returned_payloads.append(payload)
             journal_events.append(event)
+        record.event_count += len(journal_events)
+        record.updated_at = created_at
+        self._events.setdefault(run_id, []).extend(journal_events)
+        self._event_sequences[run_id] = sequence
         return returned_payloads, journal_events
 
     def _write_journal_events_locked(
@@ -594,7 +596,7 @@ class RunManager:
             self.journal.append_event(
                 record.conversation_id,
                 record.run_id,
-                event,
+                event["payload"],
             )
 
     async def append_events(self, run_id: str, payloads: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
@@ -612,7 +614,7 @@ class RunManager:
             run_id=run_id,
             batch_size=len(payloads),
             status=payloads[-1].get("status"),
-            event_type=payloads[-1].get("event_type") or payloads[-1].get("type"),
+            event_type=payloads[-1].get("event_type"),
         ):
             async with self._lock:
                 record = self._require_run_locked(run_id)
@@ -660,7 +662,7 @@ class RunManager:
                         payload = None
             if payload is not None:
                 replayed += 1
-                yield public_run_event(payload)
+                yield payload
                 continue
             if signal is not None:
                 waited += 1
@@ -679,46 +681,11 @@ class RunManager:
         self,
         run_id: str,
         *,
-        result_event_types: Iterable[str],
-        error_event_types: Iterable[str] = (),
         timeout: Optional[float] = None,
-    ) -> Dict[str, Any]:
-        result_types = {str(item) for item in result_event_types}
-        error_types = {str(item) for item in error_event_types}
-
-        async def wait() -> Dict[str, Any]:
-            result_payload: Optional[Dict[str, Any]] = None
-            error_payload: Optional[Dict[str, Any]] = None
-            final_payload: Optional[Dict[str, Any]] = None
+    ) -> TerminalRunResult:
+        async def wait() -> TerminalRunResult:
             next_index = 0
-            while final_payload is None:
-                for payload in self.read_events(run_id, next_index):
-                    event_index = payload.get("event_index")
-                    if isinstance(event_index, int):
-                        next_index = max(next_index, event_index + 1)
-                    else:
-                        next_index += 1
-                    event_type = str(payload.get("event_type") or "")
-                    if event_type in result_types:
-                        result_payload = payload
-                    elif event_type in error_types:
-                        error_payload = payload
-                    if payload.get("type") == "run_finished":
-                        terminal_result = payload.get("terminal_result")
-                        if isinstance(terminal_result, dict):
-                            terminal_type = str(
-                                terminal_result.get("event_type")
-                                or terminal_result.get("type")
-                                or ""
-                            )
-                            if terminal_type in result_types:
-                                result_payload = terminal_result
-                            elif terminal_type in error_types:
-                                error_payload = terminal_result
-                        final_payload = payload
-                        break
-                if final_payload is not None:
-                    break
+            while True:
                 run = self.get_run(run_id)
                 if not run:
                     raise RunNotFoundError(run_id)
@@ -730,51 +697,12 @@ class RunManager:
                         next_index = max(next_index, event_index + 1)
                     else:
                         next_index += 1
-                    event_type = str(payload.get("event_type") or "")
-                    if event_type in result_types:
-                        result_payload = payload
-                    elif event_type in error_types:
-                        error_payload = payload
-                    if payload.get("type") == "run_finished":
-                        terminal_result = payload.get("terminal_result")
-                        if isinstance(terminal_result, dict):
-                            terminal_type = str(
-                                terminal_result.get("event_type")
-                                or terminal_result.get("type")
-                                or ""
-                            )
-                            if terminal_type in result_types:
-                                result_payload = terminal_result
-                            elif terminal_type in error_types:
-                                error_payload = terminal_result
-                        final_payload = payload
+                    if payload.get("event_type") == "run_finished":
                         break
 
             run = self.get_run(run_id) or {}
-            status = (
-                (final_payload or {}).get("status")
-                or run.get("status")
-                or RunStatus.COMPLETED.value
-            )
-            selected = error_payload or result_payload or final_payload or {}
-            message_type = "terminal"
-            if error_payload is not None:
-                message_type = "error"
-            elif result_payload is not None:
-                message_type = "result"
-            return {
-                "run_id": run_id,
-                "conversation_id": run.get("conversation_id"),
-                "kind": run.get("kind"),
-                "status": status,
-                "message_type": message_type,
-                "content": selected.get("content") or "",
-                "result": selected.get("result"),
-                "error": selected.get("error"),
-                "event_type": selected.get("event_type") or selected.get("type"),
-                "event": deepcopy(selected),
-                "finished_at": run.get("finished_at") or (final_payload or {}).get("finished_at"),
-            }
+            snapshot = self.repository.get_timeline_snapshot(run_id) or {}
+            return terminal_run_result(run, snapshot)
 
         if timeout is not None:
             return await asyncio.wait_for(wait(), timeout=timeout)
@@ -803,16 +731,11 @@ class RunManager:
                 if record.status in FINISHED_RUN_STATUSES:
                     return deepcopy(record)
                 live_events = list(self._events.get(run_id) or [])
-                terminal_result = select_terminal_result(
-                    record.kind.value,
-                    live_events,
-                )
                 timeline_snapshot, terminal_payload = build_terminal_snapshot(
                     record.to_dict(),
-                    live_events,
+                    [event["payload"] for event in live_events],
                     run_status.value,
                     error,
-                    terminal_result=terminal_result,
                 )
                 terminal_index = int(timeline_snapshot["revision"]) - 1
                 terminal_finished_at = time()
@@ -825,16 +748,10 @@ class RunManager:
                         existing_terminal.get("finished_at") or terminal_finished_at
                     )
                 terminal_payload["finished_at"] = terminal_finished_at
-                terminal_journal_event = {
-                    "run_id": run_id,
-                    "event_index": terminal_index,
-                    "payload": public_run_event(terminal_payload),
-                    "created_at": terminal_finished_at,
-                }
                 self.journal.append_terminal_event(
                     record.conversation_id,
                     run_id,
-                    terminal_journal_event,
+                    terminal_payload,
                 )
                 self._terminal_journal_indexes[run_id] = terminal_index
 
@@ -881,7 +798,7 @@ class RunManager:
                 persisted_event = persisted_events[0]
                 if (
                     int(persisted_event["event_index"]) != terminal_index
-                    or str(persisted_event["payload"].get("type") or "") != "run_finished"
+                    or str(persisted_event["payload"].get("event_type") or "") != "run_finished"
                 ):
                     raise RuntimeError(f"repository terminal event is invalid for run {run_id}")
 
@@ -931,6 +848,9 @@ class RunManager:
                 or run_id in self._terminal_journal_indexes
             ):
                 return False
+            if record.status == RunStatus.STOPPING:
+                self._stop_events.setdefault(run_id, asyncio.Event()).set()
+                return True
             previous_status = record.status
             record.status = RunStatus.STOPPING
             record.updated_at = time()
@@ -949,7 +869,7 @@ class RunManager:
             )
             _payloads, journal_events = self._append_events_locked(
                 record,
-                [{"type": "run_stop_requested", "status": "stopping"}],
+                [canonical_run_event("run_stop_requested", {})],
             )
             self._write_journal_events_locked(record, journal_events)
             signals = self._run_subscriber_signals_locked(run_id)
@@ -972,11 +892,9 @@ class RunManager:
             record.updated_at = float(persisted.get("updated_at") or time())
             _payloads, journal_events = self._append_events_locked(
                 record,
-                [{
-                    "type": "run_status_changed",
-                    "run_id": run_id,
+                [canonical_run_event("run_status_changed", {
                     "status": run_status.value,
-                }],
+                })],
             )
             self._write_journal_events_locked(record, journal_events)
             snapshot = deepcopy(record)
@@ -991,22 +909,7 @@ class RunManager:
             persisted = self.repository.merge_metadata(run_id, metadata)
             record.metadata = dict(persisted.get("metadata") or {})
             record.updated_at = float(persisted.get("updated_at") or time())
-            if record.status in FINISHED_RUN_STATUSES:
-                return deepcopy(record)
-            _payloads, journal_events = self._append_events_locked(
-                record,
-                [{
-                    "type": "run_metadata_updated",
-                    "run_id": run_id,
-                    "metadata": dict(metadata or {}),
-                }],
-            )
-            self._write_journal_events_locked(record, journal_events)
-            snapshot = deepcopy(record)
-            signals = self._run_subscriber_signals_locked(run_id)
-        for signal in signals:
-            signal.set()
-        return snapshot
+            return deepcopy(record)
     async def mark_observed(
         self,
         run_id: str,
@@ -1107,7 +1010,7 @@ class RunManager:
         cached = list(self._events.get(run_id, []))
         if record is not None:
             if len(cached) >= record.event_count:
-                return [public_run_event(event["payload"]) for event in cached[start:]]
+                return [deepcopy(event["payload"]) for event in cached[start:]]
             stored = {
                 int(event["event_index"]): {
                     "run_id": event["run_id"],
@@ -1120,13 +1023,41 @@ class RunManager:
             for event in cached:
                 stored[int(event["event_index"])] = event
             merged = [stored[index] for index in sorted(stored) if index >= start]
-            return [public_run_event(event["payload"]) for event in merged]
+            return [deepcopy(event["payload"]) for event in merged]
         if not self.get_run(run_id):
             raise RunNotFoundError(run_id)
         return [
-            public_run_event(event["payload"])
+            deepcopy(event["payload"])
             for event in self.repository.read_events(run_id, start)
         ]
+
+    def timeline_snapshot(self, run_id: str) -> Dict[str, Any]:
+        run = self.get_run(run_id)
+        if run is None:
+            raise RunNotFoundError(run_id)
+        if RunStatus(str(run["status"])) in FINISHED_RUN_STATUSES:
+            snapshot = self.repository.get_timeline_snapshot(run_id)
+            if snapshot is None:
+                raise RuntimeError(f"finished run {run_id} is missing its timeline snapshot")
+            validate_terminal_timeline_snapshot(run, snapshot)
+            return deepcopy(snapshot)
+
+        events = self.read_events(run_id, 0)
+        reducer = RunTimelineReducer(
+            run_id,
+            conversation_id=run.get("conversation_id"),
+            node_id=run.get("target_node_id") or run.get("anchor_node_id"),
+            run_kind=run.get("kind"),
+            assistant_message_id=f"run-answer:{run_id}",
+        )
+        for event in events:
+            reducer.apply(event)
+        revision = (
+            max(int(event.get("event_index", -1)) for event in events) + 1
+            if events
+            else 0
+        )
+        return reducer.export(revision)
 
     def _require_run_locked(self, run_id: str) -> RunRecord:
         record = self._runs.get(run_id) or self._hydrate_run_locked(run_id)
@@ -1175,7 +1106,12 @@ class RunManager:
                     raise ValueError(f"run journal kind owner mismatch for {run_id}")
                 if final_target != (str(stored.get("target_node_id") or "") or None):
                     raise ValueError(f"run journal target owner mismatch for {run_id}")
-                tail_payload = _terminal_journal_payload(run_id, events)
+                tail_payload = (
+                    events[-1]["payload"]
+                    if events
+                    and events[-1]["payload"].get("event_type") == "run_finished"
+                    else None
+                )
                 if stored.get("status") in FINISHED_RUN_STATUSES:
                     if tail_payload is None:
                         raise ValueError(
@@ -1198,21 +1134,13 @@ class RunManager:
                         len(sql_events) != 1
                         or int(sql_events[0].get("event_index", -1))
                         != revision - 1
-                        or sql_events[0]["payload"].get("type") != "run_finished"
+                        or sql_events[0]["payload"].get("event_type") != "run_finished"
                     ):
                         raise ValueError(
                             f"finished run {run_id} SQL terminal event mismatch"
                         )
                     sql_terminal = sql_events[0]["payload"]
-                    if journal.canonical_event(
-                        revision - 1,
-                        sql_terminal,
-                        final_target,
-                    ) != journal.canonical_event(
-                        revision - 1,
-                        tail_payload,
-                        final_target,
-                    ):
+                    if encode_event_row(sql_terminal) != encode_event_row(tail_payload):
                         raise ValueError(
                             f"finished run {run_id} terminal payload mismatch"
                         )
@@ -1227,53 +1155,34 @@ class RunManager:
                 interrupted_on_startup = tail_payload is None
                 if interrupted_on_startup:
                     terminal_index = len(events)
-                    terminal_result = select_terminal_result(
-                        str(stored.get("kind") or ""),
-                        events,
-                    )
-                    terminal_payload: dict[str, Any] = {
-                        "type": "run_finished",
-                        "run_id": run_id,
-                        "conversation_id": conversation_id,
-                        "kind": stored.get("kind"),
-                        "target_node_id": stored.get("target_node_id"),
+                    terminal_payload = indexed_run_event(terminal_index, canonical_run_event(
+                        "run_finished",
+                        {
                         "status": RunStatus.INTERRUPTED.value,
                         "error": "interrupted on startup",
                         "finished_at": time(),
-                        "event_index": terminal_index,
-                    }
-                    if terminal_result is not None:
-                        terminal_payload["terminal_result"] = terminal_result
+                        },
+                    ))
                     journal.append_terminal_event(
                         conversation_id,
                         run_id,
-                        {
-                            "event_index": terminal_index,
-                            "payload": terminal_payload,
-                        },
+                        terminal_payload,
                     )
                     tail_payload = terminal_payload
                 terminal_index = len(events)
-                if events and events[-1]["payload"].get("type") == "run_finished":
+                if events and events[-1]["payload"].get("event_type") == "run_finished":
                     terminal_index -= 1
                     process_events = events[:-1]
                 else:
                     process_events = events
-                terminal_result = tail_payload.get("terminal_result")
-                if not isinstance(terminal_result, dict):
-                    terminal_result = select_terminal_result(
-                        str(stored.get("kind") or ""),
-                        process_events,
-                    )
                 terminal_status = str(
                     tail_payload.get("status") or RunStatus.INTERRUPTED.value
                 )
                 timeline_snapshot, terminal_event = build_terminal_snapshot(
                     {**stored, "event_count": terminal_index},
-                    process_events,
+                    [event["payload"] for event in process_events],
                     terminal_status,
                     str(tail_payload.get("error") or "") or None,
-                    terminal_result=terminal_result,
                 )
                 repository.finish_run(
                     run_id,

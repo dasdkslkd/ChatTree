@@ -195,8 +195,12 @@ export interface RunDraftLike {
   status: string;
   pendingUserMessage?: string | null;
   content?: string | null;
-  workflowEvents?: unknown[] | null;
-  command?: { stdout?: string | null; stderr?: string | null; events?: unknown[] | null } | null;
+  timeline?: {
+    command_output?: { stdout?: string | null; stderr?: string | null } | null;
+    workflow_phases?: unknown[] | null;
+    workflow_logs?: unknown[] | null;
+    run_result?: unknown;
+  } | null;
   metadata?: Record<string, unknown> | null;
 }
 
@@ -211,9 +215,10 @@ export function shouldRenderRunDraft(run: RunDraftLike): boolean {
   if (run.pendingUserMessage) return true;
   if (run.status === 'error' || run.status === 'stopped' || run.status === 'stopping') return true;
   if (run.content) return true;
-  if (Array.isArray(run.workflowEvents) && run.workflowEvents.length > 0) return true;
-  if (run.command?.stdout || run.command?.stderr) return true;
-  if (Array.isArray(run.command?.events) && run.command.events.length > 0) return true;
+  if (Array.isArray(run.timeline?.workflow_phases) && run.timeline.workflow_phases.length > 0) return true;
+  if (Array.isArray(run.timeline?.workflow_logs) && run.timeline.workflow_logs.length > 0) return true;
+  if (run.timeline?.run_result) return true;
+  if (run.timeline?.command_output?.stdout || run.timeline?.command_output?.stderr) return true;
   return false;
 }
 

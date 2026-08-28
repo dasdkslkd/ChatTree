@@ -66,27 +66,24 @@ async def _subscribed_run_events(
         await subscription.aclose()
 
 
-def _public_run_payload(run: Dict[str, Any], command_executor: Any = None) -> Dict[str, Any]:
+def _public_run_payload(run: Dict[str, Any], run_manager: RunManager) -> Dict[str, Any]:
     item = public_run_dict(run)
-    metadata = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
-    if (
-        command_executor is not None
-        and run.get("kind") == "command"
-        and metadata.get("shell_auto_backgrounded") is True
-        and "result_observed_at" not in metadata
-    ):
-        snapshot = command_executor.snapshot(str(item.get("run_id") or ""))
-        if snapshot is not None:
-            item["command"] = {
-                "command": snapshot.get("command"),
-                "cwd": snapshot.get("cwd"),
-                "stdout": snapshot.get("stdout_tail") or "",
-                "stderr": snapshot.get("stderr_tail") or "",
-                "exit_code": snapshot.get("exit_code"),
-                "duration_seconds": snapshot.get("duration_seconds"),
-                "status": snapshot.get("command_status") or snapshot.get("status"),
-                "error": snapshot.get("error"),
-            }
+    kind = str(run.get("kind") or "")
+    if kind not in {"command", "workflow"}:
+        return item
+    snapshot = run_manager.timeline_snapshot(str(item.get("run_id") or ""))
+    state = snapshot.get("state")
+    if not isinstance(state, dict):
+        raise RuntimeError("run timeline snapshot state is missing")
+    timeline: Dict[str, Any] = {"revision": int(snapshot.get("revision") or 0)}
+    if kind == "command":
+        timeline["command_output"] = dict(state.get("command_output") or {})
+    else:
+        timeline["workflow_phases"] = list(state.get("workflow_phases") or [])
+        timeline["workflow_logs"] = list(state.get("workflow_logs") or [])
+    if isinstance(state.get("run_result"), dict):
+        timeline["run_result"] = dict(state["run_result"])
+    item["timeline"] = timeline
     return item
 
 
@@ -99,19 +96,41 @@ async def _subscribe_sse(
     profiler = get_profiler()
     emitted = 0
     first_event = True
-    patch_session = transcript_assembler.patch_session(run_id)
     run = run_manager.get_run(run_id)
+    if run is None:
+        return
+    patch_session = transcript_assembler.patch_session(run)
+
+    def project_child(payload: Dict[str, Any]) -> Dict[str, Any] | None:
+        if payload.get("event_type") != "child_run_started":
+            return None
+        child_run_id = str(payload.get("child_run_id") or "")
+        if not child_run_id:
+            raise RuntimeError("child_run_started event is missing child_run_id")
+        event_index = payload.get("event_index")
+        if not isinstance(event_index, int):
+            raise RuntimeError("child_run_started event is missing event_index")
+        discovered_run = run_manager.get_run(child_run_id)
+        if discovered_run is None:
+            raise RuntimeError(f"child run is unavailable: {child_run_id}")
+        return {
+            "type": "run_discovered",
+            "source_run_id": run_id,
+            "event_index": event_index,
+            "run": public_run_dict(discovered_run),
+        }
+
     finished_status_values = {status.value for status in FINISHED_RUN_STATUSES}
     finished = bool(run and run.get("status") in finished_status_values)
     if finished:
-        patch = patch_session.feed({
-            "type": "run_finished",
-            "run_id": run_id,
-            "conversation_id": run.get("conversation_id"),
-            "target_node_id": run.get("target_node_id") or run.get("anchor_node_id"),
-            "status": run.get("status"),
-            "error": (run.get("metadata") or {}).get("error"),
-        })
+        for payload in run_manager.read_events(run_id, from_event):
+            discovery = project_child(payload)
+            if discovery is not None:
+                emitted += 1
+                yield _format_sse_data(discovery)
+        snapshot = run_manager.timeline_snapshot(run_id)
+        patch_session.restore(snapshot)
+        patch = patch_session.restored_patch()
         if patch is not None:
             emitted += 1
             yield _format_sse_data(patch)
@@ -120,30 +139,16 @@ async def _subscribe_sse(
         return
 
     def project(payload: Dict[str, Any]) -> Dict[str, Any] | None:
-        event_type = str(payload.get("event_type") or payload.get("type") or "")
-        if event_type != "child_run_started":
+        discovery = project_child(payload)
+        if discovery is None:
             return patch_session.feed(payload)
-        child = payload.get("child_run")
-        if not isinstance(child, dict):
-            raise RuntimeError("child_run_started event is missing child_run")
-        event_index = payload.get("event_index")
-        if not isinstance(event_index, int):
-            raise RuntimeError("child_run_started event is missing event_index")
-        discovered_run = dict(child)
-        discovered_run.setdefault("conversation_id", payload.get("conversation_id"))
-        discovered_run.setdefault("created_by_run_id", run_id)
-        return {
-            "type": "run_discovered",
-            "source_run_id": run_id,
-            "event_index": event_index,
-            "run": public_run_dict(discovered_run),
-        }
+        return discovery
 
     with profiler.span("sse.replay", run_id=run_id, from_event=from_event, route="runs"):
         for payload in run_manager.read_events(run_id, 0):
             if int(payload.get("event_index") or 0) >= max(0, int(from_event or 0)):
                 break
-            event_type = str(payload.get("event_type") or payload.get("type") or "")
+            event_type = str(payload.get("event_type") or "")
             if event_type != "child_run_started":
                 patch_session.feed(payload, emit=False)
     with profiler.span("sse.subscribe", run_id=run_id, from_event=from_event, route="runs"):
@@ -163,9 +168,14 @@ async def _subscribe_sse(
         run = run_manager.get_run(run_id)
         if run and run.get("status") in finished_status_values:
             for payload in run_manager.read_events(run_id, from_event):
-                stream_event = project(payload)
-                if stream_event is None:
-                    continue
+                discovery = project_child(payload)
+                if discovery is not None:
+                    emitted += 1
+                    yield _format_sse_data(discovery)
+            snapshot = run_manager.timeline_snapshot(run_id)
+            patch_session.restore(snapshot)
+            stream_event = patch_session.restored_patch()
+            if stream_event is not None:
                 emitted += 1
                 yield _format_sse_data(stream_event)
     profiler.mark("sse.done", run_id=run_id, route="runs", emitted_events=emitted)
@@ -204,7 +214,7 @@ async def _subscribe_run_transcript_sse(
 
     def render(payload: dict[str, Any]) -> str:
         latest = run_manager.get_run(run_id) or run
-        if payload.get("type") == "run_finished" and payload.get("status"):
+        if payload.get("event_type") == "run_finished" and payload.get("status"):
             latest = {**latest, "status": payload["status"]}
         return _format_sse_data(session.feed(payload, run=latest))
 
@@ -229,7 +239,7 @@ async def list_active_runs(
 ):
     runs = []
     for run in run_manager.list_active(conversation_id):
-        item = public_run_dict(run)
+        item = _public_run_payload(run, run_manager)
         run_id = item.get("run_id")
         item["node_id"] = item.get("target_node_id")
         item["done"] = False
@@ -246,21 +256,19 @@ async def list_active_runs(
 async def list_conversation_runs(
     conversation_id: str,
     run_manager: RunManager = Depends(get_run_manager),
-    command_executor: Any = Depends(get_command_executor),
 ):
-    return [_public_run_payload(run, command_executor) for run in run_manager.list_runs(conversation_id)]
+    return [_public_run_payload(run, run_manager) for run in run_manager.list_runs(conversation_id)]
 
 
 @router.get("/runs/{run_id}", response_model=Dict[str, Any])
 async def get_run(
     run_id: str,
     run_manager: RunManager = Depends(get_run_manager),
-    command_executor: Any = Depends(get_command_executor),
 ):
     run = run_manager.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="运行不存在")
-    return _public_run_payload(run, command_executor)
+    return _public_run_payload(run, run_manager)
 
 
 @router.get("/runs/{run_id}/transcript")

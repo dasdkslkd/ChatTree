@@ -12,7 +12,7 @@ from backend.core.command_runtime import CommandExecutor, CommandExecutorClosing
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
-from backend.core.runs import RunKind, RunManager, RunStatus
+from backend.core.runs import RunKind, RunManager, RunStatus, canonical_run_event
 from backend.core.runs.journal import RunJournal
 from backend.core.runs.repository import MemoryRunRepository
 from backend.core.tasks import ActiveTaskService, TaskContextDisabledError
@@ -62,7 +62,10 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["exit_code"], 0)
             self.assertEqual(len(payload["stdout"]), 20)
             self.assertEqual(len(payload["stderr"]), 20)
-            self.assertNotIn("shell", payload)
+            self.assertEqual(
+                set(payload),
+                {"status", "exit_code", "stdout", "stderr", "duration_seconds"},
+            )
 
     async def test_shell_long_managed_command_auto_backgrounds(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -84,13 +87,9 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                     "command_executor": command_executor,
                 },
             )
-            self.assertFalse(raw.lstrip().startswith("{"))
-            self.assertIn("Command moved to background.", raw)
-            self.assertIn("Use `wait_command` to wait for it", raw)
-            self.assertIn("end the conversation", raw)
             run = run_manager.list_runs("conv_1")[0]
             command_run_id = run["run_id"]
-            self.assertIn(command_run_id, raw)
+            self.assertEqual(json.loads(raw), {"command_run_id": command_run_id})
             self.assertTrue((run.get("metadata") or {}).get("shell_auto_backgrounded"))
             await asyncio.sleep(0.2)
             self.assertEqual(run_manager.get_run(command_run_id)["status"], RunStatus.RUNNING.value)
@@ -119,8 +118,10 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 timeout_seconds=0.01,
                 _runtime_context=context,
             ))
-            self.assertTrue(expired["wait_expired"])
-            self.assertFalse(expired["result_observed"])
+            self.assertEqual(expired, {
+                "status": RunStatus.RUNNING.value,
+                "wait_expired": True,
+            })
             self.assertEqual(run_manager.get_run(started["run_id"])["status"], RunStatus.RUNNING.value)
 
             completed = json.loads(await wait_tool.execute(
@@ -128,10 +129,14 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 timeout_seconds=5,
                 _runtime_context=context,
             ))
-            self.assertFalse(completed["wait_expired"])
-            self.assertTrue(completed["result_observed"])
+            self.assertEqual(completed["status"], RunStatus.COMPLETED.value)
             self.assertEqual(completed["exit_code"], 0)
             self.assertIn("done", completed["stdout"])
+            self.assertNotIn("command_run_id", completed)
+            self.assertNotIn("run_id", completed)
+            self.assertNotIn("command_status", completed)
+            self.assertNotIn("wait_expired", completed)
+            self.assertNotIn("result_observed", completed)
             self.assertIsNotNone(run_manager.get_run(started["run_id"])["metadata"].get("result_observed_at"))
 
     async def test_command_named_tools_are_model_visible_and_legacy_names_are_removed(self):
@@ -186,26 +191,38 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 kind=RunKind.COMMAND,
                 anchor_node_id=node_id,
                 summary="repo snapshot",
-                metadata={"command": "echo repo"},
+                metadata={
+                    "command": "echo repo",
+                    "cwd": tmpdir,
+                    "shell": "powershell",
+                },
             )
 
-            await run_manager.append_event(record.run_id, {
-                "event_type": "command_stdout",
-                "status": "content",
-                "content": "repo-out\n",
-            })
-            await run_manager.append_event(record.run_id, {
-                "event_type": "command_stderr",
-                "status": "content",
-                "content": "repo-err\n",
-            })
-            await run_manager.append_event(record.run_id, {
-                "event_type": "command_exited",
-                "status": "content",
-                "exit_code": 0,
-                "duration_seconds": 0.1,
-                "command_status": RunStatus.COMPLETED.value,
-            })
+            await run_manager.append_event(
+                record.run_id,
+                canonical_run_event("command_started", {"pid": 1234}),
+            )
+
+            await run_manager.append_event(
+                record.run_id,
+                canonical_run_event("command_output", {
+                    "channel": "stdout",
+                    "text": "repo-out\n",
+                }),
+            )
+            await run_manager.append_event(
+                record.run_id,
+                canonical_run_event("command_output", {
+                    "channel": "stderr",
+                    "text": "repo-err\n",
+                }),
+            )
+            await run_manager.append_event(
+                record.run_id,
+                canonical_run_event("run_result", {
+                    "data": {"exit_code": 0, "duration_seconds": 0.1},
+                }),
+            )
             await run_manager.finish_run(record.run_id, RunStatus.COMPLETED)
 
             snapshot = command_executor.snapshot(record.run_id)
@@ -252,12 +269,12 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(record["metadata"]["task_outcome"]["step_status"], "completed")
             self.assertEqual(record["metadata"]["task_outcome"]["task_status"], "active")
             snapshot = command_executor.snapshot(run["run_id"])
-            self.assertEqual(snapshot["step"], 1)
             self.assertEqual(
                 snapshot["task_outcome"]["task_snapshot"]["steps"][0]["status"],
                 "completed",
             )
-            self.assertNotIn("task_outcome", snapshot["metadata"])
+            self.assertNotIn("metadata", snapshot)
+            self.assertNotIn("step", snapshot)
             self.assertNotIn("task_generation_id", json.dumps(snapshot))
             self.assertNotIn("task_step_position", json.dumps(snapshot))
 
@@ -304,7 +321,7 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["task_outcome"]["task_status"], "completed")
             self.assertEqual(payload["task_outcome"]["step"], 1)
             self.assertEqual(payload["task_outcome"]["task_snapshot"]["steps"][0]["status"], "completed")
-            self.assertEqual(payload["step"], 1)
+            self.assertNotIn("step", payload)
             self.assertNotIn("task_generation_id", json.dumps(payload))
             self.assertNotIn("task_step_position", json.dumps(payload))
 
@@ -342,12 +359,8 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             async def wait(self, run_id, timeout=None):
                 return None
 
-            def snapshot(self, run_id):
-                return {
-                    "command_run_id": run_id,
-                    "kind": RunKind.COMMAND.value,
-                    "status": RunStatus.STOPPED.value,
-                }
+            def snapshot(self, run_id, *, max_output_chars=None):
+                return {"status": RunStatus.STOPPED.value}
 
             async def mark_observed(self, run_id, *, observer_run_id, via):
                 self.observed = (run_id, observer_run_id, via)
@@ -379,15 +392,8 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             async def wait(self, run_id, timeout=None):
                 return None
 
-            def snapshot(self, run_id):
-                return {
-                    "command_run_id": run_id,
-                    "status": RunStatus.STOPPED.value,
-                    "exit_code": None,
-                    "stdout": "",
-                    "stderr": "",
-                    "shell": {"id": "powershell"},
-                }
+            def snapshot(self, run_id, *, max_output_chars=None):
+                return {"status": RunStatus.STOPPED.value}
 
             async def mark_observed(self, run_id, *, observer_run_id, via):
                 self.observed = (run_id, observer_run_id, via)
@@ -440,6 +446,16 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("boom", snapshot["error"])
             self.assertIn("failing command", snapshot["error"])
             self.assertIn(str(Path(tmpdir).resolve()), snapshot["error"])
+            self.assertEqual(
+                set(snapshot),
+                {"status", "duration_seconds", "error"},
+            )
+            state = run_manager.repository.get_timeline_snapshot(run["run_id"])["state"]
+            self.assertIsNone(state["run_result"]["data"]["exit_code"])
+            self.assertEqual(
+                run_manager.read_events(run["run_id"])[-1]["event_type"],
+                "run_finished",
+            )
 
     async def test_command_nonzero_exit_without_stderr_attributes_exit_message_to_command(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -458,9 +474,11 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             snapshot = command_executor.snapshot(run["run_id"])
             self.assertEqual(snapshot["status"], RunStatus.FAILED.value)
             self.assertEqual(snapshot["exit_code"], 1)
-            self.assertEqual(snapshot["stderr"], "")
+            self.assertNotIn("stderr", snapshot)
             self.assertIn("command exited with code 1", snapshot["error"])
             self.assertIn(command, snapshot["error"])
+            state = run_manager.repository.get_timeline_snapshot(run["run_id"])["state"]
+            self.assertEqual(state["run_result"]["data"]["exit_code"], 1)
 
     async def test_stop_run_tree_recursively_stops_cancellation_children(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -491,6 +509,12 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(parent.run_id, stopped)
             self.assertIn(child["run_id"], stopped)
             self.assertEqual(run_manager.get_run(child["run_id"])["status"], RunStatus.CANCELLED.value)
+            state = run_manager.repository.get_timeline_snapshot(child["run_id"])["state"]
+            self.assertIn("exit_code", state["run_result"]["data"])
+            self.assertEqual(
+                run_manager.read_events(child["run_id"])[-1]["event_type"],
+                "run_finished",
+            )
 
     async def test_popen_spawn_cancellation_cannot_lose_process_handle(self):
         with tempfile.TemporaryDirectory() as tmpdir:

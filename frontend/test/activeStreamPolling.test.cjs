@@ -20,6 +20,7 @@ require.extensions['.ts'] = function loadTs(module, filename) {
 const {
   ACTIVE_STREAM_VISIBLE_POLL_MS,
   getActiveStreamPollingDelay,
+  shouldStartActiveStreamPolling,
 } = require(path.join(__dirname, '../src/utils/streaming.ts'));
 
 function testUsesFastPollingWhenStreamsAreActive() {
@@ -34,10 +35,29 @@ function testPausesPollingWhenDocumentIsHidden() {
   assert.equal(getActiveStreamPollingDelay({ activeStreamCount: 2, documentHidden: true }), null);
 }
 
+function testIdleToActiveTransitionStartsPollingImmediately() {
+  assert.equal(shouldStartActiveStreamPolling({
+    wasActive: false,
+    isActive: true,
+    documentHidden: false,
+  }), true);
+  assert.equal(shouldStartActiveStreamPolling({
+    wasActive: true,
+    isActive: true,
+    documentHidden: false,
+  }), false);
+  assert.equal(shouldStartActiveStreamPolling({
+    wasActive: false,
+    isActive: true,
+    documentHidden: true,
+  }), false);
+}
+
 function main() {
   testUsesFastPollingWhenStreamsAreActive();
   testStopsPollingWhenIdle();
   testPausesPollingWhenDocumentIsHidden();
+  testIdleToActiveTransitionStartsPollingImmediately();
   console.log('activeStreamPolling tests passed');
 }
 

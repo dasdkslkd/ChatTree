@@ -7,7 +7,7 @@ from typing import Any, Dict
 
 from . import common
 from ..task_contract import task_step_parameter_schema
-from ...command_runtime import _command_env
+from ...command_runtime import _command_env, public_command_result
 from ...shell_profile import ShellProfileResolver, render_command_tool_guidance
 from ...subprocess_utils import subprocess_window_kwargs
 
@@ -81,14 +81,12 @@ class RunCommandTool(common._CodeTool):
                 command=command,
                 cwd=self.workspace.relative(cwd),
             )
-        return common._json({
-            "command": command,
-            "cwd": self.workspace.relative(cwd),
-            "exit_code": proc.returncode,
-            "stdout": common._decode_output(proc.stdout, self.config.max_output_chars),
-            "stderr": common._decode_output(proc.stderr, self.config.max_output_chars),
-            "timed_out": False,
-        })
+        return common._json(public_command_result(
+            status="completed" if proc.returncode == 0 else "failed",
+            exit_code=proc.returncode,
+            stdout=common._decode_output(proc.stdout, self.config.max_output_chars),
+            stderr=common._decode_output(proc.stderr, self.config.max_output_chars),
+        ))
 
     async def _execute_managed(
         self,
@@ -140,9 +138,12 @@ class RunCommandTool(common._CodeTool):
                     "shell_auto_backgrounded": True,
                     "shell_initial_wait_seconds": initial_wait,
                 })
-            return self._managed_background_payload(run_id)
+            return common._json({"command_run_id": run_id})
 
-        snapshot = command_executor.snapshot(run_id)
+        snapshot = command_executor.snapshot(
+            run_id,
+            max_output_chars=self.config.max_output_chars,
+        )
         if snapshot is None:
             return common._error("not_found", "managed command run not found", command=command)
         if snapshot.get("status") in common.FINISHED_STATUS_VALUES and hasattr(command_executor, "mark_observed"):
@@ -151,57 +152,11 @@ class RunCommandTool(common._CodeTool):
                 observer_run_id=str(runtime_context.get("run_id") or "") or None,
                 via=self.name,
             )
-            snapshot = command_executor.snapshot(run_id) or snapshot
-        return common._json(self._managed_finished_payload(
-            command=command,
-            cwd=cwd,
-            run_id=run_id,
-            snapshot=snapshot,
-        ))
-
-    def _managed_finished_payload(
-        self,
-        *,
-        command: str,
-        cwd: Path,
-        run_id: str,
-        snapshot: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            "command": command,
-            "cwd": self.workspace.relative(cwd),
-            "exit_code": snapshot.get("exit_code"),
-            "stdout": common._decode_output(snapshot.get("stdout"), self.config.max_output_chars),
-            "stderr": common._decode_output(snapshot.get("stderr"), self.config.max_output_chars),
-            "timed_out": False,
-            "background": False,
-            "managed": True,
-            "kind": "command",
-            "command_run_id": run_id,
-            "run_id": run_id,
-            "status": snapshot.get("status"),
-        }
-        self._attach_public_task_outcome(payload, snapshot)
-        return payload
-
-    def _managed_background_payload(
-        self,
-        run_id: str,
-    ) -> str:
-        return (
-            "Command moved to background. "
-            f"command_run_id: {run_id}. "
-            "Use `wait_command` to wait for it, continue with other work, "
-            "or end the conversation if you expect it to take a long time."
-        )
-
-    @staticmethod
-    def _attach_public_task_outcome(payload: Dict[str, Any], snapshot: Dict[str, Any]) -> None:
-        task_outcome = snapshot.get("task_outcome")
-        if isinstance(task_outcome, dict):
-            payload["task_outcome"] = task_outcome
-        if snapshot.get("step") is not None:
-            payload["step"] = snapshot["step"]
+            snapshot = command_executor.snapshot(
+                run_id,
+                max_output_chars=self.config.max_output_chars,
+            ) or snapshot
+        return common._json(snapshot)
 
 
 class WaitCommandTool(common._CodeTool):
@@ -243,11 +198,12 @@ class WaitCommandTool(common._CodeTool):
         run_id = str(kwargs.get("command_run_id") or "").strip()
         if not run_id:
             return common._error("command_run_id_required", "command_run_id is required")
-        snapshot = command_executor.snapshot(run_id)
+        snapshot = command_executor.snapshot(
+            run_id,
+            max_output_chars=self.config.max_output_chars,
+        )
         if snapshot is None:
             return common._error("not_found", "managed command run not found", command_run_id=run_id)
-        if snapshot.get("kind") != "command":
-            return common._error("invalid_run_kind", "run_id is not a command run", command_run_id=run_id)
 
         timeout = kwargs.get("timeout_seconds")
         try:
@@ -256,39 +212,27 @@ class WaitCommandTool(common._CodeTool):
                 timeout=float(timeout) if timeout is not None else 30.0,
             )
         except asyncio.TimeoutError:
-            snapshot = command_executor.snapshot(run_id) or snapshot
-            return common._json(self._payload(snapshot, run_id, wait_expired=True))
+            snapshot = command_executor.snapshot(
+                run_id,
+                max_output_chars=self.config.max_output_chars,
+            ) or snapshot
+            return common._json({
+                "status": snapshot.get("status"),
+                "wait_expired": True,
+            })
 
-        snapshot = command_executor.snapshot(run_id) or snapshot
+        snapshot = command_executor.snapshot(
+            run_id,
+            max_output_chars=self.config.max_output_chars,
+        ) or snapshot
         if snapshot.get("status") in common.FINISHED_STATUS_VALUES and hasattr(command_executor, "mark_observed"):
             await command_executor.mark_observed(
                 run_id,
                 observer_run_id=str(runtime_context.get("run_id") or "") or None,
                 via=self.name,
             )
-            snapshot = command_executor.snapshot(run_id) or snapshot
-        return common._json(self._payload(snapshot, run_id, wait_expired=False))
-
-    def _payload(
-        self,
-        snapshot: Dict[str, Any],
-        run_id: str,
-        *,
-        wait_expired: bool,
-    ) -> Dict[str, Any]:
-        return {
-            "command_run_id": run_id,
-            "run_id": run_id,
-            "kind": "command",
-            "status": snapshot.get("status"),
-            "command_status": snapshot.get("command_status") or snapshot.get("status"),
-            "wait_expired": wait_expired,
-            "result_observed": not wait_expired and snapshot.get("status") in common.FINISHED_STATUS_VALUES,
-            "command": snapshot.get("command"),
-            "cwd": snapshot.get("cwd"),
-            "exit_code": snapshot.get("exit_code"),
-            "duration_seconds": snapshot.get("duration_seconds"),
-            "stdout": common._decode_output(snapshot.get("stdout"), self.config.max_output_chars),
-            "stderr": common._decode_output(snapshot.get("stderr"), self.config.max_output_chars),
-            "error": snapshot.get("error"),
-        }
+            snapshot = command_executor.snapshot(
+                run_id,
+                max_output_chars=self.config.max_output_chars,
+            ) or snapshot
+        return common._json(snapshot)

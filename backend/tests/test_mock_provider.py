@@ -25,6 +25,7 @@ from mock_provider.scripts import (
 from mock_provider.server import create_app
 
 from backend.api.routes import messages as messages_route
+from backend.core.agents import AgentMailbox
 from backend.api.routes.messages import SendMessageRequest
 from backend.core.agents.runtime import AgentRuntime
 from backend.core.agents.subagent_executor import SubagentExecutor
@@ -40,13 +41,15 @@ from backend.core.model.providers.openai_compatible import OpenAICompatibleProvi
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
-from backend.core.runs import RunJournal, RunKind, RunManager, RunStartCoordinator
+from backend.core.runs import RunJournal, RunKind, RunManager, RunStartCoordinator, RunStatus
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.tools.code.common import CodeToolConfig
 from backend.core.tools.code.run_command import RunCommandTool
+from backend.core.tools.agent_tools import register_agent_management_tools
 from backend.core.tools.tool_manager import ToolManager
 from backend.core.transcript import TranscriptAssembler
+from backend.core.workflows import WorkflowManager
 
 
 # ── 场景引擎单测 ────────────────────────────────────────────────────────
@@ -73,6 +76,20 @@ def test_tool_round_count():
         {"role": "user", "content": "test3"},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0"}]},
         {"role": "tool", "content": "result"},
+    ]
+    assert tool_round_count(messages) == 1
+
+
+def test_tool_round_count_treats_parallel_results_as_one_tool_round():
+    messages = [
+        {"role": "user", "content": "test_parallel_tool_calls"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_hello"}, {"id": "call_world"}],
+        },
+        {"role": "tool", "content": '{"path":"hello.txt"}'},
+        {"role": "tool", "content": '{"path":"world.txt"}'},
     ]
     assert tool_round_count(messages) == 1
 
@@ -185,6 +202,44 @@ def test_child_timeline_has_deterministic_tool_rounds():
         "Finish",
     ]
     assert final_segments[2].seconds == 0.5
+
+
+def test_parallel_tool_calls_scenario_has_one_parallel_tool_round():
+    keyword, params, segments = resolve_scenario(
+        [{"role": "user", "content": "test_parallel_tool_calls"}],
+        {},
+    )
+    assert keyword == "test_parallel_tool_calls"
+    assert [type(segment).__name__ for segment in segments] == [
+        "Reasoning",
+        "ToolCall",
+        "ToolCall",
+        "Finish",
+    ]
+    assert [json.loads(segment.arguments) for segment in segments[1:3]] == [
+        {"path": "hello.txt"},
+        {"path": "world.txt"},
+    ]
+
+    messages = [
+        {"role": "user", "content": "test_parallel_tool_calls"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call_hello"}, {"id": "call_world"}],
+        },
+        {"role": "tool", "content": '{"path":"hello.txt"}'},
+        {"role": "tool", "content": '{"path":"world.txt"}'},
+    ]
+    _keyword, _params, final_segments = resolve_scenario(messages, {})
+    assert verify_segments(final_segments, messages, params) is None
+    assert [type(segment).__name__ for segment in final_segments] == [
+        "VerifyToolResult",
+        "Delay",
+        "Content",
+        "Finish",
+    ]
+    assert final_segments[1].seconds == 5.0
 
 
 def test_sleep_scenario_delay_placeholder():
@@ -453,7 +508,11 @@ def _run(coro):
 
 
 def _content_of(chunks) -> str:
-    return "".join(c.get("content") or "" for c in chunks)
+    return "".join(
+        c.get("text") or ""
+        for c in chunks
+        if c.get("event_type") in {"content_delta", "process_content_delta"}
+    )
 
 
 def _complete_of(chunks):
@@ -465,7 +524,7 @@ def test_provider_test1_plain_content(mock_server):
     provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
     chunks = _run(_collect(_stream_chunks(provider, "test1")))
     assert _content_of(chunks) == "这是 test1 的固定回答。"
-    assert not any(c.get("reasoning") for c in chunks)
+    assert not any(c.get("event_type") == "reasoning_delta" for c in chunks)
     complete = _complete_of(chunks)
     assert complete and complete[0]["metadata"]["finish_reason"] == "stop"
 
@@ -474,7 +533,11 @@ def test_provider_test2_reasoning_and_content(mock_server):
     base_url, _state = mock_server
     provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
     chunks = _run(_collect(_stream_chunks(provider, "test2")))
-    reasoning = "".join(c.get("reasoning") or "" for c in chunks)
+    reasoning = "".join(
+        c.get("text") or ""
+        for c in chunks
+        if c.get("event_type") == "reasoning_delta"
+    )
     assert "思考" in reasoning
     assert _content_of(chunks) == "这是 test2 的回答。"
     complete = _complete_of(chunks)
@@ -491,6 +554,23 @@ def test_provider_test3_tool_calls_merged(mock_server):
     assert calls[0]["function"]["name"] == "read"
     # 参数被拆成两段增量，provider 必须合并回完整 JSON
     assert json.loads(calls[0]["function"]["arguments"]) == {"path": "hello.txt"}
+    complete = _complete_of(chunks)
+    assert complete and complete[0]["metadata"]["finish_reason"] == "tool_calls"
+
+
+def test_provider_parallel_tool_calls_are_merged_into_one_response(mock_server):
+    base_url, _state = mock_server
+    provider = OpenAICompatibleProvider(_provider_config(base_url), _route())
+    chunks = _run(_collect(_stream_chunks(provider, "test_parallel_tool_calls")))
+
+    tool_chunks = [chunk for chunk in chunks if chunk.get("tool_calls")]
+    assert tool_chunks
+    calls = tool_chunks[-1]["tool_calls"]
+    assert [call["function"]["name"] for call in calls] == ["read", "read"]
+    assert [json.loads(call["function"]["arguments"]) for call in calls] == [
+        {"path": "hello.txt"},
+        {"path": "world.txt"},
+    ]
     complete = _complete_of(chunks)
     assert complete and complete[0]["metadata"]["finish_reason"] == "tool_calls"
 
@@ -615,8 +695,10 @@ def mock_config(mock_server):
         "model_transport": {
             **DEFAULT_MODEL_TRANSPORT,
             "connect_timeout_seconds": 2.0,
-            "first_event_timeout_seconds": 5.0,
-            "stream_idle_timeout_seconds": 5.0,
+            # test_parallel_tool_calls 在第二轮会静默等待五秒再发送最终回复，
+            # 这里必须保留略高的传输预算，避免测试夹具把合法等待误判为断流。
+            "first_event_timeout_seconds": 7.0,
+            "stream_idle_timeout_seconds": 7.0,
             "retry_base_delay_seconds": 0.0,
             "retry_max_delay_seconds": 0.0,
             "retry_jitter_fraction": 0.0,
@@ -664,6 +746,39 @@ def _make_chat_manager(
     )
 
 
+def _register_agent_runtime(
+    manager: ChatManager,
+    agents: list[AgentDefinition],
+) -> tuple[RunManager, SubagentExecutor, WorkflowManager]:
+    run_manager = RunManager(
+        repository=SQLiteRunRepository(manager.chat_repository.persistence)
+    )
+    registry = CapabilityRegistry()
+    registry.add_agents(agents)
+    subagent_executor = SubagentExecutor(
+        chat_manager=manager,
+        run_manager=run_manager,
+        capability_registry=registry,
+    )
+    workflow_manager = WorkflowManager(
+        run_manager=run_manager,
+        subagent_executor=subagent_executor,
+    )
+    agent_runtime = AgentRuntime(
+        run_manager=run_manager,
+        mailbox=AgentMailbox(),
+        subagent_executor=subagent_executor,
+        workflow_manager=workflow_manager,
+        capability_registry=registry,
+    )
+    workflow_manager.agent_runtime = agent_runtime
+    register_agent_management_tools(
+        manager.tool_manager,
+        agent_runtime=agent_runtime,
+    )
+    return run_manager, subagent_executor, workflow_manager
+
+
 def _create_conversation(manager: ChatManager, tmp_path: Path, title: str):
     return manager.create_conversation(
         title,
@@ -699,6 +814,71 @@ def test_chat_manager_tool_execution_round_trip(tmp_path, mock_config):
     assert any("MOCK_FILE_SENTINEL_HELLO" in result for result in _tool_results_in(state))
 
 
+def test_chat_manager_parallel_tool_calls_round_trip(tmp_path, mock_config):
+    _base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path)
+    conversation = _create_conversation(manager, tmp_path, "mock e2e parallel tools")
+
+    chunks = asyncio.run(_collect(manager.send_message_stream(
+        conversation.metadata["id"],
+        "test_parallel_tool_calls",
+        model_id="mock-model",
+        provider_id="mock",
+        parent_node_id=conversation.current_node_id,
+    )))
+
+    assert "test_parallel_tool_calls 两个并行读取请求均已返回。" in _content_of(chunks)
+    tool_results = _tool_results_in(state)
+    assert any("MOCK_FILE_SENTINEL_HELLO" in result for result in tool_results)
+    assert any("MOCK_FILE_SENTINEL_WORLD" in result for result in tool_results)
+    continuation_requests = [
+        request
+        for request in state.requests
+        if any(
+            isinstance(message, dict) and message.get("role") == "tool"
+            for message in request.get("messages") or []
+        )
+    ]
+    assert len(continuation_requests) == 1
+    tool_messages = [
+        message
+        for message in continuation_requests[0]["messages"]
+        if isinstance(message, dict) and message.get("role") == "tool"
+    ]
+    assert len(tool_messages) == 2
+
+
+def test_parallel_tool_calls_do_not_require_workspace_fixture_files(tmp_path, mock_config):
+    _base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path, create_files=False)
+    conversation = _create_conversation(manager, tmp_path, "mock e2e parallel tools without fixtures")
+
+    started = time.perf_counter()
+    chunks = asyncio.run(_collect(manager.send_message_stream(
+        conversation.metadata["id"],
+        "test_parallel_tool_calls",
+        model_id="mock-model",
+        provider_id="mock",
+        parent_node_id=conversation.current_node_id,
+    )))
+
+    assert time.perf_counter() - started >= 4.5
+    assert "test_parallel_tool_calls 两个并行读取请求均已返回。" in _content_of(chunks)
+    continuation_requests = [
+        request
+        for request in state.requests
+        if any(
+            isinstance(message, dict) and message.get("role") == "tool"
+            for message in request.get("messages") or []
+        )
+    ]
+    assert len(continuation_requests) == 1
+    assert sum(
+        isinstance(message, dict) and message.get("role") == "tool"
+        for message in continuation_requests[0]["messages"]
+    ) == 2
+
+
 def test_chat_manager_tool_result_verified(tmp_path, mock_config):
     base_url, state = mock_config
     manager = _make_chat_manager(tmp_path)
@@ -715,6 +895,305 @@ def test_chat_manager_tool_result_verified(tmp_path, mock_config):
     content = _content_of(chunks)
     assert "test4 工具结果校验通过。" in content
     assert any("MOCK_FILE_SENTINEL_HELLO" in result for result in _tool_results_in(state))
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_exit_code", "expected_output"),
+    [
+        ("test_command_success", 0, "MOCK_COMMAND_OK"),
+        ("test_command_nonzero", 7, "MOCK_COMMAND_NONZERO"),
+    ],
+)
+def test_mock_provider_command_preserves_v2_result_snapshot(
+    tmp_path,
+    mock_config,
+    scenario,
+    expected_exit_code,
+    expected_output,
+):
+    _base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path, shell_enabled=True)
+    try:
+        conversation = _create_conversation(manager, tmp_path, scenario)
+        chunks = asyncio.run(_collect(manager.send_message_stream(
+            conversation.metadata["id"],
+            scenario,
+            model_id="mock-model",
+            provider_id="mock",
+            parent_node_id=conversation.current_node_id,
+        )))
+
+        assert scenario in _content_of(chunks)
+        assert any(expected_output in result for result in _tool_results_in(state))
+        public_results = [
+            json.loads(result)
+            for result in _tool_results_in(state)
+            if expected_output in result
+        ]
+        assert public_results
+        assert all(set(result) <= {
+            "status",
+            "exit_code",
+            "stdout",
+            "stderr",
+            "duration_seconds",
+            "error",
+            "task_outcome",
+        } for result in public_results)
+        assert all(result["status"] == (
+            "completed" if expected_exit_code == 0 else "failed"
+        ) for result in public_results)
+        command_runs = [
+            run
+            for run in manager.tool_manager.command_executor.run_manager.list_runs()
+            if run["kind"] == RunKind.COMMAND.value
+        ]
+        assert len(command_runs) == 1
+        command_run = command_runs[0]
+        snapshot = manager.tool_manager.command_executor.snapshot(command_run["run_id"])
+        assert snapshot is not None
+        assert snapshot["exit_code"] == expected_exit_code
+        assert expected_output in (snapshot.get("stdout", "") + snapshot.get("stderr", ""))
+        timeline = manager.tool_manager.command_executor.run_manager.repository.get_timeline_snapshot(
+            command_run["run_id"]
+        )
+        assert timeline["state"]["run_result"]["data"]["exit_code"] == expected_exit_code
+        events = manager.tool_manager.command_executor.run_manager.read_events(
+            command_run["run_id"]
+        )
+        assert events[-1]["event_type"] == "run_finished"
+        assert events[-1]["status"] == (
+            "completed" if expected_exit_code == 0 else "failed"
+        )
+    finally:
+        asyncio.run(manager.tool_manager.command_executor.close(timeout=5))
+
+
+def test_mock_provider_command_wait_10_runs_to_terminal_result(tmp_path, mock_config):
+    _base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path, shell_enabled=True)
+    try:
+        conversation = _create_conversation(manager, tmp_path, "mock command wait 10")
+        started = time.perf_counter()
+        chunks = asyncio.run(_collect(manager.send_message_stream(
+            conversation.metadata["id"],
+            "test_command_wait_10",
+            model_id="mock-model",
+            provider_id="mock",
+            parent_node_id=conversation.current_node_id,
+        )))
+        elapsed = time.perf_counter() - started
+
+        assert "test_command_wait_10 命令已等待并完成。" in _content_of(chunks)
+        assert elapsed >= 9.5
+        assert any(
+            "MOCK_COMMAND_WAIT_10" in result
+            for result in _tool_results_in(state)
+        )
+        command_runs = [
+            run
+            for run in manager.tool_manager.command_executor.run_manager.list_runs()
+            if run["kind"] == RunKind.COMMAND.value
+        ]
+        assert len(command_runs) == 1
+        snapshot = manager.tool_manager.command_executor.snapshot(command_runs[0]["run_id"])
+        assert snapshot is not None
+        assert snapshot["exit_code"] == 0
+        assert "MOCK_COMMAND_WAIT_10" in snapshot["stdout"]
+    finally:
+        asyncio.run(manager.tool_manager.command_executor.close(timeout=5))
+
+
+@pytest.mark.parametrize(
+    ("keyword", "expected_status", "phase_name"),
+    [
+        ("test_workflow_success", "completed", "invoke_mock_agent"),
+        (
+            "test_workflow_provider_failure",
+            "failed",
+            "invoke_failing_mock_agent",
+        ),
+        ("test_workflow_cancel", "cancelled", "wait_for_mock_agent"),
+    ],
+)
+def test_mock_provider_workflow_keyword_uses_chat_tool_entrypoint(
+    tmp_path,
+    mock_config,
+    keyword,
+    expected_status,
+    phase_name,
+):
+    _base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path)
+    run_manager, _subagent_executor, workflow_manager = _register_agent_runtime(manager, [AgentDefinition(
+        name="workflow-worker",
+        system_prompt="Execute the deterministic mock task.",
+        tools=[],
+        permission_mode="auto_approve",
+    )])
+    conversation = _create_conversation(manager, tmp_path, keyword)
+
+    async def run_keyword():
+        chat_run = await run_manager.create_run(
+            conversation_id=conversation.metadata["id"],
+            kind=RunKind.CHAT,
+            anchor_node_id=conversation.current_node_id,
+            summary=keyword,
+        )
+        chunks = await _collect(manager.send_message_stream(
+            conversation.metadata["id"],
+            keyword,
+            model_id="mock-model",
+            provider_id="mock",
+            parent_node_id=conversation.current_node_id,
+            run_id=chat_run.run_id,
+        ))
+        workflow_runs = [
+            run
+            for run in run_manager.list_runs(conversation.metadata["id"])
+            if run["kind"] == RunKind.WORKFLOW.value
+            and run.get("created_by_run_id") == chat_run.run_id
+        ]
+        assert len(workflow_runs) == 1
+        workflow_run = workflow_runs[0]
+        if keyword == "test_workflow_cancel":
+            for _ in range(100):
+                if any(
+                    message.get("role") == "user"
+                    and message.get("content") == "test_sleep sleep=30"
+                    for request in state.requests
+                    for message in request.get("messages") or []
+                ):
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                raise AssertionError("workflow child did not reach the mock provider")
+            assert await workflow_manager.stop(workflow_run["run_id"])
+        result = await run_manager.wait_for_terminal_result(
+            workflow_run["run_id"],
+            timeout=10,
+        )
+        await run_manager.finish_run(chat_run.run_id, RunStatus.COMPLETED)
+        return chunks, workflow_run, result
+
+    chunks, workflow_run, result = asyncio.run(run_keyword())
+    assert f"{keyword} 已启动 workflow" in _content_of(chunks)
+    assert result["status"] == expected_status
+    timeline = run_manager.repository.get_timeline_snapshot(workflow_run["run_id"])
+    assert timeline is not None
+    assert timeline["state"]["workflow_phases"][0] == {
+        "state": "started",
+        "name": phase_name,
+    }
+    assert any(
+        message.get("role") == "user" and message.get("content") == keyword
+        for request in state.requests
+        for message in request.get("messages") or []
+    )
+
+
+def test_mock_provider_wait_agent_uses_compact_tool_result_contract(tmp_path, mock_config):
+    _base_url, state = mock_config
+    manager = _make_chat_manager(tmp_path)
+    run_manager, subagent_executor, workflow_manager = _register_agent_runtime(manager, [AgentDefinition(
+        name="explorer",
+        system_prompt="Execute the deterministic mock task.",
+        tools=[],
+        permission_mode="auto_approve",
+    )])
+    conversation = _create_conversation(manager, tmp_path, "mock wait agent contract")
+    keyword = "test_wait_agent sleep=0.01 wait=2"
+
+    async def run_keyword():
+        coordinator = RunStartCoordinator(run_manager)
+        request = Request({
+            "type": "http",
+            "method": "POST",
+            "path": f"/api/v1/conversations/{conversation.metadata['id']}/messages/runs",
+            "headers": [],
+            "query_string": b"",
+            "server": ("test", 80),
+            "client": ("test", 123),
+            "scheme": "http",
+            "root_path": "",
+            "http_version": "1.1",
+            "state": {"request_id": "mock-wait-agent-contract"},
+        })
+        response = await messages_route.start_message_run(
+            conversation_id=conversation.metadata["id"],
+            body=SendMessageRequest(
+                content=keyword,
+                parent_node_id=conversation.current_node_id,
+                provider_id="mock",
+                model_id="mock-model",
+                tool_permission_mode="auto_approve",
+            ),
+            http_request=request,
+            idempotency_key="mock-wait-agent-contract",
+            chat_manager=manager,
+            run_manager=run_manager,
+            coordinator=coordinator,
+            subagent_executor=subagent_executor,
+            workflow_manager=workflow_manager,
+        )
+        started = json.loads(response.body)
+        producer = coordinator.producer_registry.task_for(started["run_id"])
+        assert producer is not None
+        await producer
+        return started
+
+    started = asyncio.run(run_keyword())
+    parent_run = run_manager.get_run(started["run_id"])
+    assert parent_run is not None
+    assert parent_run["status"] == "completed"
+
+    parent_requests = [
+        request
+        for request in state.requests
+        if any(
+            message.get("role") == "user" and message.get("content") == keyword
+            for message in request.get("messages") or []
+        )
+    ]
+    assert len(parent_requests) == 3
+    final_tool_results = [
+        message["content"]
+        for message in parent_requests[-1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert len(final_tool_results) == 2
+    spawn_result = json.loads(final_tool_results[0])
+    assert list(spawn_result) == ["run_id"]
+    child_run_id = spawn_result["run_id"]
+    assert final_tool_results[0] == json.dumps(
+        {"run_id": child_run_id},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    assert json.loads(final_tool_results[1]) == {
+        "runs": [{
+            "run_id": child_run_id,
+            "status": "completed",
+            "content": "test_sleep 等待完成。",
+        }],
+    }
+
+    result_events = [
+        event for event in run_manager.read_events(started["run_id"])
+        if event.get("event_type") == "tool_result"
+    ]
+    assert len(result_events) == 2
+    assert [event["ref"] for event in result_events] == [0, 1]
+    assert all(event["status"] == "completed" for event in result_events)
+    assert all("data" not in event for event in result_events)
+    active_journal_names = {
+        path.name for path in run_manager.journal.list_run_files()
+    }
+    assert not any(
+        run_id in name
+        for run_id in (started["run_id"], child_run_id)
+        for name in active_journal_names
+    )
 
 
 def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_config):
@@ -834,13 +1313,50 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     )
     child_events = run_manager.read_events(child_run_id, 0)
     event_types = [
-        event.get("event_type") or event.get("type") or event.get("status")
+        event["event_type"]
         for event in child_events
     ]
     assert event_types[-1] == "run_finished"
-    assert event_types.index("reasoning") < event_types.index("tool_calls_committed")
+    assert event_types.index("reasoning_delta") < event_types.index("tool_calls_committed")
     assert event_types.index("tool_calls_committed") < event_types.index("tool_result")
     assert event_types.index("tool_result") < event_types.index("run_finished")
+    tool_events = [
+        event
+        for event in child_events
+        if event["event_type"]
+        in {
+            "tool_call_declared",
+            "tool_call_arguments",
+            "tool_calls_committed",
+            "tool_execution_started",
+            "tool_progress",
+            "tool_approval",
+            "tool_result",
+        }
+    ]
+    tool_event_types = [event["event_type"] for event in tool_events]
+    assert tool_event_types.count("tool_call_declared") == 1
+    assert tool_event_types.count("tool_call_arguments") == 1
+    assert tool_event_types.count("tool_calls_committed") == 1
+    assert tool_event_types.count("tool_execution_started") == 1
+    assert tool_event_types.count("tool_result") == 1
+    declared = next(event for event in tool_events if event.get("event_type") == "tool_call_declared")
+    committed = next(event for event in tool_events if event.get("event_type") == "tool_calls_committed")
+    started_event = next(event for event in tool_events if event.get("event_type") == "tool_execution_started")
+    result_event = next(event for event in tool_events if event.get("event_type") == "tool_result")
+    assert declared["ref"] == 0
+    assert declared["tool_call_id"]
+    assert declared["name"] == "read"
+    assert committed["refs"] == [0]
+    assert started_event["ref"] == 0
+    assert result_event["ref"] == 0
+    for event in tool_events:
+        if event is not declared:
+            assert "tool_call_id" not in event
+            assert "name" not in event
+        assert "function" not in event
+        assert "tool_call" not in event
+        assert "tool_calls" not in event
 
     process = next(
         item for item in child_transcript["items"]
@@ -914,7 +1430,7 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     )
 
 
-def test_long_reasoning_uses_compact_v1_run_journal(tmp_path, mock_config):
+def test_long_reasoning_uses_compact_v2_run_journal(tmp_path, mock_config):
     _base_url, _state = mock_config
     manager = _make_chat_manager(tmp_path)
     conversation = _create_conversation(manager, tmp_path, "mock long reasoning")
@@ -950,7 +1466,7 @@ def test_long_reasoning_uses_compact_v1_run_journal(tmp_path, mock_config):
         assert producer is not None
         for _ in range(100):
             if any(
-                event.get("event_type") == "reasoning"
+                event.get("event_type") == "reasoning_delta"
                 for event in run_manager.read_events(run["run_id"], 0)
             ):
                 break
@@ -966,7 +1482,8 @@ def test_long_reasoning_uses_compact_v1_run_journal(tmp_path, mock_config):
         assert run_id_bytes not in raw
         header = rows[0]
         reasoning_row = next(row for row in rows[1:] if row[1] == "reasoning_delta")
-        assert header["v"] == 1
+        assert header["v"] == 2
+        assert header["context"]["task"] == "test_long_reasoning pause=1"
         assert len(reasoning_row[2]["text"]) == 65536
         await producer
 
@@ -1042,7 +1559,7 @@ def test_shell_tool_default_background_timeout(tmp_path):
         "shell_initial_wait_seconds": 1.0,
     })
     result, executor = _run_shell_tool(tmp_path, config)
-    assert "moved to background" in result.lower()
+    assert json.loads(result) == {"command_run_id": "run-1"}
     # wait 使用配置的默认阈值（非模型参数）
     assert executor.wait_timeouts == [1.0]
 
@@ -1060,7 +1577,7 @@ def test_shell_tool_model_timeout_ignored(tmp_path):
         timeout_seconds=0.01,
         timeout=0.01,
     )
-    assert "moved to background" in result.lower()
+    assert json.loads(result) == {"command_run_id": "run-1"}
     # 模型传入的 timeout 被忽略：wait 仍收到配置阈值 1.0，而不是 0.01
     assert executor.wait_timeouts == [1.0]
 
@@ -1082,11 +1599,14 @@ def test_chat_manager_shell_long_running_background(tmp_path, mock_config):
 
         content = _content_of(chunks)
         assert "test_shell 命令执行完成。" in content
-        # 命令超过 1s 后台化阈值，结果回传含后台化提示
-        assert any(
-            "moved to background" in result.lower()
+        # 命令超过 1s 后台化阈值，结果回传唯一 command_run_id。
+        background_results = [
+            json.loads(result)
             for result in _tool_results_in(state)
-        )
+            if "command_run_id" in result
+        ]
+        assert background_results
+        assert all(list(result) == ["command_run_id"] for result in background_results)
     finally:
         asyncio.run(manager.tool_manager.command_executor.close(timeout=5))
 
@@ -1109,7 +1629,13 @@ def test_command_background_time_follows_config(tmp_path, mock_config):
         elapsed = time.perf_counter() - started
 
         assert "test_shell 命令执行完成。" in _content_of(chunks)
-        assert any("moved to background" in r.lower() for r in _tool_results_in(state))
+        background_results = [
+            json.loads(result)
+            for result in _tool_results_in(state)
+            if "command_run_id" in result
+        ]
+        assert background_results
+        assert all(list(result) == ["command_run_id"] for result in background_results)
         # 后台化在配置阈值触发：耗时 >= 阈值（1s），且远小于命令自身耗时（5s）
         assert 1.0 <= elapsed < 5.0
     finally:
@@ -1133,6 +1659,14 @@ def test_wait_agent_timeout_follows_config():
             kind=RunKind.SUBAGENT,
             anchor_node_id="node-1",
             summary="long running subagent",
+            metadata={
+                "delegated_task": "long running subagent",
+                "agent_name": "implementer",
+                "context_mode": "fresh",
+                "task_context_mode": "detached",
+                "delivery_policy": "notify",
+                "permission_mode": "default",
+            },
         )
         started = time.perf_counter()
         result = await runtime.wait_agent(
@@ -1148,6 +1682,6 @@ def test_wait_agent_timeout_follows_config():
         return result, time.perf_counter() - started
 
     result, elapsed = asyncio.run(run_case())
-    assert result["wait_status"] == "timeout"
+    assert result["runs"][0]["timed_out"] is True
     assert elapsed >= 0.4  # 等待满配置阈值
     assert elapsed < 2.0   # 未退化为默认 30s 或无限等待

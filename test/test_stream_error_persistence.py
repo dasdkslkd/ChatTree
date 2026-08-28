@@ -58,7 +58,9 @@ class FailThenSucceedProvider:
             raise RuntimeError("HTTP 400: reasoning_content missing")
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="retry answer",
+            content=None,
+            event_type="content_delta",
+            text="retry answer",
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,
@@ -148,7 +150,9 @@ class ErrorWithUsageProvider:
         )
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="partial",
+            content=None,
+            event_type="content_delta",
+            text="partial",
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,

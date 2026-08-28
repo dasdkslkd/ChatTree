@@ -240,7 +240,9 @@ class CapturingProvider:
         self.calls.append({"messages": messages, "kwargs": kwargs})
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="ok",
+            content=None,
+            event_type="content_delta",
+            text="ok",
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,
@@ -345,6 +347,7 @@ class WorkflowToolThenFinalProvider(CapturingProvider):
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=1,
+                event_type="tool_calls_committed",
                 tool_calls=[
                     {
                         "id": "call_agent_workflow",
@@ -362,7 +365,9 @@ class WorkflowToolThenFinalProvider(CapturingProvider):
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="workflow done",
+                content=None,
+                event_type="content_delta",
+                text="workflow done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -406,6 +411,7 @@ class EnterPlanThenWriteProvider(CapturingProvider):
                 conversation_id=stream_controller.conversation_id,
                 error=None,
                 tokens_used=1,
+                event_type="tool_calls_committed",
                 tool_calls=[
                     {
                         "id": "call_enter_plan",
@@ -429,7 +435,9 @@ class EnterPlanThenWriteProvider(CapturingProvider):
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="planning only",
+                content=None,
+                event_type="content_delta",
+                text="planning only",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -564,10 +572,19 @@ def test_send_message_stream_enter_plan_mode_blocks_same_round_edit(tmp_path: Pa
         )
     )
 
-    tool_results = [chunk["tool_call"] for chunk in chunks if chunk.get("event_type") == "tool_result"]
-    edit_result = next(item for item in tool_results if item["name"] == "edit")
-    assert "permission_denied" in edit_result["content"]
-    assert "plan mode" in edit_result["content"]
+    tool_names_by_ref = {
+        chunk["payload"]["ref"]: chunk["payload"]["name"]
+        for chunk in chunks
+        if chunk.get("event_type") == "tool_call_declared"
+    }
+    edit_result = next(
+        chunk["payload"]
+        for chunk in chunks
+        if chunk.get("event_type") == "tool_result"
+        and tool_names_by_ref.get(chunk["payload"]["ref"]) == "edit"
+    )
+    assert "permission_denied" in edit_result["output"]
+    assert "plan mode" in edit_result["output"]
     reloaded = manager.get_conversation(conversation.metadata["id"])
     current = reloaded.nodes[reloaded.current_node_id]
     assert current["tool_permission_mode"] == "plan"
@@ -617,7 +634,11 @@ def test_send_message_stream_allows_final_after_real_agent_workflow(tmp_path: Pa
         )
     )
 
-    content_chunks = [chunk.get("content") for chunk in chunks if chunk.get("content")]
+    content_chunks = [
+        chunk.get("text")
+        for chunk in chunks
+        if chunk.get("event_type") == "process_content_delta" and chunk.get("text")
+    ]
     assert "workflow done" in content_chunks
     assert len(model_manager.provider.calls) == 2
     reloaded = manager.get_conversation(conversation.metadata["id"])

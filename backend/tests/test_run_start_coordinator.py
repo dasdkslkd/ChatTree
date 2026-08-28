@@ -15,6 +15,7 @@ from backend.core.runs import (
     RunStartSchedulingError,
     RunStartSpec,
     RunStatus,
+    canonical_journal_header,
 )
 from backend.core.runs.repository import MemoryRunRepository
 
@@ -369,38 +370,27 @@ def test_close_cancels_bootstrap_and_terminalizes_reserved_run():
     asyncio.run(scenario())
 
 
-def test_close_during_post_commit_reservation_terminalizes_canonical_run():
+def test_reservation_creates_header_before_bootstrap():
     async def scenario() -> None:
         manager, registry, coordinator = _runtime()
-        reservation_committed = asyncio.Event()
-        never_release = asyncio.Event()
-        original_append_event = manager.append_event
+        release = asyncio.Event()
 
-        async def block_run_started(run_id, payload):
-            if payload.get("type") == "run_started":
-                reservation_committed.set()
-                await never_release.wait()
-            return await original_append_event(run_id, payload)
+        async def bootstrap(record):
+            path = manager.journal._path_for(record.conversation_id, record.run_id)
+            assert path.exists()
+            assert manager.read_events(record.run_id, 0) == []
 
-        manager.append_event = block_run_started
+            async def producer():
+                await release.wait()
+                await manager.finish_run(record.run_id, RunStatus.COMPLETED)
 
-        async def bootstrap(_record):
-            raise AssertionError("bootstrap must not run before reservation publishes")
+            return asyncio.create_task(producer())
 
-        start = asyncio.create_task(coordinator.start(_spec(), bootstrap))
-        await asyncio.wait_for(reservation_committed.wait(), timeout=1)
-        reserved = manager.list_runs()
-        assert len(reserved) == 1
-        assert reserved[0]["status"] == "running"
-
-        assert await coordinator.close(timeout=1) == ()
-        await asyncio.gather(start, return_exceptions=True)
-
-        canonical = manager.get_run(reserved[0]["run_id"])
-        assert canonical["status"] == "interrupted"
-        assert manager.read_events(canonical["run_id"], 0)[-1]["status"] == "interrupted"
-        assert await registry.close() == ()
-        await manager.close()
+        result = await coordinator.start(_spec(), bootstrap)
+        assert result.created is True
+        release.set()
+        await registry.task_for(result.run.run_id)
+        await _close(manager, registry, coordinator)
 
     asyncio.run(scenario())
 
@@ -435,6 +425,11 @@ def test_repository_loser_load_failure_does_not_interrupt_running_winner():
         )
         assert created is True
         manager = RunManager(repository=repository)
+        manager.journal.create_journal(
+            "conv-1",
+            winner["run_id"],
+            canonical_journal_header(winner),
+        )
         registry = ProducerRegistry.for_run_manager(manager)
         coordinator = RunStartCoordinator(manager, registry)
         bootstrap_calls = 0

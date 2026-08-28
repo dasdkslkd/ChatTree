@@ -8,6 +8,17 @@ from .idempotency import (
     fingerprint_run_request,
 )
 from .journal import RunJournal
+from .events import (
+    STREAM_TEXT_EVENT_TYPES,
+    TEXT_EVENT_TYPES,
+    TOOL_EVENT_TYPES,
+    ToolRefRegistry,
+    canonical_journal_context,
+    canonical_journal_header,
+    canonical_run_event,
+    canonical_stream_text_event,
+    canonical_usage_event,
+)
 from .run_manager import (
     RunManager,
     RunManagerClosingError,
@@ -23,7 +34,14 @@ from .start_service import (
     RunStartSpec,
     RunStartValidationError,
 )
-from .types import FINISHED_RUN_STATUSES, RunEvent, RunKind, RunRecord, RunStatus
+from .types import (
+    FINISHED_RUN_STATUSES,
+    RunEvent,
+    RunKind,
+    RunRecord,
+    RunStatus,
+    TerminalRunResult,
+)
 
 __all__ = [
     "RunEvent",
@@ -31,6 +49,10 @@ __all__ = [
     "RunIdempotency",
     "RunIdempotencyConflictError",
     "RunJournal",
+    "STREAM_TEXT_EVENT_TYPES",
+    "TEXT_EVENT_TYPES",
+    "TOOL_EVENT_TYPES",
+    "ToolRefRegistry",
     "RunKind",
     "RunManager",
     "RunManagerClosingError",
@@ -48,7 +70,13 @@ __all__ = [
     "RunStartSpec",
     "RunStartValidationError",
     "RunStatus",
+    "TerminalRunResult",
     "RunWriterConflictError",
     "FINISHED_RUN_STATUSES",
     "fingerprint_run_request",
+    "canonical_run_event",
+    "canonical_journal_context",
+    "canonical_journal_header",
+    "canonical_stream_text_event",
+    "canonical_usage_event",
 ]

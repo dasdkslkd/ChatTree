@@ -82,7 +82,9 @@ class FakeChatManager:
         try:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="first",
+                content=None,
+                event_type="process_content_delta",
+                text="first",
                 node_id="node-1",
                 conversation_id=kwargs["conversation_id"],
                 tokens_used=0,
@@ -90,7 +92,7 @@ class FakeChatManager:
             await self.allow_continue.wait()
             yield StreamChunk(
                 status=StreamStatus.COMPLETE,
-                content="second",
+                content=None,
                 node_id="node-1",
                 conversation_id=kwargs["conversation_id"],
                 tokens_used=1,
@@ -119,7 +121,9 @@ class DelayedStartChatManager:
         )
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="late",
+            content=None,
+            event_type="process_content_delta",
+            text="late",
             node_id="node-early",
             conversation_id=kwargs["conversation_id"],
             run_id=kwargs.get("run_id"),
@@ -134,20 +138,14 @@ class DelayedStartChatManager:
 
 class SideQuestionChatManager:
     async def send_message_stream(self, **kwargs):
-        for status, content in (
-            (StreamStatus.START, None),
-            (StreamStatus.CONTENT, "aside"),
-            (StreamStatus.COMPLETE, None),
-        ):
-            yield StreamChunk(
-                status=status,
-                content=content,
-                node_id=None,
-                target_node_id=None,
-                conversation_id=kwargs["conversation_id"],
-                run_id=kwargs.get("run_id"),
-                tokens_used=1 if status == StreamStatus.COMPLETE else 0,
-            )
+        yield StreamChunk(status=StreamStatus.START, content=None)
+        yield StreamChunk(
+            status=StreamStatus.CONTENT,
+            content=None,
+            event_type="process_content_delta",
+            text="aside",
+        )
+        yield StreamChunk(status=StreamStatus.COMPLETE, content=None, tokens_used=1)
 
 
 class FailingChatManager:
@@ -159,7 +157,9 @@ class IncompleteChatManager:
     async def send_message_stream(self, **kwargs):
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="partial",
+            content=None,
+            event_type="process_content_delta",
+            text="partial",
             node_id="node-incomplete",
             conversation_id=kwargs["conversation_id"],
             tokens_used=1,
@@ -189,7 +189,6 @@ def test_subscriber_disconnect_does_not_cancel_the_message_producer():
 
         assert parse_sse(await anext(stream))["type"] == "transcript_patch"
         assert parse_sse(await anext(stream))["type"] == "transcript_patch"
-        assert parse_sse(await anext(stream))["type"] == "transcript_patch"
         await stream.aclose()
 
         manager.allow_continue.set()
@@ -211,11 +210,11 @@ def test_run_event_subscription_replays_then_continues_live():
         )
         run, producer = await _start_test_producer(request, manager, run_manager)
         first = runs_route._subscribe_sse(run_manager, PatchAssembler(), run.run_id)
-        replayed = [await anext(first) for _ in range(3)]
+        replayed = [await anext(first) for _ in range(2)]
         await first.aclose()
 
         attached = runs_route._subscribe_sse(run_manager, PatchAssembler(), run.run_id)
-        assert [await anext(attached) for _ in range(3)] == replayed
+        assert [await anext(attached) for _ in range(2)] == replayed
         manager.allow_continue.set()
         while True:
             event = await anext(attached)
@@ -265,8 +264,12 @@ def test_side_question_run_does_not_bind_a_target_node():
         await producer
 
         events = run_manager.read_events(run.run_id)
-        assert events[0]["kind"] == "side_question"
-        assert [event.get("content") for event in events if event.get("status") == "content"] == ["aside"]
+        assert run.kind == RunKind.SIDE_QUESTION
+        assert [
+            event.get("text")
+            for event in events
+            if event.get("event_type") == "process_content_delta"
+        ] == ["aside"]
         assert run_manager.get_run(run.run_id)["target_node_id"] is None
 
     asyncio.run(scenario())
@@ -288,8 +291,8 @@ def test_direct_response_run_never_calls_the_chat_stream():
         await producer
 
         events = run_manager.read_events(run.run_id)
-        assert events[0]["kind"] == "direct_response"
-        assert any("ChatTree" in str(event.get("content") or "") for event in events)
+        assert run.kind == RunKind.DIRECT_RESPONSE
+        assert any("ChatTree" in str(event.get("text") or "") for event in events)
         assert run_manager.get_run(run.run_id)["target_node_id"] is None
 
     asyncio.run(scenario())

@@ -9,6 +9,103 @@ from backend.core.runs.repository import MemoryRunRepository
 from backend.core.tasks import TaskLifecycleStatus, TaskOutcome
 
 
+def _command_metadata():
+    return {
+        "command": "echo test",
+        "cwd": ".",
+        "shell": "powershell",
+    }
+
+
+def test_all_run_kinds_finish_with_one_terminal_event_and_no_result_copy():
+    contexts = {
+        RunKind.CHAT: {},
+        RunKind.SIDE_QUESTION: {},
+        RunKind.DIRECT_RESPONSE: {},
+        RunKind.SUBAGENT: {
+            "delegated_task": "test",
+            "agent_name": "implementer",
+            "context_mode": "fresh",
+            "task_context_mode": "detached",
+            "delivery_policy": "notify",
+            "permission_mode": "default",
+        },
+        RunKind.WORKFLOW_STEP: {
+            "delegated_task": "test",
+            "agent_name": "workflow-worker",
+            "context_mode": "fresh",
+            "task_context_mode": "detached",
+            "delivery_policy": "silent",
+            "permission_mode": "default",
+        },
+        RunKind.COMMAND: _command_metadata(),
+        RunKind.WORKFLOW: {
+            "script": "export default () => null",
+            "args": {},
+            "budget": {},
+        },
+    }
+
+    async def scenario():
+        repository = MemoryRunRepository()
+        manager = RunManager(repository=repository)
+        for kind, metadata in contexts.items():
+            run = await manager.create_run(
+                conversation_id=f"conv-{kind.value}",
+                kind=kind,
+                metadata=metadata,
+            )
+            if kind == RunKind.COMMAND:
+                await manager.append_event(run.run_id, {
+                    "event_type": "command_started",
+                    "pid": 1234,
+                })
+                await manager.append_event(run.run_id, {
+                    "event_type": "run_result",
+                    "data": {"exit_code": 0, "duration_seconds": 0.1},
+                })
+            elif kind == RunKind.WORKFLOW:
+                await manager.append_event(run.run_id, {
+                    "event_type": "run_result",
+                    "data": {"ok": True},
+                })
+            await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+            events = repository.read_events(run.run_id, 0)
+            assert len(events) == 1
+            assert events[0]["payload"]["event_type"] == "run_finished"
+            assert "terminal_result" not in events[0]["payload"]
+
+    asyncio.run(scenario())
+
+
+def test_run_manager_rejects_legacy_lifecycle_envelopes():
+    async def scenario():
+        manager = RunManager()
+        run = await manager.create_run(conversation_id="conv", kind=RunKind.CHAT)
+        with pytest.raises(ValueError, match="requires event_type"):
+            await manager.append_event(run.run_id, {"type": "run_stop_requested"})
+
+    asyncio.run(scenario())
+
+
+def test_run_creation_validates_v2_context_before_repository_write():
+    async def scenario():
+        repository = MemoryRunRepository()
+        manager = RunManager(repository=repository)
+
+        with pytest.raises(ValueError, match="shell"):
+            await manager.create_run(
+                conversation_id="conv",
+                kind=RunKind.COMMAND,
+                metadata={"command": "echo test", "cwd": "."},
+            )
+
+        assert repository.list_runs() == []
+        assert manager.list_runs() == []
+
+    asyncio.run(scenario())
+
+
 class FlakyFinishRepository:
     manages_task_bindings = False
 
@@ -47,9 +144,10 @@ class FlakyFinishRepository:
         return [{
             "event_index": terminal_index,
             "payload": {
-                "type": "run_finished",
-                "run_id": run_id,
+                "event_type": "run_finished",
+                "event_index": terminal_index,
                 "status": "completed",
+                "finished_at": 20.0,
             },
             "created_at": 20.0,
         }]
@@ -58,7 +156,19 @@ class FlakyFinishRepository:
 def test_finish_run_can_retry_after_repository_failure():
     async def scenario():
         manager = RunManager()
-        run = await manager.create_run(conversation_id="conv-1", kind=RunKind.COMMAND)
+        run = await manager.create_run(
+            conversation_id="conv-1",
+            kind=RunKind.COMMAND,
+            metadata=_command_metadata(),
+        )
+        await manager.append_event(run.run_id, {
+            "event_type": "command_started",
+            "pid": 1234,
+        })
+        await manager.append_event(run.run_id, {
+            "event_type": "run_result",
+            "data": {"exit_code": 0, "duration_seconds": 0.1},
+        })
         repository = FlakyFinishRepository(manager.get_run(run.run_id))
         manager.repository = repository
 
@@ -94,7 +204,19 @@ def test_in_memory_finish_does_not_publish_terminal_before_task_outcome():
         manager = RunManager()
         task_service = BlockingTaskService()
         manager.task_service = task_service
-        run = await manager.create_run(conversation_id="conv-1", kind=RunKind.COMMAND)
+        run = await manager.create_run(
+            conversation_id="conv-1",
+            kind=RunKind.COMMAND,
+            metadata=_command_metadata(),
+        )
+        await manager.append_event(run.run_id, {
+            "event_type": "command_started",
+            "pid": 1234,
+        })
+        await manager.append_event(run.run_id, {
+            "event_type": "run_result",
+            "data": {"exit_code": 0, "duration_seconds": 0.1},
+        })
 
         finishing = asyncio.create_task(manager.finish_run(run.run_id, RunStatus.COMPLETED))
         await task_service.entered.wait()
@@ -117,19 +239,21 @@ def test_create_run_cancellation_after_commit_interrupts_same_run():
         manager = RunManager()
         creation_committed = asyncio.Event()
         never_release = asyncio.Event()
-        original_append_event = manager.append_event
 
-        async def block_run_started(run_id, payload):
-            if payload.get("type") == "run_started":
+        class BlockingTaskService:
+            async def bind_in_memory_run(self, run_id, binding):
                 creation_committed.set()
                 await never_release.wait()
-            return await original_append_event(run_id, payload)
 
-        manager.append_event = block_run_started
+            async def handle_run_finished(self, run):
+                return None
+
+        manager.task_service = BlockingTaskService()
         creating = asyncio.create_task(
             manager.create_run(
                 conversation_id="conv-1",
                 kind=RunKind.CHAT,
+                task_binding={"step": 1},
             )
         )
         await asyncio.wait_for(creation_committed.wait(), timeout=1)
@@ -217,7 +341,7 @@ def test_finish_replaces_live_events_with_terminal_snapshot():
         )
         await manager.append_event(
             run.run_id,
-            {"status": "content", "content": "materialized"},
+            {"event_type": "process_content_delta", "text": "materialized"},
         )
 
         finished = await manager.finish_run(
@@ -231,7 +355,7 @@ def test_finish_replaces_live_events_with_terminal_snapshot():
         )
         events = repository.read_events(run.run_id, 0)
         assert len(events) == 1
-        assert events[0]["payload"]["type"] == "run_finished"
+        assert events[0]["payload"]["event_type"] == "run_finished"
         await manager.close()
 
     asyncio.run(scenario())

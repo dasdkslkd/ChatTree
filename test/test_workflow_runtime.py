@@ -136,7 +136,14 @@ def test_wait_agent_reads_completed_workflow_result():
                     cancellation_parent_run_id=kwargs.get("cancellation_parent_run_id"),
                     anchor_node_id=kwargs.get("parent_node_id"),
                     summary=str(kwargs.get("input_data") or "")[:80],
-                    metadata={"agent_name": kwargs.get("agent_name")},
+                    metadata={
+                        "delegated_task": str(kwargs.get("input_data") or ""),
+                        "agent_name": kwargs.get("agent_name"),
+                        "context_mode": "fresh",
+                        "task_context_mode": "detached",
+                        "delivery_policy": "silent",
+                        "permission_mode": "default",
+                    },
                 )
                 asyncio.create_task(self._complete(record.run_id, str(kwargs.get("input_data") or "")))
                 return {"run_id": record.run_id}
@@ -149,10 +156,10 @@ def test_wait_agent_reads_completed_workflow_result():
                     content = "和 = 0.8333333333"
                 else:
                     content = "0.5"
-                await run_manager.append_event(
-                    run_id,
-                    {"status": "complete", "event_type": "subagent_result", "content": content},
-                )
+                await run_manager.append_event(run_id, {
+                    "event_type": "process_content_delta",
+                    "text": content,
+                })
                 await run_manager.finish_run(run_id, RunStatus.COMPLETED)
 
         subagent_executor = FakeSubagentExecutor()
@@ -202,11 +209,9 @@ export default async function workflow(ctx) {
             timeout_seconds=3,
         )
 
-        assert result["status"] == "completed"
+        assert list(result) == ["runs"]
         workflow_result = result["runs"][0]
         assert workflow_result["status"] == "completed"
-        assert workflow_result["message_type"] == "result"
-        assert workflow_result["event_type"] == "workflow_result"
         assert workflow_result["result"]["integral_x"] == "0.5"
         assert workflow_result["result"]["integral_x2"] == "0.3333333333"
         assert workflow_result["result"]["sum"] == "和 = 0.8333333333"
@@ -246,6 +251,75 @@ def test_workflow_js_runner_phase_emits_start_and_end_events():
         assert result == "ok"
         assert [method for method, _ in bridge.methods] == ["phase_start", "phase_end"]
         assert bridge.methods[0][1] == {"name": "检查"}
+
+    asyncio.run(run())
+
+
+def test_workflow_runtime_bridge_emits_canonical_phase_and_log_events():
+    class DummySubagent:
+        pass
+
+    async def run():
+        run_manager = RunManager()
+        record = await run_manager.create_run(
+            conversation_id="conv-phase",
+            kind=RunKind.WORKFLOW,
+            metadata={
+                "script": "export default () => null",
+                "args": {},
+                "budget": {},
+            },
+        )
+        bridge = WorkflowRuntimeBridge(
+            workflow_run_id=record.run_id,
+            conversation_id="conv-phase",
+            parent_node_id=None,
+            run_manager=run_manager,
+            subagent_executor=DummySubagent(),
+        )
+        await bridge.handle_call("phase_start", {"name": "collect", "data": {"batch": 1}})
+        await bridge.handle_call("log", {"message": "collected", "data": {"count": 2}})
+        await bridge.handle_call("phase_end", {"name": "collect", "data": {"batch": 1}})
+
+        events = run_manager.read_events(record.run_id)
+        assert [event["event_type"] for event in events] == [
+            "workflow_phase",
+            "workflow_log",
+            "workflow_phase",
+        ]
+        assert events[0]["state"] == "started"
+        assert events[2]["state"] == "finished"
+
+    asyncio.run(run())
+
+
+def test_workflow_manager_exception_has_only_terminal_failure_event():
+    class DummySubagent:
+        pass
+
+    async def run():
+        run_manager = RunManager()
+        workflow = WorkflowManager(
+            run_manager=run_manager,
+            subagent_executor=DummySubagent(),
+        )
+        record = await workflow.start(
+            conversation_id="conv-failed-workflow",
+            script="""
+export default async function workflow(ctx) {
+  throw new Error('workflow boom');
+}
+""",
+        )
+        task = workflow.producer_registry.task_for(record["run_id"])
+        assert task is not None
+        await task
+
+        events = run_manager.read_events(record["run_id"])
+        assert [event.get("event_type") for event in events].count("run_finished") == 1
+        assert events[-1]["event_type"] == "run_finished"
+        assert events[-1]["status"] == "failed"
+        assert not any(event.get("event_type") == "run_result" for event in events)
 
     asyncio.run(run())
 
@@ -389,6 +463,11 @@ def test_stop_run_route_dispatches_workflow_stop():
         return await run_manager.create_run(
             conversation_id="conv",
             kind=RunKind.WORKFLOW,
+            metadata={
+                "script": "export default () => null",
+                "args": {},
+                "budget": {},
+            },
         )
 
     run_manager = RunManager()

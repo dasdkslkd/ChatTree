@@ -1,5 +1,5 @@
 # chat/chat_manager.py - 适配延迟加载
-from typing import Any, Callable, List, Optional, Dict, AsyncIterator
+from typing import Any, Callable, List, Mapping, Optional, Dict, AsyncIterator
 import uuid
 import asyncio
 import json
@@ -57,7 +57,6 @@ from .tool_result_format import (
     apply_round_tool_result_budget,
     build_model_visible_tool_result,
     persist_model_visible_tool_result,
-    parse_command_tool_result,
 )
 from ..config.types import (
     GenerationInfo,
@@ -75,6 +74,7 @@ from ..model.model_manager import ModelManager
 from ..model.model_metadata import ModelRouteError
 from ..model.usage import add_usage, cache_hit_rate, estimated_usage, usage_total
 from ..perf import get_profiler
+from ..runs.events import ToolRefRegistry, canonical_run_event
 from ..utils.logger import setup_logger
 from ..config.config import cfg
 from ..workspace import build_default_workspace, normalize_workspace
@@ -794,8 +794,9 @@ class ChatManager:
                     tokens_used = chunk.get("tokens_used", tokens_used) or tokens_used
                 if chunk.get("status") == StreamStatus.START:
                     continue
-                if chunk.get("content"):
-                    answer_parts.append(str(chunk.get("content") or ""))
+                if chunk.get("event_type") == "content_delta":
+                    answer_parts.append(str(chunk.get("text") or ""))
+                    chunk["event_type"] = "process_content_delta"
                 if chunk.get("status") == StreamStatus.COMPLETE:
                     if not chunk.get("tokens_used"):
                         chunk["tokens_used"] = tokens_used
@@ -1539,8 +1540,7 @@ class ChatManager:
         total_reasoning = ""
         tokens_used = 0
         usage_info = None
-        # 流式用量节流：首帧立即附带，之后每 2s 附带一次估算 usage_info，供前端状态条实时预览
-        last_usage_emit_ts = -1.0
+        last_emitted_usage_info: dict[str, Any] | None = None
         start_time = time()  # 记录开始时间
         generation_status = "completed"  # 默认状态
         error_message = None
@@ -1554,6 +1554,7 @@ class ChatManager:
             all_tool_messages: List[Message] = []
             completed_rounds: List[Dict[str, Any]] = []
             all_approval_events: List[Dict[str, Any]] = []
+            tool_refs = ToolRefRegistry()
             tool_round = 0
             model_round_index = 0
             plan_guard_nudge_count = 0
@@ -1586,15 +1587,17 @@ class ChatManager:
                 round_status = "completed"
                 round_finish_reason = None
                 complete_chunk = None
+                round_tokens_used = 0
+                round_usage_info = None
                 round_tool_calls: List[Dict[str, Any]] = []
                 round_output_items: List[Dict[str, Any]] = []
-                # 每轮重估当前 prompt 输入 token（含上一轮工具结果），供流式用量实时预览
+                # provider usage 以单次请求为边界；轮次结束后再统一累加为 run usage。
                 live_context_input_tokens = self._rough_token_count_for_messages(messages)
                 defer_round_content = await self._needs_plan_mode_nudge(
                     conversation_id,
                     new_node.get("tool_permission_mode"),
                 )
-                deferred_content_chunks: List[Dict[str, Any]] = []
+                guarded_content_chunks: List[Dict[str, Any]] = []
 
                 self._replace_main_runtime_context_message(
                     messages,
@@ -1658,10 +1661,7 @@ class ChatManager:
                                 )
                             round_output_items.append(output_item)
                             continue
-                        provider_tool_event = str(chunk.get("event_type") or "") in {
-                            "tool_call_start",
-                            "tool_call",
-                        }
+                        provider_tool_event = bool(chunk.get("tool_calls"))
                         if first_provider_chunk:
                             first_chunk_latency_ms = (perf_counter() - provider_started) * 1000.0
                             profiler.mark(
@@ -1674,7 +1674,8 @@ class ChatManager:
                                 latency_ms=round(first_chunk_latency_ms, 3),
                             )
                             first_provider_chunk = False
-                        if r := chunk.get("reasoning"):
+                        event_type = str(chunk.get("event_type") or "")
+                        if event_type == "reasoning_delta" and (r := chunk.get("text")):
                             if first_token_latency_ms is None:
                                 first_token_latency_ms = (perf_counter() - provider_started) * 1000.0
                                 profiler.record({
@@ -1707,7 +1708,7 @@ class ChatManager:
                             provider_reasoning_chars += len(str(r))
                             round_reasoning += r
                             total_reasoning += r
-                        if data := chunk.get("content"):
+                        if event_type == "content_delta" and (data := chunk.get("text")):
                             if first_token_latency_ms is None:
                                 first_token_latency_ms = (perf_counter() - provider_started) * 1000.0
                                 profiler.record({
@@ -1741,16 +1742,20 @@ class ChatManager:
                             total_content += data
                             round_content += data
                         if chunk.get("tool_calls"):
+                            if event_type != "tool_calls_committed":
+                                raise RuntimeError(
+                                    "provider tool calls must use tool_calls_committed"
+                                )
+                            if round_tool_calls:
+                                raise RuntimeError(
+                                    "provider emitted more than one tool call batch in a round"
+                                )
                             provider_tool_call_chunks += 1
                             provider_tool_event = True
-                            round_tool_calls = self._merge_tool_call_lists(round_tool_calls, chunk.get("tool_calls") or [])
-                        elif chunk.get("tool_call"):
-                            provider_tool_call_chunks += 1
-                            provider_tool_event = True
-                            embedded = chunk.get("tool_call") or {}
-                            if embedded.get("tool_calls"):
-                                round_tool_calls = self._merge_tool_call_lists(round_tool_calls, embedded.get("tool_calls") or [])
-
+                            round_tool_calls = [
+                                deepcopy(dict(call))
+                                for call in chunk.get("tool_calls") or []
+                            ]
                         chunk_metadata = chunk.get("metadata")
                         if isinstance(chunk_metadata, dict) and chunk_metadata.get("finish_reason"):
                             round_finish_reason = str(chunk_metadata["finish_reason"]).strip().lower()
@@ -1759,9 +1764,8 @@ class ChatManager:
                         if chunk_status == StreamStatus.START:
                             continue
                         if chunk_status in {StreamStatus.ERROR, StreamStatus.STOPPED, StreamStatus.COMPLETE}:
-                            tokens_used = chunk.get("tokens_used") or tokens_used
-                            usage_info = chunk.get("usage_info") or usage_info
-                            tokens_used = usage_total(usage_info, tokens_used)
+                            round_tokens_used = chunk.get("tokens_used") or round_tokens_used
+                            round_usage_info = chunk.get("usage_info") or round_usage_info
                         if chunk_status == StreamStatus.ERROR:
                             generation_status = "error"
                             error_message = chunk.get("error")
@@ -1793,15 +1797,12 @@ class ChatManager:
                             chunk["run_id"] = run_id
                         if provider_tool_event:
                             continue
-                        if defer_round_content and chunk.get("content"):
-                            deferred_content_chunks.append(dict(chunk))
-                        else:
-                            now = perf_counter()
-                            if now - last_usage_emit_ts >= 2.0:
-                                last_usage_emit_ts = now
-                                output_tokens = _estimate_stream_tokens(total_reasoning) + _estimate_stream_tokens(total_content)
-                                chunk["usage_info"] = estimated_usage(live_context_input_tokens + output_tokens, output_tokens)
-                            yield chunk
+                        if event_type == "content_delta" and chunk.get("text"):
+                            chunk["event_type"] = "process_content_delta"
+                            if defer_round_content:
+                                guarded_content_chunks.append(dict(chunk))
+                                continue
+                        yield chunk
                 finish_reason = round_finish_reason
                 if round_finish_reason == "tool_calls" and not round_tool_calls:
                     generation_status = "error"
@@ -1817,7 +1818,7 @@ class ChatManager:
                 provider_content_tokens = _estimate_stream_tokens(round_content)
                 provider_reasoning_tokens = _estimate_stream_tokens(round_reasoning)
                 provider_estimated_output_tokens = provider_content_tokens + provider_reasoning_tokens
-                provider_usage_output_tokens = _usage_output_tokens(usage_info)
+                provider_usage_output_tokens = _usage_output_tokens(round_usage_info)
                 provider_output_tokens = provider_usage_output_tokens or provider_estimated_output_tokens
                 provider_tpm = (
                     (provider_output_tokens * 60000.0) / provider_duration_ms
@@ -1849,7 +1850,7 @@ class ChatManager:
                     tool_call_chunks=provider_tool_call_chunks,
                     finish_reason=round_finish_reason,
                     cache_hit_rate=(
-                        round(rate, 4) if (rate := cache_hit_rate(usage_info)) is not None else None
+                        round(rate, 4) if (rate := cache_hit_rate(round_usage_info)) is not None else None
                     ),
                 )
                 if task_turn_context.current_task is None:
@@ -1877,6 +1878,31 @@ class ChatManager:
                 }
                 completed_rounds.append(round_record)
                 model_round_index += 1
+
+                if round_usage_info is None or usage_total(round_usage_info) == 0:
+                    estimated_total = round_tokens_used or (
+                        live_context_input_tokens + provider_estimated_output_tokens
+                    )
+                    round_usage_info = estimated_usage(
+                        estimated_total,
+                        min(provider_estimated_output_tokens, estimated_total),
+                    )
+                usage_info = add_usage(usage_info, round_usage_info)
+                tokens_used = usage_total(usage_info)
+                if usage_info != last_emitted_usage_info:
+                    last_emitted_usage_info = dict(usage_info)
+                    yield StreamChunk(
+                        status=StreamStatus.CONTENT,
+                        content=None,
+                        node_id=new_node["id"],
+                        target_node_id=new_node["id"],
+                        conversation_id=conversation_id,
+                        run_id=run_id,
+                        error=None,
+                        tokens_used=0,
+                        event_type="usage_updated",
+                        usage_info=usage_info,
+                    )
 
                 if round_status != "completed":
                     final_content = round_content
@@ -1913,13 +1939,15 @@ class ChatManager:
                         total_content = guard_message
                         yield StreamChunk(
                             status=StreamStatus.CONTENT,
-                            content=guard_message,
+                            content=None,
                             node_id=new_node["id"],
                             target_node_id=new_node["id"],
                             conversation_id=conversation_id,
                             run_id=run_id,
                             error=None,
                             tokens_used=0,
+                            event_type="process_content_delta",
+                            text=guard_message,
                         )
                         if complete_chunk:
                             complete_chunk["conversation_id"] = conversation_id
@@ -1933,8 +1961,8 @@ class ChatManager:
                     ):
                         round_record["reasoning_order"] = process_order
                         process_order += 1
-                    for deferred_chunk in deferred_content_chunks:
-                        yield deferred_chunk
+                    for content_chunk in guarded_content_chunks:
+                        yield content_chunk
                     final_content = round_content
                     persisted_final_content = round_content
                     if complete_chunk:
@@ -1946,8 +1974,8 @@ class ChatManager:
 
                 if not self.tool_manager:
                     logger.warning("Model requested tools but no ToolManager is configured")
-                    for deferred_chunk in deferred_content_chunks:
-                        yield deferred_chunk
+                    for content_chunk in guarded_content_chunks:
+                        yield content_chunk
                     final_content = round_content
                     persisted_final_content = round_content
                     if complete_chunk:
@@ -1979,10 +2007,9 @@ class ChatManager:
                 )
 
                 if not round_text_is_intermediate:
-                    for deferred_chunk in deferred_content_chunks:
-                        yield deferred_chunk
+                    for content_chunk in guarded_content_chunks:
+                        yield content_chunk
                 tool_round += 1
-                tool_round_id = f"{run_id or new_node['id']}:tool-round-{tool_round}"
                 if (
                     (model_route.get("reasoning_profile") or {}).get("strict")
                     and (model_route.get("reasoning_profile") or {}).get("carrier")
@@ -1999,12 +2026,10 @@ class ChatManager:
                     "model_route_id": model_route["route_id"],
                     "model_state_items": round_output_items,
                     "tool_round": tool_round,
-                    "tool_round_id": tool_round_id,
                 })
                 if round_text_is_intermediate:
-                    for deferred_chunk in deferred_content_chunks:
-                        deferred_chunk.setdefault("event_type", "process_content")
-                        yield deferred_chunk
+                    for content_chunk in guarded_content_chunks:
+                        yield content_chunk
                 if round_reasoning:
                     round_record["reasoning_order"] = process_order
                     process_order += 1
@@ -2031,35 +2056,27 @@ class ChatManager:
                     for call in round_tool_calls
                     if not is_housekeeping_tool(str((call.get("function") or {}).get("name") or ""))
                 ]
-                if public_tool_calls:
-                    yield StreamChunk(
-                        status=StreamStatus.CONTENT,
-                        content=None,
+                tool_events, _ = tool_refs.declare_round(public_tool_calls)
+                tool_ref_by_call_id = {
+                    str(call.get("id") or ""): tool_refs.ref_for(call.get("id"))
+                    for call in public_tool_calls
+                }
+                round_record["tool_refs"] = dict(tool_ref_by_call_id)
+                for tool_event in tool_events:
+                    yield self._run_event_stream_chunk(
+                        tool_event,
                         node_id=new_node["id"],
-                        target_node_id=new_node["id"],
                         conversation_id=conversation_id,
                         run_id=run_id,
-                        error=None,
-                        tokens_used=0,
-                        event_type="tool_calls_committed",
-                        tool_calls=public_tool_calls,
-                        tool_round=tool_round,
-                        tool_round_id=tool_round_id,
                     )
                 approval_events: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
-                round_run_context = {
-                    **tool_run_context,
-                    "tool_round": tool_round,
-                    "tool_round_id": tool_round_id,
-                }
+                round_run_context = dict(tool_run_context)
 
                 async def emit_tool_event(event: Dict[str, Any]):
-                    event = dict(event)
-                    event.setdefault("tool_round", tool_round)
-                    event.setdefault("tool_round_id", tool_round_id)
                     await approval_events.put(event)
                     if (
-                        event.get("event_type") == "tool_approval_request"
+                        event.get("event_type") == "tool_approval"
+                        and event.get("phase") == "requested"
                         and await controller.is_stopped()
                     ):
                         approval_manager = getattr(
@@ -2080,15 +2097,16 @@ class ChatManager:
                         tool_call_count=len(round_tool_calls),
                     ):
                         return await self._execute_tool_calls(
-                        round_tool_calls,
-                        node_id=new_node["id"],
-                        conversation_id=conversation_id,
-                        emit_event=emit_tool_event,
-                        workspace=workspace_context,
-                        permission_mode=new_node.get("tool_permission_mode") or "default",
-                        run_context=round_run_context,
-                        task_turn_context=task_turn_context,
-                    )
+                            round_tool_calls,
+                            node_id=new_node["id"],
+                            conversation_id=conversation_id,
+                            emit_event=emit_tool_event,
+                            workspace=workspace_context,
+                            permission_mode=new_node.get("tool_permission_mode") or "default",
+                            run_context=round_run_context,
+                            tool_refs=tool_ref_by_call_id,
+                            task_turn_context=task_turn_context,
+                        )
 
                 execute_task = asyncio.create_task(
                     execute_tool_calls_with_perf()
@@ -2111,21 +2129,23 @@ class ChatManager:
                             await asyncio.sleep(0)
                             if event_get_task.done():
                                 event = event_get_task.result()
-                                if str(event.get("event_type", "")).startswith("tool_approval_"):
+                                if event.get("event_type") == "tool_approval":
                                     all_approval_events.append(deepcopy(event))
-                                yield self._tool_event_stream_chunk(
+                                yield self._run_event_stream_chunk(
                                     event,
                                     node_id=new_node["id"],
                                     conversation_id=conversation_id,
+                                    run_id=run_id,
                                 )
                             while not approval_events.empty():
                                 event = approval_events.get_nowait()
-                                if str(event.get("event_type", "")).startswith("tool_approval_"):
+                                if event.get("event_type") == "tool_approval":
                                     all_approval_events.append(deepcopy(event))
-                                yield self._tool_event_stream_chunk(
+                                yield self._run_event_stream_chunk(
                                     event,
                                     node_id=new_node["id"],
                                     conversation_id=conversation_id,
+                                    run_id=run_id,
                                 )
                             if not execute_task.done():
                                 execute_task.cancel()
@@ -2144,33 +2164,36 @@ class ChatManager:
                             break
                         if event_get_task in done:
                             event = event_get_task.result()
-                            if str(event.get("event_type", "")).startswith("tool_approval_"):
+                            if event.get("event_type") == "tool_approval":
                                 all_approval_events.append(deepcopy(event))
-                            yield self._tool_event_stream_chunk(
+                            yield self._run_event_stream_chunk(
                                 event,
                                 node_id=new_node["id"],
                                 conversation_id=conversation_id,
+                                run_id=run_id,
                             )
                             event_get_task = asyncio.create_task(approval_events.get())
                         if execute_task in done:
                             if event_get_task.done():
                                 event = event_get_task.result()
-                                if str(event.get("event_type", "")).startswith("tool_approval_"):
+                                if event.get("event_type") == "tool_approval":
                                     all_approval_events.append(deepcopy(event))
-                                yield self._tool_event_stream_chunk(
+                                yield self._run_event_stream_chunk(
                                     event,
                                     node_id=new_node["id"],
                                     conversation_id=conversation_id,
+                                    run_id=run_id,
                                 )
                                 event_get_task = asyncio.create_task(approval_events.get())
                             while not approval_events.empty():
                                 event = approval_events.get_nowait()
-                                if str(event.get("event_type", "")).startswith("tool_approval_"):
+                                if event.get("event_type") == "tool_approval":
                                     all_approval_events.append(deepcopy(event))
-                                yield self._tool_event_stream_chunk(
+                                yield self._run_event_stream_chunk(
                                     event,
                                     node_id=new_node["id"],
                                     conversation_id=conversation_id,
+                                    run_id=run_id,
                                 )
                             tool_messages = await execute_task
                             next_permission_mode = self._permission_mode_after_plan_tools(
@@ -2288,6 +2311,20 @@ class ChatManager:
                 append_to_existing_node=append_to_existing_node,
             )
 
+        final_usage_info = usage_info or estimated_usage(tokens_used)
+        if final_usage_info != last_emitted_usage_info:
+            yield StreamChunk(
+                status=StreamStatus.CONTENT,
+                content=None,
+                node_id=new_node["id"],
+                target_node_id=new_node["id"],
+                conversation_id=conversation_id,
+                run_id=run_id,
+                error=None,
+                tokens_used=0,
+                event_type="usage_updated",
+                usage_info=final_usage_info,
+            )
         for terminal_chunk in pending_terminal_chunks:
             yield terminal_chunk
 
@@ -3473,83 +3510,32 @@ class ChatManager:
 
         return microcompact_messages(msg_dict)
 
-    def _merge_tool_call_lists(
-        self,
-        current: List[Dict[str, Any]],
-        incoming: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
-        merged = [deepcopy(call) for call in current]
-        index_by_id = {
-            str(call.get("id")): index
-            for index, call in enumerate(merged)
-            if call.get("id")
-        }
-        for call in incoming:
-            call_copy = deepcopy(call)
-            call_id = str(call_copy.get("id") or "")
-            if call_id and call_id in index_by_id:
-                merged[index_by_id[call_id]] = call_copy
-            else:
-                if call_id:
-                    index_by_id[call_id] = len(merged)
-                merged.append(call_copy)
-        return merged
-
-    def _tool_event_stream_chunk(
+    def _run_event_stream_chunk(
         self,
         event: Dict[str, Any],
         *,
         node_id: str,
         conversation_id: str,
+        run_id: Optional[str],
     ) -> StreamChunk:
+        event_type = str(event.get("event_type") or "")
+        payload = {
+            key: deepcopy(value)
+            for key, value in event.items()
+            if key != "event_type"
+        }
+        canonical_run_event(event_type, payload)
         return StreamChunk(
             status=StreamStatus.CONTENT,
             content=None,
             node_id=node_id,
             conversation_id=conversation_id,
-            run_id=event.get("run_id"),
+            run_id=run_id,
             error=None,
             tokens_used=0,
-            event_type=event.get("event_type"),
-            approval=event.get("approval"),
-            tool_call=event.get("tool_call"),
-            tool_calls=event.get("tool_calls"),
-            tool_round=event.get("tool_round"),
-            tool_round_id=event.get("tool_round_id"),
+            event_type=event_type,
+            payload=payload,
         )
-
-    def _tool_observation_event(
-        self,
-        event: Dict[str, Any],
-        *,
-        tool_call: Dict[str, Any],
-        name: str,
-    ) -> Dict[str, Any]:
-        fn = tool_call.get("function") or {}
-        tool_call_id = str(tool_call.get("id") or event.get("tool_call_id") or "")
-        incoming = event.get("tool_call") if isinstance(event.get("tool_call"), dict) else {}
-        payload = dict(incoming)
-        payload.setdefault("id", tool_call_id)
-        payload.setdefault("tool_call_id", tool_call_id)
-        payload.setdefault("name", name)
-        payload.setdefault("type", tool_call.get("type") or "function")
-        payload.setdefault(
-            "function",
-            {
-                "name": name,
-                "arguments": fn.get("arguments") or "",
-            },
-        )
-        for key in ("status", "progress", "content_delta", "error"):
-            if key in event:
-                payload[key] = event[key]
-        return {
-            "event_type": event.get("event_type") or "tool_progress",
-            "run_id": event.get("run_id"),
-            "tool_round": event.get("tool_round"),
-            "tool_round_id": event.get("tool_round_id"),
-            "tool_call": payload,
-        }
 
     def _model_visible_tool_message(
         self,
@@ -3603,6 +3589,7 @@ class ChatManager:
         workspace: Optional[Dict[str, Any]] = None,
         permission_mode: PermissionMode = "default",
         run_context: Optional[Dict[str, Any]] = None,
+        tool_refs: Optional[Mapping[str, int]] = None,
         task_turn_context: Optional[TaskTurnContext] = None,
     ) -> List[Message]:
         results: list[Optional[Message]] = [None] * len(tool_calls)
@@ -3625,6 +3612,7 @@ class ChatManager:
                 workspace=workspace,
                 permission_mode=mode,
                 run_context=run_context,
+                tool_ref=(tool_refs or {}).get(str(tool_call.get("id") or "")),
             )
 
         for wave in waves:
@@ -3694,6 +3682,7 @@ class ChatManager:
         workspace: Optional[Dict[str, Any]] = None,
         permission_mode: PermissionMode = "default",
         run_context: Optional[Dict[str, Any]] = None,
+        tool_ref: Optional[int] = None,
     ) -> Message:
         fn = tool_call.get("function") or {}
         name = str(fn.get("name") or "")
@@ -3722,20 +3711,39 @@ class ChatManager:
                 )
         loop = asyncio.get_running_loop()
         pending_observation_futures: list[Any] = []
+        last_progress_event: Dict[str, Any] | None = None
 
         async def emit_tool_observation(event: Dict[str, Any]) -> None:
-            if emit_event is None or is_housekeeping_tool(name):
+            nonlocal last_progress_event
+            if emit_event is None or tool_ref is None or is_housekeeping_tool(name):
                 return
-            event = dict(event)
-            event.setdefault("run_id", call_run_context.get("run_id"))
-            event.setdefault("tool_round", call_run_context.get("tool_round"))
-            event.setdefault("tool_round_id", call_run_context.get("tool_round_id"))
-            payload = self._tool_observation_event(
-                event,
-                tool_call=tool_call,
-                name=name,
-            )
-            result = emit_event(payload)
+            progress = event.get("progress")
+            if not isinstance(progress, dict):
+                return
+            progress_data = dict(progress)
+            phase = str(progress_data.pop("phase", "") or "")
+            if not phase:
+                return
+            payload: Dict[str, Any] = {"ref": tool_ref, "phase": phase}
+            message = progress_data.pop("message", None)
+            if message:
+                payload["message"] = str(message)
+            completed = progress_data.pop("completed", progress_data.pop("completed_files", None))
+            total = progress_data.pop("total", progress_data.pop("target_count", None))
+            if isinstance(completed, int) and not isinstance(completed, bool):
+                payload["completed"] = completed
+            if isinstance(total, int) and not isinstance(total, bool):
+                payload["total"] = total
+            progress_data.pop("elapsed_ms", None)
+            if progress_data:
+                payload["data"] = progress_data
+            if phase == "running" and set(payload) == {"ref", "phase"}:
+                return
+            canonical = canonical_run_event("tool_progress", payload)
+            if canonical == last_progress_event:
+                return
+            last_progress_event = canonical
+            result = emit_event(canonical)
             if isawaitable(result):
                 await result
 
@@ -3754,52 +3762,34 @@ class ChatManager:
                 pending_observation_futures.clear()
                 await asyncio.gather(
                     *(asyncio.wrap_future(future) for future in futures),
-                    return_exceptions=True,
                 )
 
         call_run_context["tool_event_sink"] = schedule_tool_observation
 
-        await emit_tool_observation({
-            "event_type": "tool_call_start",
-            "status": "running",
-        })
-        await emit_tool_observation({
-            "event_type": "tool_progress",
-            "status": "running",
-            "progress": {
-                "phase": "started",
-                "elapsed_ms": 0,
-            },
-        })
-
-        heartbeat_stop = asyncio.Event()
-
-        async def progress_heartbeat() -> None:
-            started_at = perf_counter()
-            try:
-                try:
-                    await asyncio.wait_for(heartbeat_stop.wait(), timeout=1.5)
-                    return
-                except asyncio.TimeoutError:
-                    pass
-                while not heartbeat_stop.is_set():
-                    await emit_tool_observation({
-                        "event_type": "tool_progress",
-                        "status": "running",
-                        "progress": {
-                            "phase": "running",
-                            "elapsed_ms": int((perf_counter() - started_at) * 1000),
-                        },
-                    })
-                    try:
-                        await asyncio.wait_for(heartbeat_stop.wait(), timeout=1.0)
-                        break
-                    except asyncio.TimeoutError:
-                        continue
-            except asyncio.CancelledError:
-                raise
-
-        heartbeat_task = asyncio.create_task(progress_heartbeat())
+        if emit_event is not None and tool_ref is not None and not is_housekeeping_tool(name):
+            started_event = emit_event(canonical_run_event(
+                "tool_execution_started",
+                {"ref": tool_ref},
+            ))
+            if isawaitable(started_event):
+                await started_event
+            agent_action = str(arguments.get("action") or "") if name == "agent" else ""
+            if name == "wait_agent" or agent_action == "wait":
+                child_run_ids = [
+                    str(value)
+                    for value in arguments.get("run_ids") or []
+                    if value
+                ]
+                waiting_payload: Dict[str, Any] = {
+                    "ref": tool_ref,
+                    "phase": "waiting_child",
+                    "message": "Waiting for child run completion.",
+                }
+                if child_run_ids:
+                    waiting_payload["data"] = {"child_run_ids": child_run_ids}
+                waiting_event = emit_event(canonical_run_event("tool_progress", waiting_payload))
+                if isawaitable(waiting_event):
+                    await waiting_event
         profiler = get_profiler()
         tool_call_attrs = {
             "conversation_id": conversation_id,
@@ -3810,7 +3800,7 @@ class ChatManager:
             "permission_mode": permission_mode,
             **summarize_tool_arguments(name, arguments),
         }
-        tool_call_started = perf_counter()
+        tool_started_at = perf_counter()
         profiler.mark("chat.tool_call.start", **tool_call_attrs)
         try:
             if tool_orchestrator:
@@ -3822,6 +3812,7 @@ class ChatManager:
                     workspace=workspace,
                     permission_mode=permission_mode,
                     run_context=call_run_context,
+                    tool_ref=tool_ref,
                 )
                 model_message = self._model_visible_tool_message(
                     message,
@@ -3858,47 +3849,66 @@ class ChatManager:
                     tool_call_id=tool_call.get("id"),
                     run_context=call_run_context,
                 )
+        except asyncio.CancelledError:
+            await flush_tool_observations()
+            if emit_event is not None and tool_ref is not None and not is_housekeeping_tool(name):
+                cancelled_event = emit_event(canonical_run_event("tool_result", {
+                    "ref": tool_ref,
+                    "status": "cancelled",
+                    "output": "",
+                }))
+                if isawaitable(cancelled_event):
+                    await cancelled_event
+            raise
         except Exception as exc:
             profiler.record({
                 "type": "span",
                 "name": "chat.tool_call",
-                "duration_ms": (perf_counter() - tool_call_started) * 1000.0,
+                "duration_ms": (perf_counter() - tool_started_at) * 1000.0,
                 "attrs": {**tool_call_attrs, "error_type": type(exc).__name__},
             })
             await flush_tool_observations()
-            await emit_tool_observation({
-                "event_type": "tool_call_error",
-                "status": "error",
-                "error": str(exc),
-            })
+            if emit_event is not None and tool_ref is not None and not is_housekeeping_tool(name):
+                failed_event = emit_event(canonical_run_event("tool_result", {
+                    "ref": tool_ref,
+                    "status": "failed",
+                    "output": "",
+                    "error": str(exc) or exc.__class__.__name__,
+                }))
+                if isawaitable(failed_event):
+                    await failed_event
             raise
-        finally:
-            heartbeat_stop.set()
-            heartbeat_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat_task
 
         profiler.record({
             "type": "span",
             "name": "chat.tool_call",
-            "duration_ms": (perf_counter() - tool_call_started) * 1000.0,
+            "duration_ms": (perf_counter() - tool_started_at) * 1000.0,
             "attrs": {**tool_call_attrs, **summarize_tool_result(model_message.get("raw_content"))},
         })
         await flush_tool_observations()
         parsed_result = self._parse_structured_tool_result(model_message.get("raw_content"))
-        result_status = "error" if isinstance(parsed_result, dict) and parsed_result.get("error") else "done"
-        await emit_tool_observation({
-            "event_type": "tool_result",
-            "status": result_status,
-            "tool_call": {
-                "tool_call_id": model_message.get("tool_call_id"),
-                "name": model_message.get("name"),
-                "content": model_message.get("content"),
-                "raw_content": model_message.get("raw_content"),
-                "model_visible_content": model_message.get("model_visible_content"),
-                "tool_result_id": model_message.get("tool_result_id"),
-            },
-        })
+        if emit_event is not None and tool_ref is not None and not is_housekeeping_tool(name):
+            output = str(model_message.get("model_visible_content") or model_message.get("content") or "")
+            raw_output = str(model_message.get("raw_content") or output)
+            error = parsed_result.get("error") if isinstance(parsed_result, dict) else None
+            result_payload: Dict[str, Any] = {
+                "ref": tool_ref,
+                "status": "failed" if error else "completed",
+                "output": output,
+            }
+            if raw_output != output:
+                result_payload["raw_output"] = raw_output
+            if model_message.get("tool_result_id"):
+                result_payload["result_id"] = str(model_message["tool_result_id"])
+            if error:
+                result_payload["error"] = (
+                    str(error.get("message") or error.get("type") or error)
+                    if isinstance(error, dict)
+                    else str(error)
+                )
+            completed_event = emit_event(canonical_run_event("tool_result", result_payload))
+            if isawaitable(completed_event):
+                await completed_event
         return model_message
 
     def _tool_capabilities_for_runtime(
@@ -3923,10 +3933,6 @@ class ChatManager:
             except json.JSONDecodeError:
                 return {"arguments": raw_arguments}
         return {"arguments": raw_arguments}
-
-    def _format_messages_for_api(self, messages: List[Message]) -> List[Message]:
-        """兼容旧调试脚本：消息在当前实现中已是 provider 可接收格式。"""
-        return messages
 
     def _update_token_stats_for_conversation(self, conversation: Conversation, provider: str, tokens: int):
         """更新token统计（使用指定的 conversation）"""

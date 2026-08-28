@@ -212,9 +212,9 @@ class StreamController:
 class StreamChunk(TypedDict, total=False):
     """流式数据块
 
-    total=False：新增字段均为可选，保持向后兼容。当前文本路径只填写
-    status/content/node_id/conversation_id/error/tokens_used；event_type/
-    reasoning/tool_call/approval 留给推理、工具与审批事件，缺省时读取方按文本处理。
+    模型文本事件使用明确的 event_type + text；content 仅用于 start/terminal
+    等流控制投影。provider 完成的工具调用使用 tool_calls，规范 run 工具事件
+    使用 event_type + payload，二者不会交叉复用字段。
     """
     status: StreamStatus
     content: Optional[str]
@@ -227,13 +227,10 @@ class StreamChunk(TypedDict, total=False):
     conversation_id: Optional[str]
     error: Optional[str]
     tokens_used: int  # 当前chunk的token数
-    event_type: Optional[str]            # "text" | "reasoning" | "tool_calls_committed" | "tool_call_start" | "tool_call" | "tool_result" | "tool_approval_request" | "tool_approval_result"，缺省按 text
-    reasoning: Optional[str]             # 推理增量
-    tool_call: Optional[Dict[str, Any]]  # 工具调用增量/完整载荷
-    tool_calls: Optional[List[Dict[str, Any]]]  # 完整工具调用列表（provider 聚合后填充）
-    tool_round: Optional[int]            # 已提交工具轮次，1-based
-    tool_round_id: Optional[str]         # 同一工具轮从 committed 到 result 的稳定 ID
-    approval: Optional[Dict[str, Any]]   # 工具审批请求/结果载荷
+    event_type: Optional[str]
+    text: Optional[str]                  # reasoning/content/process-content 增量的唯一文本字段
+    tool_calls: Optional[List[Dict[str, Any]]]  # provider 缓冲完成后的工具调用列表
+    payload: Optional[Dict[str, Any]]    # 规范 run 事件 payload
     plan_id: Optional[str]
     tool_permission_mode: Optional[str]  # 当前节点工具权限模式发生变化时随流同步
     task_context_mode: Optional[str]

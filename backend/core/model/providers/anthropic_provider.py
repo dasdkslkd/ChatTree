@@ -262,7 +262,6 @@ class AnthropicProvider(BaseProvider):
 
             tool_blocks: Dict[int, Dict[str, Any]] = {}
             native_blocks: Dict[int, Dict[str, Any]] = {}
-            tool_call_started = False
             stream_policy = RetryPolicy.from_config(self.config)
             retry_failures = 0
 
@@ -287,16 +286,7 @@ class AnthropicProvider(BaseProvider):
                             if isinstance(block, dict):
                                 native_blocks[index] = deepcopy(block)
                             if block.get("type") == "tool_use":
-                                if not tool_call_started:
-                                    tool_call_started = True
-                                    attempt_had_output = True
-                                    yield StreamChunk(
-                                        status=StreamStatus.CONTENT, content=None,
-                                        node_id=stream_controller.node_id if stream_controller else None,
-                                        conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                        error=None, tokens_used=0,
-                                        event_type="tool_call_start",
-                                    )
+                                attempt_had_output = True
                                 tool_blocks[index] = {
                                     "id": block.get("id", f"toolu_{index}"),
                                     "type": "function",
@@ -348,7 +338,7 @@ class AnthropicProvider(BaseProvider):
                                         node_id=stream_controller.node_id if stream_controller else None,
                                         conversation_id=stream_controller.conversation_id if stream_controller else None,
                                         error=None, tokens_used=0,
-                                        event_type="reasoning", reasoning=thinking,
+                                        event_type="reasoning_delta", text=thinking,
                                     )
                                 continue
                             if delta.get("type") == "signature_delta" or "signature" in delta:
@@ -376,10 +366,11 @@ class AnthropicProvider(BaseProvider):
                                     )
                                     return
                                 yield StreamChunk(
-                                    status=StreamStatus.CONTENT, content=text,
+                                    status=StreamStatus.CONTENT, content=None,
                                     node_id=stream_controller.node_id if stream_controller else None,
                                     conversation_id=stream_controller.conversation_id if stream_controller else None,
                                     error=None, tokens_used=token_delta,
+                                    event_type="content_delta", text=text,
                                 )
                         elif etype == "content_block_stop":
                             index = int(event.get("index", 0))
@@ -394,21 +385,7 @@ class AnthropicProvider(BaseProvider):
                             if tool_call and tool_call.get("function", {}).get("name"):
                                 if not tool_call["function"]["arguments"]:
                                     tool_call["function"]["arguments"] = "{}"
-                                tool_calls = [
-                                    dict(call)
-                                    for _, call in sorted(tool_blocks.items(), key=lambda item: item[0])
-                                    if call.get("function", {}).get("name")
-                                ]
                                 attempt_had_output = True
-                                yield StreamChunk(
-                                    status=StreamStatus.CONTENT, content=None,
-                                    node_id=stream_controller.node_id if stream_controller else None,
-                                    conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                    error=None, tokens_used=0,
-                                    event_type="tool_call",
-                                    tool_call={"tool_calls": tool_calls},
-                                    tool_calls=tool_calls,
-                                )
                         elif etype == "message_delta":
                             observed_finish_reason = (event.get("delta") or {}).get("stop_reason")
                             if observed_finish_reason:
@@ -462,6 +439,22 @@ class AnthropicProvider(BaseProvider):
                 usage_info = estimated_usage(total_tokens)
             if tool_blocks and finish_reason in {None, "stop"}:
                 finish_reason = "tool_calls"
+            tool_calls = [
+                dict(call)
+                for _, call in sorted(tool_blocks.items(), key=lambda item: item[0])
+                if call.get("function", {}).get("name")
+            ]
+            if tool_calls:
+                yield StreamChunk(
+                    status=StreamStatus.CONTENT,
+                    content=None,
+                    node_id=stream_controller.node_id if stream_controller else None,
+                    conversation_id=stream_controller.conversation_id if stream_controller else None,
+                    error=None,
+                    tokens_used=0,
+                    event_type="tool_calls_committed",
+                    tool_calls=tool_calls,
+                )
             ordered_blocks = [
                 block
                 for _, block in sorted(native_blocks.items())

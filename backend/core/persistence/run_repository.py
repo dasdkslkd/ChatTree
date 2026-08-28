@@ -14,6 +14,7 @@ from backend.core.runs.idempotency import (
     RunReferenceConversationMismatchError,
     RunReferenceNotFoundError,
 )
+from backend.core.runs.events import decode_event_row, encode_event_row
 from backend.core.runs.timeline import validate_terminal_timeline_snapshot
 
 from .blob_store import BlobStore
@@ -701,20 +702,15 @@ class SQLiteRunRepository:
         created_at: float,
     ) -> Any:
         event_payload = dict(payload)
-        event_payload.setdefault("run_id", run_id)
-        event_payload.setdefault("conversation_id", run["conversation_id"])
-        event_payload.setdefault("kind", run["kind"])
-        event_payload.setdefault("target_node_id", run["target_node_id"])
+        payload_index = event_payload.get("event_index")
+        if payload_index is not None and int(payload_index) != event_index:
+            raise ValueError("terminal event index does not match SQL event index")
         event_payload["event_index"] = event_index
+        encoded_row = encode_event_row(event_payload)
+        event_type = encoded_row[1]
         stored = self._store_text_content(
             conn,
-            self._json_field(event_payload) or "{}",
-        )
-        event_type = str(
-            event_payload.get("type")
-            or event_payload.get("event_type")
-            or event_payload.get("status")
-            or "event"
+            self._json_field(encoded_row[2]) or "{}",
         )
         conn.execute(
             """
@@ -752,7 +748,11 @@ class SQLiteRunRepository:
         payload_text = row["payload_inline"]
         if payload_text is None and row["payload_blob_id"]:
             payload_text = BlobStore(self.persistence).get_text(row["payload_blob_id"])
-        payload = self._load_json(payload_text) or {}
+        payload = decode_event_row([
+            row["event_index"],
+            row["event_type"],
+            self._load_json(payload_text) or {},
+        ])
         return {
             "id": row["id"],
             "run_id": row["run_id"],

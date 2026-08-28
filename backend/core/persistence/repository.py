@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 from .blob_store import BlobStore
 from .content import store_text_content
 from .database import SQLitePersistence
-from ..chat.tool_result_format import _strip_diff_snapshot
+from ..chat.tool_result_format import _strip_diff_snapshot, tool_result_preview
 from ..runs.timeline import persistent_tool_call_id
 
 
@@ -18,49 +18,6 @@ _UNSET = object()
 
 def _role_value(role: Any) -> str:
     return str(getattr(role, "value", role))
-
-
-def tool_result_preview(output: str, limit: int = 4096) -> str:
-    value = output or ""
-    if len(value) <= limit:
-        return value
-    try:
-        payload = json.loads(value)
-    except (TypeError, json.JSONDecodeError):
-        return value[:limit]
-    if not isinstance(payload, (dict, list)):
-        return value[:limit]
-
-    def compact(item: Any, string_limit: int, item_limit: int) -> Any:
-        if isinstance(item, dict):
-            compacted = {}
-            for key, child in item.items():
-                child_limit = item_limit
-                if key == "files" and isinstance(child, list) and all(isinstance(entry, dict) for entry in child):
-                    child_limit = len(child)
-                compacted[key] = compact(child, string_limit, child_limit)
-            return compacted
-        if isinstance(item, list):
-            return [compact(child, string_limit, item_limit) for child in item[:item_limit]]
-        if isinstance(item, str) and len(item) > string_limit:
-            return f"{item[:max(0, string_limit - 1)]}…"
-        return item
-
-    for string_limit, item_limit in ((1024, 20), (512, 10), (256, 5), (128, 3), (64, 2), (32, 1)):
-        preview = json.dumps(
-            compact(payload, string_limit, item_limit),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        if len(preview) <= limit:
-            return preview
-
-    fallback = {"truncated": True, "preview": value[:limit // 2]}
-    preview = json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
-    while len(preview) > limit:
-        fallback["preview"] = fallback["preview"][:-(len(preview) - limit)]
-        preview = json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
-    return preview
 
 
 class ChatRepository:
@@ -1204,24 +1161,25 @@ class ChatRepository:
         tool_calls: List[Dict[str, Any]],
         tool_messages: List[Dict[str, Any]],
         approval_events: List[Dict[str, Any]],
+        tool_refs: Dict[str, int],
         generation_status: str,
     ) -> None:
         """持久化工具调用与结果元数据。"""
         approval_status_by_call_id: Dict[str, str] = {}
+        call_id_by_ref = {ref: call_id for call_id, ref in tool_refs.items()}
         for event in approval_events:
-            approval = event.get("approval") if isinstance(event, dict) else None
-            if not isinstance(approval, dict):
+            if not isinstance(event, dict) or event.get("event_type") != "tool_approval":
                 continue
-            tool_call_id = str(approval.get("tool_call_id") or "")
+            tool_call_id = str(call_id_by_ref.get(event.get("ref")) or "")
             if not tool_call_id:
                 continue
-            if event.get("event_type") == "tool_approval_request":
+            phase = str(event.get("phase") or "")
+            if phase == "requested":
                 approval_status_by_call_id[tool_call_id] = "waiting_approval"
                 continue
-            status = str(approval.get("status") or "")
-            if status == "approved":
+            if phase == "reused" or event.get("decision") == "approved":
                 approval_status_by_call_id[tool_call_id] = "approved"
-            elif status in {"denied", "expired", "cancelled", "rejected"}:
+            elif event.get("decision") in {"denied", "expired", "cancelled"}:
                 approval_status_by_call_id[tool_call_id] = "rejected"
         result_call_ids = {
             str(message.get("tool_call_id") or "")
@@ -1433,6 +1391,7 @@ class ChatRepository:
                     tool_calls=round_calls,
                     tool_messages=round_tool_messages,
                     approval_events=list(approval_events or []),
+                    tool_refs=dict(round_data.get("tool_refs") or {}),
                     generation_status=generation_status,
                 )
             self.persist_model_state_items(
@@ -1450,6 +1409,7 @@ class ChatRepository:
                 tool_calls=[],
                 tool_messages=remaining_tool_messages,
                 approval_events=list(approval_events or []),
+                tool_refs={},
                 generation_status=generation_status,
             )
 

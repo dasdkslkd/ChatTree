@@ -19,6 +19,7 @@ from backend.core.runs import (
     RunStartSpec,
     RunStartValidationError,
     RunStatus,
+    canonical_run_event,
 )
 from .js_runner import WorkflowJsRunner, WorkflowScriptError
 from .runtime_bridge import WorkflowRuntimeBridge
@@ -249,6 +250,7 @@ class WorkflowManager:
             str(delivery_policy or "auto")
         ).value
         metadata = {
+            "script": script,
             "args": normalized_args,
             "budget": normalized_budget,
             "permission_mode": permission_mode,
@@ -361,7 +363,6 @@ class WorkflowManager:
     ) -> None:
         final_status = RunStatus.COMPLETED
         final_error = None
-        notification_payload: Optional[Dict[str, Any]] = None
         try:
             bridge = WorkflowRuntimeBridge(
                 workflow_run_id=run_id,
@@ -373,49 +374,25 @@ class WorkflowManager:
                 max_parallel=int(budget.get("max_parallel") or 8),
                 permission_mode=permission_mode,
             )
-            await self.run_manager.append_event(run_id, {
-                "status": "start",
-                "event_type": "workflow_start",
-                "content": None,
-            })
             result = await asyncio.wait_for(
                 self.runner.run(script=script, args=args, budget=budget, bridge=bridge),
                 timeout=int(budget.get("max_seconds") or 600),
             )
             if await self.run_manager.is_stop_requested(run_id):
                 final_status = RunStatus.CANCELLED
-                notification_payload = {
-                    "status": "stopped",
-                    "event_type": "workflow_cancelled",
-                    "content": "",
-                }
-                await self.run_manager.append_event(run_id, notification_payload)
                 return
-            notification_payload = {
-                "status": "complete",
-                "event_type": "workflow_result",
-                "content": _result_preview(result),
-                "result": result,
-            }
-            await self.run_manager.append_event(run_id, notification_payload)
+            await self.run_manager.append_event(
+                run_id,
+                canonical_run_event("run_result", {
+                    "content": _result_preview(result),
+                    "data": result,
+                }),
+            )
         except asyncio.CancelledError:
             final_status = RunStatus.CANCELLED
-            notification_payload = {
-                "status": "stopped",
-                "event_type": "workflow_cancelled",
-                "content": "",
-            }
-            await self.run_manager.append_event(run_id, notification_payload)
         except Exception as exc:
             final_status = RunStatus.FAILED
             final_error = str(exc) or exc.__class__.__name__
-            notification_payload = {
-                "status": "error",
-                "event_type": "workflow_error",
-                "content": "",
-                "error": final_error,
-            }
-            await self.run_manager.append_event(run_id, notification_payload)
         finally:
             await self.run_manager.finish_run(run_id, final_status, final_error)
 

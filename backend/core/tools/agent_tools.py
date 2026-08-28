@@ -25,6 +25,14 @@ def _invalid_arguments(message: str) -> str:
     return json.dumps({"error": {"type": "invalid_arguments", "message": message}}, ensure_ascii=False)
 
 
+def _json_result(result: Any) -> str:
+    return json.dumps(
+        result,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
 def _source_from_context(context: Dict[str, Any]) -> AgentSource:
     from backend.core.agents.types import AgentSource
 
@@ -146,13 +154,7 @@ class AgentTool(AgentRuntimeTool):
                 task_generation_id=_context_task_generation(context),
                 task_revision=_context_task_revision(context),
             )
-            return json.dumps({
-                "run_id": run.get("run_id"),
-                "kind": run.get("kind", "workflow"),
-                "status": run.get("status"),
-                "step": run.get("step"),
-                "message": "Workflow started. Its result will be delivered back to this conversation when complete.",
-            }, ensure_ascii=False)
+            return _json_result(run)
         return _invalid_arguments("action must be spawn, wait, list, message, input, followup, resume, close, interrupt, or workflow")
 
 
@@ -226,7 +228,7 @@ class SpawnAgentTool(AgentRuntimeTool):
                 task_generation_id=_context_task_generation(context),
                 task_revision=_context_task_revision(context),
             )
-            return json.dumps(result, ensure_ascii=False)
+            return _json_result(result)
         except Exception as exc:
             return json.dumps({"error": {"type": type(exc).__name__, "message": str(exc)}}, ensure_ascii=False)
 
@@ -280,7 +282,7 @@ class WaitAgentTool(AgentRuntimeTool):
             run_ids=[str(run_id) for run_id in run_ids],
             timeout_seconds=float(kwargs.get("timeout_seconds") or self._agent_runtime.default_wait_timeout_seconds),
         )
-        return json.dumps(result, ensure_ascii=False)
+        return _json_result(result)
 
 
 class ListAgentsTool(AgentRuntimeTool):

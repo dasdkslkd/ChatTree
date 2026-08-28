@@ -13,6 +13,58 @@ def tool_result_preview_chars() -> int:
     return int(tools_config.get("max_result_length", 8000))
 
 
+def tool_result_preview(output: str, limit: int = 4096) -> str:
+    value = output or ""
+    if len(value) <= limit:
+        return value
+    try:
+        payload = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return value[:limit]
+    if not isinstance(payload, (dict, list)):
+        return value[:limit]
+
+    def compact(item: Any, string_limit: int, item_limit: int) -> Any:
+        if isinstance(item, dict):
+            compacted = {}
+            for key, child in item.items():
+                child_limit = item_limit
+                if key == "files" and isinstance(child, list) and all(
+                    isinstance(entry, dict) for entry in child
+                ):
+                    child_limit = len(child)
+                compacted[key] = compact(child, string_limit, child_limit)
+            return compacted
+        if isinstance(item, list):
+            return [compact(child, string_limit, item_limit) for child in item[:item_limit]]
+        if isinstance(item, str) and len(item) > string_limit:
+            return f"{item[:max(0, string_limit - 1)]}…"
+        return item
+
+    for string_limit, item_limit in (
+        (1024, 20),
+        (512, 10),
+        (256, 5),
+        (128, 3),
+        (64, 2),
+        (32, 1),
+    ):
+        preview = json.dumps(
+            compact(payload, string_limit, item_limit),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if len(preview) <= limit:
+            return preview
+
+    fallback = {"truncated": True, "preview": value[:limit // 2]}
+    preview = json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
+    while len(preview) > limit:
+        fallback["preview"] = fallback["preview"][:-(len(preview) - limit)]
+        preview = json.dumps(fallback, ensure_ascii=False, separators=(",", ":"))
+    return preview
+
+
 def round_tool_result_budget_chars() -> int:
     tools_config = cfg.data.get("tools", {}) if isinstance(cfg.data, dict) else {}
     default_budget = tool_result_preview_chars() * 4
@@ -28,55 +80,11 @@ def read_tool_result_hint(tool_result_id: str, offset: int = 0) -> str:
     return f"read({args})"
 
 
-def parse_command_tool_result(raw_result: str) -> Optional[Dict[str, Any]]:
-    try:
-        parsed = json.loads(raw_result)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    command_keys = {"command", "cwd", "exit_code", "stdout", "stderr", "timed_out"}
-    if not command_keys.issubset(parsed.keys()):
-        return None
-    return parsed
-
-
-def format_command_tool_result(*, raw_result: str, tool_result_id: str) -> str:
-    parsed = parse_command_tool_result(raw_result)
-    if parsed is None:
-        return raw_result
-    stdout = str(parsed.get("stdout") or "")
-    stderr = str(parsed.get("stderr") or "")
-    lines = [f"Exit code: {parsed.get('exit_code', '')}"]
-    if parsed.get("timed_out"):
-        lines.append("Timed out: true")
-    if stdout:
-        lines.extend(["Stdout:", stdout])
-    if stderr:
-        lines.extend(["Stderr:", stderr])
-    content = "\n".join(lines)
-    preview_chars = tool_result_preview_chars()
-    if len(content) <= preview_chars:
-        return content
-    return "\n".join([
-        content[:preview_chars],
-        f"tool_result_id: {tool_result_id}",
-        f"read_more: {read_tool_result_hint(tool_result_id, 0)}",
-    ])
-
-
 def format_persisted_tool_result(
     *,
     raw_result: str,
     tool_result_id: str,
 ) -> str:
-    command_result = parse_command_tool_result(raw_result)
-    if command_result is not None:
-        return format_command_tool_result(
-            raw_result=raw_result,
-            tool_result_id=tool_result_id,
-        )
-
     preview_chars = tool_result_preview_chars()
     if len(raw_result) <= preview_chars:
         return raw_result

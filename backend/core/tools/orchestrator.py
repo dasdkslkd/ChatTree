@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, Optional
 
 from backend.core.perf import get_profiler
 from backend.core.config.types import Message, Role
+from backend.core.runs.events import canonical_run_event
 from backend.core.shell_profile import ShellProfileResolver
 from backend.core.tools.security.approval import ApprovalManager, ApprovalRequest
 from backend.core.tools.security.command_policy import CommandPolicy
@@ -100,6 +101,7 @@ class ToolOrchestrator:
         workspace: Optional[Dict[str, Any]] = None,
         permission_mode: PermissionMode = "default",
         run_context: Optional[Dict[str, Any]] = None,
+        tool_ref: Optional[int] = None,
     ) -> Message:
         name = _tool_name(tool_call)
         arguments = normalize_tool_arguments(
@@ -167,26 +169,18 @@ class ToolOrchestrator:
             name,
             command_policy_ask=command_policy_ask,
         )
-        if session_allow_applies and emit_event is not None:
+        if session_allow_applies and emit_event is not None and tool_ref is not None:
             await _maybe_await(
-                emit_event(
-                    {
-                        "event_type": "tool_approval_reused",
-                        "approval": {
-                            "conversation_id": conversation_id,
-                            "node_id": node_id,
-                            "tool_call_id": tool_call_id,
-                            "tool_name": name,
-                            "grant_scope": "session",
-                            "reason": "Session approval grant reused.",
-                            **_approval_source_payload(run_context),
-                        },
-                    }
-                )
+                emit_event(canonical_run_event("tool_approval", {
+                    "ref": tool_ref,
+                    "phase": "reused",
+                    "scope": "session",
+                    "reason": "Session approval grant reused.",
+                }))
             )
 
         if decision.behavior == "ask" and not session_allow_applies:
-            if emit_event is None:
+            if emit_event is None or tool_ref is None:
                 return _tool_message(
                     name=name,
                     tool_call_id=tool_call_id,
@@ -213,12 +207,20 @@ class ToolOrchestrator:
             approval_wait_task = self.approval_manager.begin_request(approval_request)
             try:
                 await _maybe_await(
-                    emit_event(
-                        {
-                            "event_type": "tool_approval_request",
-                            "approval": approval_request.to_payload(),
-                        }
-                    )
+                    emit_event(canonical_run_event("tool_approval", {
+                        "ref": tool_ref,
+                        "phase": "requested",
+                        "approval_id": approval_request.id,
+                        "risk_level": approval_request.risk_level,
+                        "reason": approval_request.reason,
+                        "suggested_actions": list(approval_request.suggested_actions),
+                        "created_at": approval_request.created_at,
+                        **(
+                            {"expires_at": approval_request.expires_at}
+                            if approval_request.expires_at is not None
+                            else {}
+                        ),
+                    }))
                 )
                 with profiler.span(
                     "tool.approval_wait",
@@ -235,21 +237,17 @@ class ToolOrchestrator:
                         await approval_wait_task
                 raise
             await _maybe_await(
-                emit_event(
-                    {
-                        "event_type": "tool_approval_result",
-                        "approval": {
-                            "id": approval_request.id,
-                            "status": approval.status,
-                            "grant_scope": approval.scope,
-                            "tool_name": approval_request.tool_name,
-                            "tool_call_id": approval_request.tool_call_id,
-                            "conversation_id": approval_request.conversation_id,
-                            "node_id": approval_request.node_id,
-                            **_approval_source_payload(run_context),
-                        },
-                    }
-                )
+                emit_event(canonical_run_event("tool_approval", {
+                    "ref": tool_ref,
+                    "phase": "resolved",
+                    "approval_id": approval_request.id,
+                    "decision": approval.status,
+                    **(
+                        {"scope": approval.scope}
+                        if approval.status == "approved" and approval.scope is not None
+                        else {}
+                    ),
+                }))
             )
 
             if approval.status != "approved":

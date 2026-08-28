@@ -506,7 +506,7 @@ def test_openai_tool_call_delta_aggregation():
     }]
 
 
-def test_openai_stream_emits_tool_call_start_before_final_tool_call():
+def test_openai_stream_emits_one_complete_tool_call_batch():
     async def run_case():
         provider = OpenAICompatibleProvider(_provider_config(), _route("openai_chat_completions"))
 
@@ -541,6 +541,12 @@ def test_openai_stream_emits_tool_call_start_before_final_tool_call():
                     "finish_reason": "tool_calls",
                 }],
             }
+            yield {
+                "choices": [{
+                    "delta": {},
+                    "finish_reason": "tool_calls",
+                }],
+            }
 
         provider._iter_sse_events = fake_iter_sse_events
         chunks = []
@@ -554,17 +560,13 @@ def test_openai_stream_emits_tool_call_start_before_final_tool_call():
 
         event_types = [chunk.get("event_type") for chunk in chunks if chunk.get("event_type")]
         assert event_types == [
-            "tool_call_start",
-            "tool_call",
-            "tool_call",
+            "content_delta",
+            "tool_calls_committed",
         ]
-        tool_call_chunks = [chunk for chunk in chunks if chunk.get("event_type") == "tool_call"]
+        tool_call_chunks = [chunk for chunk in chunks if chunk.get("event_type") == "tool_calls_committed"]
+        assert len(tool_call_chunks) == 1
         assert tool_call_chunks[0]["tool_calls"][0]["function"]["name"] == "web_search"
-        assert tool_call_chunks[0]["tool_calls"][0]["function"]["arguments"] == ""
         assert tool_call_chunks[-1]["tool_calls"][0]["function"]["arguments"] == "{\"query\":\"ChatTree\"}"
-        tool_call_index = next(i for i, chunk in enumerate(chunks) if chunk.get("event_type") == "tool_call")
-        start_index = next(i for i, chunk in enumerate(chunks) if chunk.get("event_type") == "tool_call_start")
-        assert start_index < tool_call_index
         assert chunks[-1]["metadata"]["finish_reason"] == "tool_calls"
 
     asyncio.run(run_case())
@@ -591,8 +593,12 @@ def test_openai_stream_preserves_provider_reasoning_without_user_control():
             )
         ]
 
-        assert [chunk.get("reasoning") for chunk in chunks if chunk.get("reasoning")] == ["plain answer"]
-        assert not [chunk for chunk in chunks if chunk.get("content")]
+        assert [
+            chunk.get("text")
+            for chunk in chunks
+            if chunk.get("event_type") == "reasoning_delta"
+        ] == ["plain answer"]
+        assert not [chunk for chunk in chunks if chunk.get("event_type") == "content_delta"]
         assert chunks[-1]["metadata"]["finish_reason"] == "stop"
 
     asyncio.run(run_case())
@@ -655,13 +661,17 @@ def test_openai_stream_preserves_requested_reasoning_field_as_reasoning():
             )
         ]
 
-        assert [chunk.get("reasoning") for chunk in chunks if chunk.get("reasoning")] == ["actual reasoning"]
-        assert not [chunk for chunk in chunks if chunk.get("content")]
+        assert [
+            chunk.get("text")
+            for chunk in chunks
+            if chunk.get("event_type") == "reasoning_delta"
+        ] == ["actual reasoning"]
+        assert not [chunk for chunk in chunks if chunk.get("event_type") == "content_delta"]
 
     asyncio.run(run_case())
 
 
-def test_openai_responses_stream_emits_tool_call_start_before_final_tool_call():
+def test_openai_responses_stream_emits_one_complete_tool_call_batch():
     async def run_case():
         provider = OpenAICompatibleProvider(_provider_config(), _route("openai_responses"))
 
@@ -713,14 +723,12 @@ def test_openai_responses_stream_emits_tool_call_start_before_final_tool_call():
 
         event_types = [chunk.get("event_type") for chunk in chunks if chunk.get("event_type")]
         assert event_types == [
-            "tool_call_start",
-            "tool_call",
-            "tool_call",
+            "content_delta",
+            "tool_calls_committed",
             "model_output_item",
         ]
-        tool_call_chunks = [chunk for chunk in chunks if chunk.get("event_type") == "tool_call"]
+        tool_call_chunks = [chunk for chunk in chunks if chunk.get("event_type") == "tool_calls_committed"]
         assert tool_call_chunks[0]["tool_calls"][0]["function"]["name"] == "web_search"
-        assert tool_call_chunks[0]["tool_calls"][0]["function"]["arguments"] == ""
         assert tool_call_chunks[-1]["tool_calls"][0]["function"]["arguments"] == "{\"query\":\"ChatTree\"}"
 
     asyncio.run(run_case())
@@ -757,10 +765,18 @@ def test_openai_responses_completed_payload_supplies_missing_summary_and_final_t
             )
         ]
 
-        assert [chunk.get("reasoning") for chunk in chunks if chunk.get("reasoning")] == [
+        assert [
+            chunk.get("text")
+            for chunk in chunks
+            if chunk.get("event_type") == "reasoning_delta"
+        ] == [
             "completed only summary"
         ]
-        assert [chunk.get("content") for chunk in chunks if chunk.get("content")] == ["completed only answer"]
+        assert [
+            chunk.get("text")
+            for chunk in chunks
+            if chunk.get("event_type") == "content_delta"
+        ] == ["completed only answer"]
         output_item = next(
             chunk["output_item"]
             for chunk in chunks
@@ -841,7 +857,7 @@ def test_gemini_build_body_includes_tools_and_normalizes_role_enum():
     assert body["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
 
 
-def test_anthropic_stream_tool_call_snapshots_keep_previous_tools():
+def test_anthropic_stream_emits_one_complete_tool_call_batch():
     async def run_case():
         class SnapshotProvider(AnthropicProvider):
             async def _iter_sse_events(self, *_args, **_kwargs):
@@ -871,7 +887,8 @@ def test_anthropic_stream_tool_call_snapshots_keep_previous_tools():
             )
         ]
 
-        tool_chunks = [chunk for chunk in chunks if chunk.get("event_type") == "tool_call"]
+        tool_chunks = [chunk for chunk in chunks if chunk.get("event_type") == "tool_calls_committed"]
+        assert len(tool_chunks) == 1
         assert [call["function"]["name"] for call in tool_chunks[-1]["tool_calls"]] == ["first", "second"]
         assert chunks[-1]["metadata"]["finish_reason"] == "tool_calls"
 

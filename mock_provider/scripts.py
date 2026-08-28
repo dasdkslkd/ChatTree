@@ -15,10 +15,10 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from .workflows import MOCK_WORKFLOW_SCRIPTS
 
 # ── 输出段类型 ──────────────────────────────────────────────────────────
 
@@ -71,8 +71,20 @@ class Malformed:
     line: str = "data: {not-json"
 
 
+def _powershell_shell_call(command: str) -> ToolCall:
+    """Build a deterministic shell call for the development PowerShell profile."""
+    return ToolCall("shell", json.dumps({"command": command}))
+
+
+def _workflow_call(name: str) -> ToolCall:
+    return ToolCall("agent", json.dumps({
+        "action": "workflow",
+        "script": MOCK_WORKFLOW_SCRIPTS[name],
+    }))
+
+
 # ── 内置场景 ────────────────────────────────────────────────────────────
-# 每个场景是 {轮次: [输出段]}；轮次 = 已回传的 tool 结果消息数（0 起始）。
+# 每个场景是 {轮次: [输出段]}；轮次 = 当前用户消息后的 assistant 工具调用批次数（0 起始）。
 
 SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
     "test1": {0: [Content("这是 test1 的固定回答。"), Finish("stop")]},
@@ -106,6 +118,23 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
         1: [ToolCall("read", '{"path": "world.txt"}'), Finish("tool_calls")],
         2: [Content("test5 两次文件读取完成。"), Finish("stop")],
     },
+    # 前端输入 test_parallel_tool_calls：同一模型轮次发出两个只读工具调用。
+    # 两个 read 都是 PARALLEL_SAFE。只验证稳定的 path 返回字段，场景不依赖
+    # 前端当前工作区是否预置 hello.txt/world.txt。
+    "test_parallel_tool_calls": {
+        0: [
+            Reasoning("test_parallel_tool_calls 思考：并行读取两个文件。"),
+            ToolCall("read", '{"path": "hello.txt"}'),
+            ToolCall("read", '{"path": "world.txt"}'),
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult('"path"'),
+            Delay(5.0),
+            Content("test_parallel_tool_calls 两个并行读取请求均已返回。"),
+            Finish("stop"),
+        ],
+    },
     "test6": {
         0: [
             Fail(429, '{"error": {"message": "mock 429", "type": "rate_limit_error"}}'),
@@ -131,10 +160,78 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Reasoning("test_shell 思考：需要运行一个长时间命令。"),
             # timeout 是模型尝试传入的额外参数：shell 工具 schema 无此字段，
             # 应被忽略，命令仍按后端默认 shell_initial_wait_seconds 后台化。
-            ToolCall("shell", '{"command": "python -c \\"import time; time.sleep(5)\\"", "timeout": 1}'),
+            ToolCall("shell", '{"command": "Start-Sleep -Seconds 5", "timeout": 1}'),
             Finish("tool_calls"),
         ],
         1: [Content("test_shell 命令执行完成。"), Finish("stop")],
+    },
+    "test_command_success": {
+        0: [
+            _powershell_shell_call("Write-Output 'MOCK_COMMAND_OK'"),
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult("MOCK_COMMAND_OK"),
+            Content("test_command_success 命令执行完成。"),
+            Finish("stop"),
+        ],
+    },
+    "test_command_nonzero": {
+        0: [
+            _powershell_shell_call("Write-Error 'MOCK_COMMAND_NONZERO'; exit 7"),
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult("MOCK_COMMAND_NONZERO"),
+            Content("test_command_nonzero 已收到非零退出结果。"),
+            Finish("stop"),
+        ],
+    },
+    # 前端输入 test_command_wait_10：真实 command run 等待十秒后，模型通过
+    # wait_command 读取终态输出，再结束主对话。
+    "test_command_wait_10": {
+        0: [
+            _powershell_shell_call(
+                "Start-Sleep -Seconds 10; Write-Output 'MOCK_COMMAND_WAIT_10'"
+            ),
+            Finish("tool_calls"),
+        ],
+        1: [
+            ToolCall("wait_command", '{"command_run_id": "{command_run_id}"}'),
+            Finish("tool_calls"),
+        ],
+        2: [
+            VerifyToolResult("MOCK_COMMAND_WAIT_10"),
+            Content("test_command_wait_10 命令已等待并完成。"),
+            Finish("stop"),
+        ],
+    },
+    # Workflow 与 subagent 一样由前端单行关键词触发。workflow 自身继续通过
+    # 已有 agent 工具、WorkflowManager 与 runtime bridge 异步运行。
+    "test_workflow_success": {
+        0: [_workflow_call("success"), Finish("tool_calls")],
+        1: [
+            VerifyToolResult('"run_id"'),
+            Content("test_workflow_success 已启动 workflow。"),
+            Delay(5.0),
+            Finish("stop"),
+        ],
+    },
+    "test_workflow_provider_failure": {
+        0: [_workflow_call("provider_failure"), Finish("tool_calls")],
+        1: [
+            VerifyToolResult('"run_id"'),
+            Content("test_workflow_provider_failure 已启动 workflow。"),
+            Finish("stop"),
+        ],
+    },
+    "test_workflow_cancel": {
+        0: [_workflow_call("cancel"), Finish("tool_calls")],
+        1: [
+            VerifyToolResult('"run_id"'),
+            Content("test_workflow_cancel 已启动 workflow；可在运行栏停止。"),
+            Finish("stop"),
+        ],
     },
     # 测 command 推后台时间：sleep 秒数由参数 `sleep=<秒>` 控制（默认 30）。
     # round 0 发长命令触发自动后台化；round 1 用返回的 command_run_id 调 wait_command 收结果。
@@ -143,7 +240,7 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Reasoning("test_command_background 思考：运行长时间命令以触发自动后台化。"),
             ToolCall(
                 "shell",
-                '{"command": "python -c \\"import time; time.sleep({sleep})\\"", "timeout": 1}',
+                '{"command": "Start-Sleep -Seconds {sleep}", "timeout": 1}',
             ),
             Finish("tool_calls"),
         ],
@@ -241,11 +338,11 @@ def _last_user_message(messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any
 
 
 def tool_round_count(messages: List[Dict[str, Any]]) -> int:
-    """当前工具轮次：只统计最后一条 user 消息之后的 tool 结果消息。
+    """当前工具轮次：统计最后一条 user 消息之后的 assistant 工具调用批次。
 
-    多轮对话中 ChatTree 会把完整历史（含此前节点的 tool 结果）一起发送，
-    若统计全部 tool 消息会把新一轮误判为高轮次，导致 mock 直接返回最终回复
-    而不发工具调用。
+    一条 assistant 消息中的多个 tool_calls 属于同一模型轮次；按 tool 结果条数
+    计数会把并行工具调用误判为多轮。多轮对话仍会发送完整历史，因此只查看
+    最后一条 user 消息之后的 assistant 工具调用消息。
     """
     last_user_index = -1
     for index, message in enumerate(messages or []):
@@ -254,16 +351,16 @@ def tool_round_count(messages: List[Dict[str, Any]]) -> int:
     return sum(
         1
         for message in (messages or [])[last_user_index + 1:]
-        if isinstance(message, dict) and str(message.get("role") or "") == "tool"
+        if (
+            isinstance(message, dict)
+            and str(message.get("role") or "") == "assistant"
+            and bool(message.get("tool_calls"))
+        )
     )
 
 
 def _last_tool_result_field(messages: List[Dict[str, Any]], field: str) -> Optional[str]:
-    """从最近一条 tool 结果提取指定字段（用于跨轮次传递 run_id 等）。
-
-    工具结果可能是 JSON（如 read/shell 完成）也可能是纯文本（如 shell 推后台
-    的 `Command moved to background. command_run_id: xxx`），两种都支持。
-    """
+    """从最近一条 JSON tool 结果提取指定字段（用于跨轮次传递 run_id 等）。"""
     for message in reversed(messages or []):
         if not (isinstance(message, dict) and str(message.get("role") or "") == "tool"):
             continue
@@ -273,17 +370,14 @@ def _last_tool_result_field(messages: List[Dict[str, Any]], field: str) -> Optio
             if isinstance(parsed, dict) and parsed.get(field) is not None:
                 return str(parsed[field])
         except json.JSONDecodeError:
-            pass
-        match = re.search(rf"{re.escape(field)}\s*[:：]\s*([^\s.,;，。]+)", content)
-        if match:
-            return match.group(1)
+            continue
     return None
 
 
 def _render_tool_call(tool_call: ToolCall, params: Dict[str, Any], messages: List[Dict[str, Any]]) -> ToolCall:
     """替换 ToolCall 参数中的占位符：{sleep}/{wait} 取参数，{run_id}/{command_run_id} 取上一轮工具结果。"""
     args = tool_call.arguments
-    command_run_id = _last_tool_result_field(messages, "command_run_id") or _last_tool_result_field(messages, "run_id") or ""
+    command_run_id = _last_tool_result_field(messages, "command_run_id") or ""
     replacements = {
         "{sleep}": str(params.get("sleep", "30")),
         "{wait}": str(params.get("wait", "30")),

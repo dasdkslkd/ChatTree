@@ -5,6 +5,8 @@ from enum import Enum
 from time import time
 from typing import Any, Dict, Optional
 
+from typing_extensions import NotRequired, TypedDict
+
 
 class RunKind(str, Enum):
     CHAT = "chat"
@@ -35,6 +37,14 @@ FINISHED_RUN_STATUSES = {
     RunStatus.INTERRUPTED,
     RunStatus.STOPPED,
 }
+
+
+class TerminalRunResult(TypedDict):
+    status: str
+    content: NotRequired[str]
+    result: NotRequired[Any]
+    error: NotRequired[str]
+    task_outcome: NotRequired[Dict[str, Any]]
 
 
 @dataclass

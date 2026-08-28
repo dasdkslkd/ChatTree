@@ -152,13 +152,13 @@ def make_config(tmp_path: Path, **overrides) -> CodeToolConfig:
     return CodeToolConfig.from_dict(config)
 
 
-def test_run_command_default_initial_wait_is_120_seconds(tmp_path):
+def test_run_command_default_initial_wait_is_900_seconds(tmp_path):
     config = CodeToolConfig.from_dict({
         "workspace_roots": [str(tmp_path)],
         "protected_paths": [".git"],
     })
 
-    assert config.shell_initial_wait_seconds == 120.0
+    assert config.shell_initial_wait_seconds == 900.0
 
 
 def test_glob_lists_workspace_files_and_hides_protected_paths(tmp_path, monkeypatch):
@@ -1473,7 +1473,8 @@ def test_run_command_runs_in_workspace_and_returns_output(tmp_path):
 
     assert result["exit_code"] == 0
     assert result["stdout"].strip() == "hello"
-    assert result["timed_out"] is False
+    assert result["status"] == "completed"
+    assert "timed_out" not in result
 
 
 def test_run_command_passes_utf8_python_env_without_overwriting_existing_values(tmp_path, monkeypatch):
@@ -1504,7 +1505,7 @@ def test_run_command_python_stdout_defaults_to_utf8_for_unicode(tmp_path):
 
     assert result["exit_code"] == 0
     assert result["stdout"].strip() == "Emoji 😀♪€"
-    assert result["stderr"] == ""
+    assert "stderr" not in result
 
 
 def test_run_command_uses_chardet_for_gbk_output_and_keeps_truncation(tmp_path, monkeypatch):
@@ -1546,11 +1547,11 @@ def test_run_command_windows_python_c_uses_argument_list(tmp_path, monkeypatch):
 
     result = load(run(tool.execute(command=command)))
 
-    assert result["command"] == command
     assert result["exit_code"] == 0
     assert result["stdout"] == "no newline"
-    assert result["stderr"] == ""
-    assert result["timed_out"] is False
+    assert "command" not in result
+    assert "stderr" not in result
+    assert "timed_out" not in result
     assert calls[0]["args"] == [sys.executable, "-c", code]
     assert calls[0]["shell"] is False
 
@@ -1723,7 +1724,8 @@ def test_run_command_does_not_use_event_loop_subprocess(tmp_path, monkeypatch):
 
     assert result["exit_code"] == 0
     assert result["stdout"].strip() == "selector-safe"
-    assert result["timed_out"] is False
+    assert result["status"] == "completed"
+    assert "timed_out" not in result
 
 
 def test_run_command_does_not_pass_timeout_to_subprocess(tmp_path, monkeypatch):

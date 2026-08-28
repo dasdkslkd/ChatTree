@@ -330,11 +330,11 @@ class GeminiProvider(BaseProvider):
 
             stream_policy = RetryPolicy.from_config(self.config)
             retry_failures = 0
-            tool_call_started = False
             while True:
                 attempt_had_output = False
                 native_parts = []
                 native_tool_call_ids = []
+                tool_calls_by_id: Dict[str, Dict[str, Any]] = {}
                 finish_reason = None
                 try:
                     async for event in self._iter_sse_events(
@@ -366,35 +366,14 @@ class GeminiProvider(BaseProvider):
                             start_index=len(native_tool_call_ids),
                         )
                         if tool_calls:
+                            for call in tool_calls:
+                                tool_calls_by_id[str(call.get("id") or len(tool_calls_by_id))] = call
                             native_tool_call_ids.extend(
                                 str(call.get("id"))
                                 for call in tool_calls
                                 if call.get("id") and str(call.get("id")) not in native_tool_call_ids
                             )
-                            if not tool_call_started:
-                                tool_call_started = True
-                                attempt_had_output = True
-                                yield StreamChunk(
-                                    status=StreamStatus.CONTENT,
-                                    content=None,
-                                    node_id=stream_controller.node_id if stream_controller else None,
-                                    conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                    error=None,
-                                    tokens_used=0,
-                                    event_type="tool_call_start",
-                                )
                             attempt_had_output = True
-                            yield StreamChunk(
-                                status=StreamStatus.CONTENT,
-                                content=None,
-                                node_id=stream_controller.node_id if stream_controller else None,
-                                conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                error=None,
-                                tokens_used=0,
-                                event_type="tool_call",
-                                tool_call={"tool_calls": tool_calls},
-                                tool_calls=tool_calls,
-                            )
 
                         for reasoning in self._extract_reasoning_parts(event):
                             if stream_controller and await stream_controller.is_stopped():
@@ -416,8 +395,8 @@ class GeminiProvider(BaseProvider):
                                 conversation_id=stream_controller.conversation_id if stream_controller else None,
                                 error=None,
                                 tokens_used=0,
-                                event_type="reasoning",
-                                reasoning=reasoning,
+                                event_type="reasoning_delta",
+                                text=reasoning,
                             )
 
                         text = self._extract_text(event)
@@ -441,11 +420,13 @@ class GeminiProvider(BaseProvider):
 
                         yield StreamChunk(
                             status=StreamStatus.CONTENT,
-                            content=text,
+                            content=None,
                             node_id=stream_controller.node_id if stream_controller else None,
                             conversation_id=stream_controller.conversation_id if stream_controller else None,
                             error=None,
                             tokens_used=token_delta,
+                            event_type="content_delta",
+                            text=text,
                         )
                     break
                 except StreamStopped:
@@ -490,6 +471,17 @@ class GeminiProvider(BaseProvider):
                 usage_info = estimated_usage(total_tokens)
             if native_tool_call_ids and finish_reason in {None, "stop"}:
                 finish_reason = "tool_calls"
+            if tool_calls_by_id:
+                yield StreamChunk(
+                    status=StreamStatus.CONTENT,
+                    content=None,
+                    node_id=stream_controller.node_id if stream_controller else None,
+                    conversation_id=stream_controller.conversation_id if stream_controller else None,
+                    error=None,
+                    tokens_used=0,
+                    event_type="tool_calls_committed",
+                    tool_calls=list(tool_calls_by_id.values()),
+                )
             state_layout = []
             has_state = False
             tool_position = 0

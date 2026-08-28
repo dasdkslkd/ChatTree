@@ -8,6 +8,14 @@ export function getActiveStreamPollingDelay(options: {
   return options.activeStreamCount > 0 ? ACTIVE_STREAM_VISIBLE_POLL_MS : null;
 }
 
+export function shouldStartActiveStreamPolling(options: {
+  wasActive: boolean;
+  isActive: boolean;
+  documentHidden: boolean;
+}): boolean {
+  return !options.documentHidden && !options.wasActive && options.isActive;
+}
+
 
 export function getStreamStatusText(status: string, errorMessage?: string | null): string | null {
   if (status === 'waiting_approval') return '等待工具审批';

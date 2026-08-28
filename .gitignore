@@ -33,3 +33,4 @@ dist-server-binary-*/
 /chattree.sqlite*
 /test.json
 .perf/
+.devstate/

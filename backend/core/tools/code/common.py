@@ -39,7 +39,7 @@ class CodeToolError(ValueError):
 
 
 def _json(payload: Dict[str, Any]) -> str:
-    return json.dumps(payload, ensure_ascii=False)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _error(error_type: str, message: str, **extra: Any) -> str:

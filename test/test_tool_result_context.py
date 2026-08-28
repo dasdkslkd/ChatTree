@@ -59,8 +59,9 @@ class FakeToolManager:
 
 
 class DelayedToolManager:
-    def __init__(self, delay=0.12):
+    def __init__(self, delay=0.12, result=None):
         self.delay = delay
+        self.result = result
         self.calls = []
         self.started = {}
         self.finished = {}
@@ -70,6 +71,8 @@ class DelayedToolManager:
         self.started[name] = time.perf_counter()
         await asyncio.sleep(self.delay)
         self.finished[name] = time.perf_counter()
+        if self.result is not None:
+            return self.result
         return json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False)
 
     def capabilities_for(self, name, workspace=None):
@@ -86,18 +89,17 @@ def make_manager(tool_manager):
     return manager
 
 
-def test_command_tool_result_is_model_readable_text(monkeypatch):
+def test_small_command_tool_result_keeps_canonical_dto(monkeypatch):
     monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 2000})
     raw_result = json.dumps(
         {
-            "command": "pytest -q",
-            "cwd": "D:\\Workspace\\ChatTree",
+            "status": "failed",
             "exit_code": 1,
             "stdout": "first line\nsecond line",
             "stderr": "boom",
-            "timed_out": False,
         },
         ensure_ascii=False,
+        separators=(",", ":"),
     )
     manager = make_manager(FakeToolManager())
 
@@ -110,33 +112,21 @@ def test_command_tool_result_is_model_readable_text(monkeypatch):
         tool_call_id="call-1",
     )
 
-    assert not content.lstrip().startswith("{")
-    assert "Exit code: 1" in content
-    assert "Stdout:" in content
-    assert "first line" in content
-    assert "Stderr:" in content
-    assert "boom" in content
-    assert "Command:" not in content
-    assert "Cwd:" not in content
-    assert "Timed out:" not in content
-    assert "tool_result_id" not in content
-    assert "read_more" not in content
+    assert content == raw_result
     assert manager.chat_repository.saved[0]["output"] == raw_result
     assert manager.chat_repository.calls[0]["tool_call_id"] == "call-1"
     assert manager.chat_repository.saved[0]["tool_call_id"] == "call-1"
 
 
-def test_large_command_tool_result_exposes_persisted_raw_result(monkeypatch):
+def test_large_command_tool_result_uses_generic_persisted_preview(monkeypatch):
     monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 20})
     manager = make_manager(FakeToolManager())
     raw_result = json.dumps({
-        "command": "pytest -q",
-        "cwd": ".",
+        "status": "failed",
         "exit_code": 1,
         "stdout": "x" * 100,
         "stderr": "boom",
-        "timed_out": False,
-    })
+    }, separators=(",", ":"))
 
     content = build_model_visible_tool_result(
         manager.chat_repository,
@@ -147,10 +137,15 @@ def test_large_command_tool_result_exposes_persisted_raw_result(monkeypatch):
         tool_call_id="call-1",
     )
 
-    assert content.startswith("Exit code: 1\nStdout:")
-    assert "x" * 100 not in content
-    assert "tool_result_id: result-1" in content
-    assert 'read({"tool_result_id":"result-1","offset":0})' in content
+    payload = json.loads(content)
+    assert payload == {
+        "tool_result_id": "result-1",
+        "total_chars": len(raw_result),
+        "truncated": True,
+        "preview": raw_result[:20],
+        "read_more": 'read({"tool_result_id":"result-1","offset":20})',
+    }
+    assert manager.chat_repository.saved[0]["output"] == raw_result
 
 
 def test_model_visible_tool_result_initial_persistence_binds_tool_call_id(monkeypatch):
@@ -259,7 +254,7 @@ def test_execute_tool_calls_runs_read_only_tools_concurrently(monkeypatch):
     assert abs(tool_manager.started["read"] - tool_manager.started["grep"]) < 0.08
 
 
-def test_execute_tool_calls_streams_observation_events_before_batch_finishes(monkeypatch):
+def test_execute_tool_calls_streams_lifecycle_without_heartbeat_before_batch_finishes(monkeypatch):
     monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 2000})
     tool_manager = DelayedToolManager(delay=0.15)
     manager = make_manager(tool_manager)
@@ -287,12 +282,12 @@ def test_execute_tool_calls_streams_observation_events_before_batch_finishes(mon
                 node_id="node-1",
                 conversation_id="conv-1",
                 emit_event=emit_event,
+                tool_refs={"call-read": 0, "call-search": 1},
             )
         )
         await asyncio.sleep(0.04)
         event_types = [event["event_type"] for _, event in events]
-        assert "tool_call_start" in event_types
-        assert "tool_progress" in event_types
+        assert event_types == ["tool_execution_started", "tool_execution_started"]
         assert "tool_result" not in event_types
         results = await task
         return results
@@ -301,7 +296,87 @@ def test_execute_tool_calls_streams_observation_events_before_batch_finishes(mon
 
     assert [message["tool_call_id"] for message in results] == ["call-read", "call-search"]
     final_events = [event for _, event in events if event["event_type"] == "tool_result"]
-    assert {event["tool_call"]["tool_call_id"] for event in final_events} == {"call-read", "call-search"}
+    assert not any(event["event_type"] == "tool_progress" for _, event in events)
+    assert {event["ref"] for event in final_events} == {0, 1}
+
+
+def test_wait_agent_emits_one_semantic_wait_progress_without_elapsed_heartbeat(monkeypatch):
+    monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 2000})
+    manager = make_manager(DelayedToolManager(
+        delay=0.01,
+        result=json.dumps({
+            "runs": [{"run_id": "run-child", "status": "completed"}],
+        }, separators=(",", ":")),
+    ))
+    events = []
+    tool_call = {
+        "id": "call-wait",
+        "type": "function",
+        "function": {
+            "name": "wait_agent",
+            "arguments": '{"run_ids":["run-child"],"timeout_seconds":60}',
+        },
+    }
+
+    asyncio.run(manager._execute_tool_calls(
+        [tool_call],
+        node_id="node-1",
+        conversation_id="conv-1",
+        emit_event=events.append,
+        tool_refs={"call-wait": 0},
+    ))
+
+    progress_events = [event for event in events if event["event_type"] == "tool_progress"]
+    assert progress_events == [{
+        "event_type": "tool_progress",
+        "ref": 0,
+        "phase": "waiting_child",
+        "message": "Waiting for child run completion.",
+        "data": {"child_run_ids": ["run-child"]},
+    }]
+    assert [event["event_type"] for event in events] == [
+        "tool_execution_started",
+        "tool_progress",
+        "tool_result",
+    ]
+    assert "data" not in events[-1]
+
+
+def test_command_tool_result_event_keeps_one_canonical_output(monkeypatch):
+    monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 2000})
+    command_result = json.dumps({
+        "status": "completed",
+        "exit_code": 0,
+        "stdout": "ready\n",
+        "duration_seconds": 0.1,
+    }, separators=(",", ":"))
+    manager = make_manager(DelayedToolManager(delay=0, result=command_result))
+    events = []
+
+    asyncio.run(manager._execute_tool_calls(
+        [{
+            "id": "call-shell",
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "arguments": '{"command":"Write-Output ready"}',
+            },
+        }],
+        node_id="node-1",
+        conversation_id="conv-1",
+        emit_event=events.append,
+        tool_refs={"call-shell": 0},
+    ))
+
+    result_event = events[-1]
+    assert result_event == {
+        "event_type": "tool_result",
+        "ref": 0,
+        "status": "completed",
+        "output": command_result,
+        "result_id": "result-1",
+    }
+    assert manager.chat_repository.saved[0]["output"] == command_result
 
 
 def test_execute_tool_calls_flushes_tool_sink_events_before_final_result(monkeypatch):
@@ -325,6 +400,7 @@ def test_execute_tool_calls_flushes_tool_sink_events_before_final_result(monkeyp
             node_id="node-1",
             conversation_id="conv-1",
             emit_event=emit_event,
+            tool_refs={"call-read": 0},
         )
     )
 
@@ -333,7 +409,7 @@ def test_execute_tool_calls_flushes_tool_sink_events_before_final_result(monkeyp
         index
         for index, event in enumerate(events)
         if event["event_type"] == "tool_progress"
-        and (event["tool_call"].get("progress") or {}).get("phase") == "fake-tool-manager"
+        and event.get("phase") == "fake-tool-manager"
     )
     final_index = event_types.index("tool_result")
     assert sink_progress_index < final_index

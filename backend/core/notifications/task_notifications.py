@@ -7,6 +7,7 @@ from typing import Any
 
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.run_repository import SQLiteRunRepository
+from backend.core.runs.timeline import terminal_run_result
 
 
 TASK_NOTIFICATION_DELIVERY_RUN_KINDS = {"subagent", "workflow", "workflow_step"}
@@ -275,25 +276,12 @@ class TaskNotificationService:
         )
 
     def _terminal_payload(self, run_id: str) -> dict[str, Any]:
-        events = SQLiteRunRepository(self.persistence).read_events(run_id, 0)
-        for event in reversed(events):
-            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-            terminal_result = payload.get("terminal_result")
-            if isinstance(terminal_result, dict):
-                return terminal_result
-            event_type = str(payload.get("event_type") or payload.get("type") or "")
-            if event_type in {
-                "subagent_result",
-                "subagent_error",
-                "workflow_result",
-                "workflow_error",
-                "workflow_cancelled",
-                "command_exited",
-                "command_stopped",
-                "command_error",
-            }:
-                return payload
-        return {}
+        repository = SQLiteRunRepository(self.persistence)
+        run = repository.get_run(run_id)
+        snapshot = repository.get_timeline_snapshot(run_id)
+        if not isinstance(run, dict) or not isinstance(snapshot, dict):
+            return {}
+        return terminal_run_result(run, snapshot)
 
     @staticmethod
     def _notification_content(payload: dict[str, Any]) -> str:

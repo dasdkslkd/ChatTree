@@ -14,6 +14,21 @@ from backend.core.runs import (
 from backend.core.runs.repository import MemoryRunRepository
 
 
+SUBAGENT_METADATA = {
+    "delegated_task": "test",
+    "agent_name": "implementer",
+    "context_mode": "fresh",
+    "task_context_mode": "detached",
+    "delivery_policy": "notify",
+    "permission_mode": "default",
+}
+WORKFLOW_METADATA = {
+    "script": "export default () => null",
+    "args": {},
+    "budget": {},
+}
+
+
 async def _wait_until(predicate, timeout: float = 1.0) -> None:
     async with asyncio.timeout(timeout):
         while not predicate():
@@ -28,6 +43,7 @@ def test_registry_terminalizes_failed_and_cancelled_producers():
         cancelled = await manager.create_run(
             conversation_id="conv-1",
             kind=RunKind.SUBAGENT,
+            metadata=SUBAGENT_METADATA,
         )
 
         async def fail() -> None:
@@ -63,9 +79,17 @@ def test_registry_does_not_overwrite_domain_terminal_status():
     async def scenario() -> None:
         manager = RunManager(repository=MemoryRunRepository())
         registry = ProducerRegistry(manager)
-        run = await manager.create_run(conversation_id="conv-1", kind=RunKind.WORKFLOW)
+        run = await manager.create_run(
+            conversation_id="conv-1",
+            kind=RunKind.WORKFLOW,
+            metadata=WORKFLOW_METADATA,
+        )
 
         async def producer() -> None:
+            await manager.append_event(run.run_id, {
+                "event_type": "run_result",
+                "data": {"ok": True},
+            })
             await manager.finish_run(run.run_id, RunStatus.COMPLETED)
 
         task = registry.create(run.run_id, producer(), name="workflow-producer")
@@ -255,6 +279,7 @@ def test_explicit_terminalization_failure_remains_owned_until_close():
         run = await manager.create_run(
             conversation_id="conv-1",
             kind=RunKind.WORKFLOW,
+            metadata=WORKFLOW_METADATA,
         )
         repository.fail_run_id = run.run_id
 

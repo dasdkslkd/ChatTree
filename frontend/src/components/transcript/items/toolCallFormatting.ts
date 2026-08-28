@@ -73,6 +73,14 @@ export function summarizeToolCall(
     return command ? truncate(singleLine(command), 80) : 'shell';
   }
 
+  if (name === 'wait_command') {
+    const runId = asString(args.command_run_id);
+    const waitExpired = result?.wait_expired === true;
+    const resultStatus = asString(result?.status);
+    const suffix = waitExpired ? '等待超时' : resultStatus || (status === 'running' ? '等待中' : '完成');
+    return runId ? `等待命令 · ${truncate(runId, 40)} · ${suffix}` : `等待命令 · ${suffix}`;
+  }
+
   if (name === 'grep') {
     const pattern = asString(args.pattern);
     const path = asString(args.path);

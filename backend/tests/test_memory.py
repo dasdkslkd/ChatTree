@@ -338,13 +338,19 @@ def test_memory_call_remains_canonical_but_is_hidden_from_saved_and_live_transcr
 
     session = assembler.patch_session(run_id)
     patch = session.feed({
-        "status": "content",
-        "conversation_id": conversation_id,
-        "node_id": node_id,
+        "event_type": "tool_call_declared",
+        "ref": 0,
+        "tool_call_id": "call-live-memory",
+        "name": "memory",
+    })
+    session.feed({
+        "event_type": "tool_call_arguments",
+        "ref": 0,
+        "mode": "replace",
+        "text": "{\"action\":\"add\"}",
+    })
+    session.feed({
         "event_type": "tool_calls_committed",
-        "tool_calls": [{
-            "id": "call-live-memory",
-            "function": {"name": "memory", "arguments": "{\"action\":\"add\"}"},
-        }],
+        "refs": [0],
     })
     assert patch is None

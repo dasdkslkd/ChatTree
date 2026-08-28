@@ -8,7 +8,7 @@ from typing import Any
 from .perf import get_profiler
 from .persistence.blob_store import BlobStore
 from .persistence.database import SQLitePersistence
-from .persistence.repository import tool_result_preview
+from .chat.tool_result_format import tool_result_preview
 from .runs.timeline import RunTimelineReducer, validate_terminal_timeline_snapshot
 from .tool_visibility import is_housekeeping_tool
 
@@ -146,10 +146,6 @@ class TranscriptAssembler:
         )
         for event in events:
             reducer.apply(event)
-        reducer.finish(
-            str(run.get("status") or "running"),
-            str((run.get("metadata") or {}).get("error") or "") or None,
-        )
         return self._run_snapshot_from_reducer(run, reducer)
 
     def restored_run_snapshot(
@@ -300,20 +296,51 @@ class TranscriptAssembler:
                 results[call_id] = result
         return calls, results
 
-    def stream_from_run_events(self, run_id: str, events: list[dict[str, Any]]) -> dict[str, Any]:
-        session = TranscriptPatchSession(self, run_id)
+    def stream_from_run_events(
+        self,
+        run: dict[str, Any],
+        events: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        session = TranscriptPatchSession(self, run)
         for event in events:
             session.feed(event, emit=False)
         return session._stream_state()
 
-    def patch_session(self, run_id: str, revision_floor: int | None = None) -> "TranscriptPatchSession":
-        return TranscriptPatchSession(self, run_id, revision_floor)
+    def patch_session(
+        self,
+        run: dict[str, Any] | str,
+        revision_floor: int | None = None,
+    ) -> "TranscriptPatchSession":
+        run_record = self._run_record(run) if isinstance(run, str) else run
+        return TranscriptPatchSession(self, run_record, revision_floor)
+
+    def _run_record(self, run_id: str) -> dict[str, Any]:
+        with self.persistence.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id AS run_id,
+                       conversation_id,
+                       kind,
+                       status,
+                       anchor_node_id,
+                       target_node_id,
+                       event_count
+                FROM runs
+                WHERE id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(run_id)
+        return dict(row)
 
     def live_node_items(
         self,
         conversation_id: str,
         node_id: str,
         stream: dict[str, Any],
+        *,
+        include_terminal_stream: bool = False,
     ) -> list[dict[str, Any]]:
         with self.persistence.connect() as conn:
             node = conn.execute(
@@ -348,7 +375,22 @@ class TranscriptAssembler:
             if result.get("tool_call_id")
         }
         stream_status = str(stream.get("status") or "running")
-        use_live_stream = stream_status in {"running", "stopping", "finalizing", "stopped", "error"}
+        stream_run_id = str(stream.get("run_id") or "")
+        has_canonical_process = any(
+            message.get("role") == "assistant"
+            and str(message.get("subtype") or "") in PROCESS_MESSAGE_BLOCKS
+            and str((message.get("metadata") or {}).get("run_id") or "")
+            == stream_run_id
+            for message in messages
+        )
+        use_live_stream = (
+            stream_status in {"running", "stopping", "finalizing", "stopped", "error"}
+            or (
+                include_terminal_stream
+                and stream_status == "complete"
+                and not has_canonical_process
+            )
+        )
         if use_live_stream:
             for call_id, result in stream.get("result_overrides_by_call_id", {}).items():
                 result_by_call_id[str(call_id)] = result
@@ -376,6 +418,9 @@ class TranscriptAssembler:
             runs=runs,
             task_notifications=task_notifications,
             stream=stream,
+            include_terminal_stream=(
+                include_terminal_stream and not has_canonical_process
+            ),
         )
 
     def _node_items(
@@ -1209,21 +1254,49 @@ class TranscriptPatchSession:
     def __init__(
         self,
         assembler: TranscriptAssembler,
-        run_id: str,
+        run: dict[str, Any],
         revision_floor: int | None = None,
     ) -> None:
         self.assembler = assembler
-        self.run_id = run_id
+        self.run_id = str(run.get("run_id") or run.get("id") or "")
+        if not self.run_id:
+            raise ValueError("transcript patch session requires run_id")
         self.revision_floor = int(revision_floor or 0)
-        self.conversation_id: str | None = None
-        self.node_id: str | None = None
-        self.reducer = RunTimelineReducer(run_id)
+        self.conversation_id = str(run.get("conversation_id") or "") or None
+        self.node_id = str(
+            run.get("target_node_id") or run.get("anchor_node_id") or ""
+        ) or None
+        self.reducer = RunTimelineReducer(
+            self.run_id,
+            conversation_id=self.conversation_id,
+            node_id=self.node_id,
+            run_kind=str(run.get("kind") or ""),
+            assistant_message_id=f"run-answer:{self.run_id}",
+        )
 
     def feed(self, event: dict[str, Any], *, emit: bool = True) -> dict[str, Any] | None:
-        payload = dict(event.get("payload") if isinstance(event.get("payload"), dict) else event)
-        self.reducer.apply(payload)
+        self.reducer.apply(event)
         self.conversation_id = self.reducer.conversation_id
         self.node_id = self.reducer.node_id
+        return self._build_patch(
+            emit=emit,
+            force=event.get("event_type") == "run_finished",
+        )
+
+    def restore(self, snapshot: dict[str, Any]) -> None:
+        self.reducer = RunTimelineReducer.restore(snapshot)
+        self.conversation_id = self.reducer.conversation_id
+        self.node_id = self.reducer.node_id
+
+    def restored_patch(self) -> dict[str, Any] | None:
+        return self._build_patch(emit=True, force=True)
+
+    def _build_patch(
+        self,
+        *,
+        emit: bool,
+        force: bool,
+    ) -> dict[str, Any] | None:
         if not emit or not self.conversation_id or not self.node_id:
             return None
         profiler = get_profiler()
@@ -1238,7 +1311,12 @@ class TranscriptPatchSession:
             stream["node_id"] = self.node_id
             stream["target_node_id"] = self.node_id
             with profiler.span("transcript.patch.live_items"):
-                items = self.assembler.live_node_items(self.conversation_id, self.node_id, stream)
+                items = self.assembler.live_node_items(
+                    self.conversation_id,
+                    self.node_id,
+                    stream,
+                    include_terminal_stream=self.reducer.status == "complete",
+                )
             with profiler.span("transcript.patch.snapshot"):
                 snapshot_items = self.assembler.snapshot(
                     self.conversation_id,
@@ -1285,11 +1363,7 @@ class TranscriptPatchSession:
                 for item in items
                 if item.get("id")
             })
-            is_terminal_event = (
-                payload.get("type") == "run_finished"
-                or str(payload.get("status") or "") in {"complete", "completed", "error", "failed", "stopped", "cancelled", "interrupted"}
-            )
-            if not operations and not is_terminal_event:
+            if not operations and not force:
                 return None
             with profiler.span("transcript.patch.revision"):
                 revision = self.assembler.next_revision(
@@ -1345,32 +1419,26 @@ class RunTranscriptPatchSession:
     ) -> dict[str, Any]:
         if run is not None:
             self.run = dict(run)
-        payload = dict(event.get("payload") if isinstance(event.get("payload"), dict) else event)
-        event_index = payload.get("event_index")
-        if isinstance(event_index, int):
-            if event_index != self.revision:
-                raise ValueError(
-                    f"run transcript event gap: expected {self.revision}, got {event_index}"
-                )
-            self.revision = event_index + 1
-        else:
-            self.revision += 1
-        self.reducer.apply(payload)
-        event_type = str(payload.get("event_type") or payload.get("type") or "")
+        event_index = event.get("event_index")
+        if not isinstance(event_index, int):
+            raise ValueError("run transcript event requires event_index")
+        if event_index != self.revision:
+            raise ValueError(
+                f"run transcript event gap: expected {self.revision}, got {event_index}"
+            )
+        self.revision = event_index + 1
+        self.reducer.apply(event)
+        event_type = str(event.get("event_type") or "")
         if event_type in {
-            "tool_call_start",
+            "tool_call_declared",
+            "tool_call_arguments",
             "tool_calls_committed",
+            "tool_execution_started",
+            "tool_progress",
             "tool_result",
-            "tool_call_error",
-            "tool_approval_request",
-            "tool_approval_result",
+            "tool_approval",
         }:
             self.stored_calls, self.stored_results = self.assembler._load_run_tool_data(self.run)
-        if event_type == "run_finished" or self.revision >= int(self.run.get("event_count") or 0):
-            self.reducer.finish(
-                str(self.run.get("status") or payload.get("status") or "running"),
-                str((self.run.get("metadata") or {}).get("error") or payload.get("error") or "") or None,
-            )
         next_items = self._items()
         previous_by_id = {
             str(item.get("id") or ""): item

@@ -7,7 +7,18 @@ from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.runs import RunKind, RunManager, RunStatus
 
-async def _wait_agent_reads_terminal_subagent_result():
+
+def _subagent_metadata(agent_name="general"):
+    return {
+        "delegated_task": "test",
+        "agent_name": agent_name,
+        "context_mode": "fresh",
+        "task_context_mode": "detached",
+        "delivery_policy": "notify",
+        "permission_mode": "default",
+    }
+
+async def _wait_agent_reads_terminal_subagent_snapshot():
     run_manager = RunManager()
     runtime = AgentRuntime(
         run_manager=run_manager,
@@ -22,7 +33,7 @@ async def _wait_agent_reads_terminal_subagent_result():
         cancellation_parent_run_id=None,
         summary="general: ok",
         metadata={
-            "agent_name": "general",
+            **_subagent_metadata(),
             "task_outcome": {
                 "kind": "run_finished",
                 "task_status": "completed",
@@ -33,10 +44,8 @@ async def _wait_agent_reads_terminal_subagent_result():
         },
     )
     await run_manager.append_event(run.run_id, {
-        "status": "complete",
-        "event_type": "subagent_result",
-        "agent_name": "general",
-        "content": "OK",
+        "event_type": "process_content_delta",
+        "text": "OK",
     })
     await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
 
@@ -50,18 +59,17 @@ async def _wait_agent_reads_terminal_subagent_result():
         timeout_seconds=0.01,
     )
 
-    assert result["status"] == "completed"
+    assert list(result) == ["runs"]
     assert result["runs"][0]["content"] == "OK"
-    assert result["runs"][0]["message_type"] == "result"
-    assert result["runs"][0]["event_type"] == "subagent_result"
+    assert result["runs"][0]["status"] == "completed"
     assert result["runs"][0]["task_outcome"]["task_status"] == "completed"
 
 
-def test_wait_agent_reads_terminal_subagent_result():
-    asyncio.run(_wait_agent_reads_terminal_subagent_result())
+def test_wait_agent_reads_terminal_subagent_snapshot():
+    asyncio.run(_wait_agent_reads_terminal_subagent_snapshot())
 
 
-async def _wait_agent_reads_workflow_error_from_repository_events(tmp_path):
+async def _wait_agent_reads_workflow_error_from_timeline_snapshot(tmp_path):
     persistence = SQLitePersistence(tmp_path)
     persistence.initialize()
     chat = ChatRepository(persistence)
@@ -88,13 +96,13 @@ async def _wait_agent_reads_workflow_error_from_repository_events(tmp_path):
         cancellation_parent_run_id=None,
         anchor_node_id=node_id,
         summary="Dynamic workflow",
+        metadata={
+            "script": "export default () => null",
+            "args": {},
+            "budget": {},
+        },
     )
-    await run_manager.append_event(run.run_id, {
-        "status": "error",
-        "event_type": "workflow_error",
-        "error": "workflow boom",
-    })
-    await run_manager.finish_run(run.run_id, RunStatus.FAILED)
+    await run_manager.finish_run(run.run_id, RunStatus.FAILED, "workflow boom")
 
     result = await runtime.wait_agent(
         source=AgentSource(
@@ -106,16 +114,14 @@ async def _wait_agent_reads_workflow_error_from_repository_events(tmp_path):
         timeout_seconds=0.01,
     )
 
-    assert result["status"] == "completed"
+    assert list(result) == ["runs"]
     assert result["runs"][0]["status"] == "failed"
-    assert result["runs"][0]["message_type"] == "error"
-    assert result["runs"][0]["content"] == ""
     assert result["runs"][0]["error"] == "workflow boom"
-    assert result["runs"][0]["event_type"] == "workflow_error"
+    assert "content" not in result["runs"][0]
 
 
-def test_wait_agent_reads_workflow_error_from_repository_events(tmp_path):
-    asyncio.run(_wait_agent_reads_workflow_error_from_repository_events(tmp_path))
+def test_wait_agent_reads_workflow_error_from_timeline_snapshot(tmp_path):
+    asyncio.run(_wait_agent_reads_workflow_error_from_timeline_snapshot(tmp_path))
 
 
 async def _wait_agent_timeout_reports_running_progress():
@@ -132,13 +138,14 @@ async def _wait_agent_timeout_reports_running_progress():
         created_by_run_id="chat-1",
         cancellation_parent_run_id=None,
         summary="explorer: scan",
-        metadata={"agent_name": "explorer"},
+        metadata=_subagent_metadata("explorer"),
     )
-    await run_manager.append_event(run.run_id, {
-        "status": "content",
-        "event_type": "tool_call",
-        "tool_calls": [{"function": {"name": "glob"}}],
-    })
+    await run_manager.append_events(run.run_id, [
+        {"event_type": "tool_call_declared", "ref": 0, "tool_call_id": "call-1", "name": "glob"},
+        {"event_type": "tool_call_arguments", "ref": 0, "mode": "replace", "text": "{}"},
+        {"event_type": "tool_calls_committed", "refs": [0]},
+        {"event_type": "tool_execution_started", "ref": 0},
+    ])
 
     result = await runtime.wait_agent(
         source=AgentSource(
@@ -150,14 +157,10 @@ async def _wait_agent_timeout_reports_running_progress():
         timeout_seconds=0.01,
     )
 
-    assert result["status"] == "running"
-    assert result["wait_status"] == "timeout"
+    assert list(result) == ["runs"]
     assert result["runs"][0]["status"] == "running"
-    assert result["runs"][0]["message_type"] == "in_progress"
-    assert result["runs"][0]["wait_status"] == "timeout"
     assert result["runs"][0]["timed_out"] is True
-    assert result["runs"][0]["last_event"]["event_type"] == "tool_call"
-    assert result["runs"][0]["last_event"]["tool_name"] == "glob"
+    assert set(result["runs"][0]) == {"run_id", "status", "timed_out"}
 
 
 def test_wait_agent_timeout_reports_running_progress():
@@ -178,18 +181,20 @@ async def _resume_agent_reports_running_progress():
         created_by_run_id="chat-1",
         cancellation_parent_run_id=None,
         summary="explorer: scan",
-        metadata={"agent_name": "explorer"},
+        metadata=_subagent_metadata("explorer"),
     )
-    await run_manager.append_event(run.run_id, {
-        "status": "content",
-        "event_type": "tool_result",
-        "tool_call": {"name": "glob"},
-    })
+    await run_manager.append_events(run.run_id, [
+        {"event_type": "tool_call_declared", "ref": 0, "tool_call_id": "call-1", "name": "glob"},
+        {"event_type": "tool_call_arguments", "ref": 0, "mode": "replace", "text": "{}"},
+        {"event_type": "tool_calls_committed", "refs": [0]},
+        {"event_type": "tool_execution_started", "ref": 0},
+        {"event_type": "tool_result", "ref": 0, "status": "completed", "output": "ok"},
+    ])
 
     result = await runtime.resume_agent(run_id=run.run_id)
 
     assert result["status"] == "running"
-    assert result["event_count"] == 2
+    assert result["event_count"] == 5
     assert result["last_event"]["event_type"] == "tool_result"
     assert result["last_event"]["tool_name"] == "glob"
 

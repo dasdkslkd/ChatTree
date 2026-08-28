@@ -22,6 +22,25 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def command_metadata():
+    return {"command": "echo task", "cwd": ".", "shell": "powershell"}
+
+
+def subagent_metadata():
+    return {
+        "delegated_task": "task step",
+        "agent_name": "implementer",
+        "context_mode": "fresh",
+        "task_context_mode": "attached",
+        "delivery_policy": "notify",
+        "permission_mode": "default",
+    }
+
+
+def workflow_metadata():
+    return {"script": "export default () => null", "args": {}, "budget": {}}
+
+
 def sqlite_services(tmp_path):
     persistence = SQLitePersistence(tmp_path)
     persistence.initialize()
@@ -177,8 +196,13 @@ async def _cancel_deletes_active_task_and_supersedes_binding_case(tmp_path):
         kind=RunKind.COMMAND,
         anchor_node_id=root_id,
         summary="long command",
+        metadata=command_metadata(),
         task_binding=binding,
     )
+    await run_manager.append_event(bound_run.run_id, {
+        "event_type": "command_started",
+        "pid": 1234,
+    })
 
     cancelled = await service.cancel_task(
         conversation_id=conversation_id,
@@ -191,6 +215,10 @@ async def _cancel_deletes_active_task_and_supersedes_binding_case(tmp_path):
         title="Replacement",
         steps=[{"title": "Keep replacement"}],
     )
+    await run_manager.append_event(bound_run.run_id, {
+        "event_type": "run_result",
+        "data": {"exit_code": 0, "duration_seconds": 0.1},
+    })
     await run_manager.finish_run(bound_run.run_id, RunStatus.COMPLETED)
 
     assert cancelled is True
@@ -237,6 +265,7 @@ async def _in_memory_task_snapshot_reflects_stopping_run_case():
     child = await run_manager.create_run(
         conversation_id="conv-1",
         kind=RunKind.COMMAND,
+        metadata=command_metadata(),
         task_binding=binding,
     )
 
@@ -347,6 +376,7 @@ async def _bound_run_completion_is_atomic_and_final_step_deletes_task_case(tmp_p
         kind=RunKind.SUBAGENT,
         anchor_node_id=root_id,
         summary="first",
+        metadata=subagent_metadata(),
         task_binding=first_binding,
     )
 
@@ -397,8 +427,13 @@ async def _bound_run_completion_is_atomic_and_final_step_deletes_task_case(tmp_p
         kind=RunKind.WORKFLOW,
         anchor_node_id=root_id,
         summary="second",
+        metadata=workflow_metadata(),
         task_binding=second_binding,
     )
+    await run_manager.append_event(second_run.run_id, {
+        "event_type": "run_result",
+        "data": {"ok": True},
+    })
     await run_manager.finish_run(second_run.run_id, RunStatus.COMPLETED)
 
     assert await service.get_active_task(conversation_id) is None
@@ -446,6 +481,7 @@ async def _cancelled_run_releases_binding_without_changing_step_case(tmp_path):
         kind=RunKind.COMMAND,
         anchor_node_id=root_id,
         summary="cancel me",
+        metadata=command_metadata(),
         task_binding=binding,
     )
     await run_manager.request_stop(child.run_id)
@@ -482,6 +518,7 @@ async def _failed_run_blocks_step_and_allows_retry_case(tmp_path):
         kind=RunKind.COMMAND,
         anchor_node_id=root_id,
         summary="build",
+        metadata=command_metadata(),
         task_binding=first_binding,
     )
     await run_manager.finish_run(failed.run_id, RunStatus.FAILED, "compile failed")
@@ -523,6 +560,7 @@ async def _startup_interruption_persists_released_task_outcome_case(tmp_path):
         kind=RunKind.COMMAND,
         anchor_node_id=root_id,
         summary="interrupted command",
+        metadata=command_metadata(),
         task_binding=binding,
     )
 
@@ -579,8 +617,17 @@ async def _long_task_content_round_trips_without_locking_case(tmp_path):
         kind=RunKind.COMMAND,
         anchor_node_id=root_id,
         summary="complete long task",
+        metadata=command_metadata(),
         task_binding=binding,
     )
+    await run_manager.append_event(child.run_id, {
+        "event_type": "command_started",
+        "pid": 1234,
+    })
+    await run_manager.append_event(child.run_id, {
+        "event_type": "run_result",
+        "data": {"exit_code": 0, "duration_seconds": 0.1},
+    })
     await run_manager.finish_run(child.run_id, RunStatus.COMPLETED)
 
     outcome = run_manager.get_run(child.run_id)["metadata"]["task_outcome"]

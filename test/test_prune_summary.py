@@ -31,13 +31,14 @@ from backend.api.routes.runs import _subscribe_sse
 class PatchSession:
     def __init__(self):
         self.revision = 0
+        self.snapshot = None
 
     def feed(self, payload, *, emit=True):
         if not emit:
             return None
         conversation_id = payload.get("conversation_id") or "conv-1"
         node_id = payload.get("target_node_id") or payload.get("node_id") or payload.get("anchor_node_id") or "target"
-        content = payload.get("content") if isinstance(payload.get("content"), str) else ""
+        content = payload.get("text") if isinstance(payload.get("text"), str) else ""
         self.revision += 1
         return {
             "type": "transcript_patch",
@@ -59,6 +60,17 @@ class PatchSession:
                 }
             ] if content else [],
         }
+
+    def restore(self, snapshot):
+        self.snapshot = snapshot
+
+    def restored_patch(self):
+        state = self.snapshot.get("state") or {}
+        return self.feed({
+            "conversation_id": self.snapshot.get("conversation_id"),
+            "target_node_id": self.snapshot.get("node_id"),
+            "text": state.get("answer") or "",
+        })
 
 
 class PatchAssembler:
@@ -89,7 +101,7 @@ async def _prune_summary_stream(conversation_id, request, chat_manager):
             run_manager=run_manager,
         )
     )
-    async for event in _subscribe_sse(run_manager, PatchAssembler(), run.run_id, from_event=1):
+    async for event in _subscribe_sse(run_manager, PatchAssembler(), run.run_id, from_event=0):
         yield event
     await producer
 
@@ -495,7 +507,7 @@ def test_prune_summary_slash_runtime_calls_special_handler():
     assert any("preview text" in event for event in events)
 
 
-def test_prune_summary_slash_stream_yields_start_before_summary_finishes():
+def test_prune_summary_slash_stream_yields_only_semantic_content():
     class SlowFakeChatManager:
         async def prune_summary(self, conversation_id, parent_node_id, **kwargs):
             await asyncio.sleep(0.35)
@@ -525,6 +537,6 @@ def test_prune_summary_slash_stream_yields_start_before_summary_finishes():
 
     elapsed, events = asyncio.run(collect())
 
-    assert elapsed < 0.2
+    assert elapsed >= 0.3
     assert '"type": "transcript_patch"' in events[0]
     assert any("剪枝摘要已生成" in event for event in events)

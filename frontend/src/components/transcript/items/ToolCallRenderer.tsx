@@ -95,21 +95,13 @@ function shellSpec(): ToolSpec {
       const command = asString(args.command);
       const cwd = asString(args.cwd);
       const errorMessage = getErrorMessage(result);
-      if (errorMessage) {
-        return (
-          <>
-            {command && (
-              <>
-                <CopyButton text={command} label="复制命令" />
-                <PreBlock variant="cmd">{command}</PreBlock>
-              </>
-            )}
-            <PreBlock variant="error">{errorMessage}</PreBlock>
-          </>
-        );
-      }
       const exitCode = result ? asNumber(result.exit_code) : null;
-      const timedOut = result ? Boolean(result.timed_out) : false;
+      const duration = result ? asNumber(result.duration_seconds) : null;
+      const commandRunId = result
+        ? asString(result.command_run_id)
+        : asString(args.command_run_id);
+      const resultStatus = result ? asString(result.status) : '';
+      const waitExpired = result?.wait_expired === true;
       const stdout = result ? asString(result.stdout) : '';
       const stderr = result ? asString(result.stderr) : '';
       const hasError = exitCode !== null && exitCode !== 0;
@@ -122,12 +114,16 @@ function shellSpec(): ToolSpec {
             </>
           )}
           {status === 'running' && !result && <EmptyState text="命令执行中..." />}
+          {result && !resultStatus && commandRunId && <EmptyState text="命令已转入后台运行" />}
+          {waitExpired && <EmptyState text="本次等待已超时，命令仍在运行" />}
           {result && (
             <MetaRow
               items={[
+                { label: '状态', value: resultStatus ? agentStatusLabel(result) : '' },
                 { label: '退出码', value: exitCode === null ? '' : String(exitCode), tone: hasError ? 'error' : 'default' },
                 { label: 'cwd', value: cwd && cwd !== '.' ? cwd : '' },
-                { label: '超时', value: timedOut ? '是' : '', tone: 'error' },
+                { label: '运行 ID', value: commandRunId },
+                { label: '耗时', value: duration === null ? '' : `${duration.toFixed(2)}s` },
               ]}
             />
           )}
@@ -143,6 +139,7 @@ function shellSpec(): ToolSpec {
               <PreBlock variant="error">{stderr}</PreBlock>
             </>
           )}
+          {errorMessage && <PreBlock variant="error">{errorMessage}</PreBlock>}
           {result && !stdout && !stderr && !errorMessage && exitCode === 0 && <EmptyState text="命令执行完成（无输出）" />}
         </>
       );
@@ -502,36 +499,42 @@ function exitPlanModeSpec(): ToolSpec {
 }
 
 const AGENT_STATUS_LABELS: Record<string, string> = {
+  queued: '排队中',
   running: '运行中',
-  completed: '已完成',
-  timeout: '等待超时',
-  error: '失败',
-  missing: '不存在',
-  waiting: '等待中',
+  waiting_approval: '等待批准',
   stopping: '停止中',
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+  interrupted: '已中断',
+  stopped: '已停止',
+  missing: '不存在',
 };
 
 function agentStatusLabel(run: ToolResult): string {
-  if (asString(run?.wait_status) === 'timeout') return '等待超时';
+  if (run?.timed_out === true) return '等待超时';
   const status = asString(run?.status);
   return AGENT_STATUS_LABELS[status] || status;
 }
 
 function agentRunBlock(run: ToolResult, index: number): ReactNode {
   const runError = getErrorMessage(run) || asString(run?.error);
-  const message = asString(run?.message) || asString(run?.content);
+  const content = asString(run?.content);
+  const runStatus = asString(run?.status);
   return (
     <div key={`${asString(run?.run_id)}:${index}`} className="tc-file-block">
       <MetaRow
         items={[
           { label: 'run_id', value: asString(run?.run_id), tone: 'muted' },
-          { label: 'Agent', value: asString(run?.agent_name) },
-          { label: '状态', value: agentStatusLabel(run), tone: asString(run?.status) === 'error' ? 'error' : 'default' },
-          { label: '类型', value: asString(run?.kind), tone: 'muted' },
+          {
+            label: '状态',
+            value: agentStatusLabel(run),
+            tone: runStatus === 'failed' || runStatus === 'missing' ? 'error' : 'default',
+          },
         ]}
       />
       {runError && <PreBlock variant="error">{runError}</PreBlock>}
-      {message && <PreBlock variant="output">{message}</PreBlock>}
+      {content && <PreBlock variant="output">{content}</PreBlock>}
     </div>
   );
 }
@@ -551,8 +554,6 @@ function agentSpec(): ToolSpec {
         if (runIdValue) resultMeta.push({ label: 'run_id', value: runIdValue, tone: 'muted' });
         const statusValue = agentStatusLabel(result);
         if (statusValue) resultMeta.push({ label: '状态', value: statusValue });
-        const message = asString(result?.message);
-        if (message) resultMeta.push({ label: '消息', value: message });
       }
 
       return (
@@ -610,6 +611,7 @@ const WEB_SEARCH_SPEC = webSearchSpec();
 
 const TOOL_SPECS: Record<string, ToolSpec> = {
   shell: shellSpec(),
+  wait_command: shellSpec(),
   grep: grepSpec(),
   glob: globSpec(),
   read: readSpec(),
