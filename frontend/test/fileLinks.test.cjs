@@ -205,6 +205,17 @@ function testFileLinkWrapperRendersUrlLinks() {
   assert.equal(nodes[2], ' 吧');
 }
 
+function testLongPlainParagraphUsesStableTextChunks() {
+  const { fileLinkComponents } = loadFileLinks();
+  const text = `${'长'.repeat(255)}🙂`.repeat(128);
+  const wrapped = fileLinkComponents.p({ children: text });
+  assert.equal(wrapped.children.length, 128);
+  assert.equal(
+    wrapped.children.map((chunk) => chunk.children.join('')).join(''),
+    text,
+  );
+}
+
 function testBlockComponentsPreserveTheirTag() {
   const { fileLinkComponents } = loadFileLinks();
   for (const tag of ['h1', 'h2', 'td', 'th', 'li', 'blockquote']) {
@@ -357,6 +368,7 @@ function main() {
   testMultipleLinksStayIndependent();
   testFileLinkWrapperRendersPathLinks();
   testFileLinkWrapperRendersUrlLinks();
+  testLongPlainParagraphUsesStableTextChunks();
   testBlockComponentsPreserveTheirTag();
   testFileLinkWrapperProcessesInlineCodeChildren();
   testFileLinkWrapperProcessesFencedCodeBlocks();

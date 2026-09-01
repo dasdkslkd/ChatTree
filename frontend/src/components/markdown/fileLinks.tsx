@@ -12,6 +12,8 @@ import { FILE_LINK_PREFIX, findLinkRanges } from '../../utils/fileLinkDetection'
 const ABSOLUTE_PATH = /^[A-Za-z]:[\\/]|^[/~]/;
 // URL 中不允许出现的字符：GFM autolink 会把紧随的中文吞进链接，在此截断修正
 const URL_UNSAFE = /[\s<>"\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/;
+const TEXT_CHUNK_SIZE = 256;
+const TEXT_CHUNK_PATTERN = /[\s\S]{1,256}/gu;
 
 export function FilePathLink({ path }: { path: string }) {
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -78,6 +80,12 @@ function walkChildrenForFileLinks(node: ReactNode): ReactNode {
   return node;
 }
 
+function chunkLongParagraph(node: ReactNode): ReactNode {
+  if (typeof node !== 'string' || node.length <= TEXT_CHUNK_SIZE) return node;
+  return node.match(TEXT_CHUNK_PATTERN)!
+    .map((chunk, index) => <span key={index}>{chunk}</span>);
+}
+
 const BLOCK_TAGS = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'td', 'th', 'blockquote', 'pre'] as const;
 
 // 保留块级标签本身，仅在其子节点上做文件链接识别，
@@ -87,7 +95,10 @@ export const fileLinkComponents: Components = {
   ...Object.fromEntries(
     BLOCK_TAGS.map((tag) => [
       tag,
-      (props: { children?: ReactNode }) => createElement(tag, null, walkChildrenForFileLinks(props.children)),
+      (props: { children?: ReactNode }) => {
+        const children = walkChildrenForFileLinks(props.children);
+        return createElement(tag, null, tag === 'p' ? chunkLongParagraph(children) : children);
+      },
     ]),
   ) as Components,
 };
