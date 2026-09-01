@@ -44,7 +44,11 @@ DEFAULT_BUDGET = {
 
 class _FakeChatManager:
     def get_conversation(self, _conversation_id: str) -> Any:
-        return SimpleNamespace(metadata={})
+        return SimpleNamespace(
+            metadata={},
+            current_provider="provider",
+            current_model="model",
+        )
 
 
 @dataclass
@@ -156,6 +160,11 @@ def _route_harness(tmp_path: Path) -> _RouteHarness:
         workflow_started.set()
         try:
             await workflow_release.wait()
+            await run_manager.append_event(kwargs["run_id"], {
+                "event_type": "run_result",
+                "data": {},
+                "created_at": 1.0,
+            })
             await run_manager.finish_run(kwargs["run_id"], RunStatus.COMPLETED)
         finally:
             workflow_manager._tasks.pop(kwargs["run_id"], None)
@@ -214,7 +223,7 @@ def _run_counts(harness: _RouteHarness) -> tuple[int, int]:
     with harness.persistence.connect() as connection:
         run_count = int(connection.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
         event_count = int(
-            connection.execute("SELECT COUNT(*) FROM run_events").fetchone()[0]
+            connection.execute("SELECT COUNT(*) FROM run_records").fetchone()[0]
         )
     return run_count, event_count
 
@@ -313,7 +322,7 @@ def test_structured_agent_input_and_anchor_cross_real_sqlite_boundary(tmp_path):
             await asyncio.wait_for(harness.agent_started.wait(), timeout=1)
 
             assert response.status_code == 202
-            stored = harness.run_repository.get_run(response.json()["run_id"])
+            stored = harness.run_manager.get_run(response.json()["run_id"])
             assert stored is not None
             assert stored["anchor_node_id"] == harness.node_id
             assert stored["created_by_run_id"] is None
@@ -322,7 +331,9 @@ def test_structured_agent_input_and_anchor_cross_real_sqlite_boundary(tmp_path):
             expected_request = agent_routes.StartSubagentRequest(
                 **body
             ).model_dump(mode="json")
-            assert stored["request_fingerprint"] == fingerprint_run_request(
+            skeleton = harness.run_repository.get_run(response.json()["run_id"])
+            assert skeleton is not None
+            assert skeleton["request_fingerprint"] == fingerprint_run_request(
                 operation="agent",
                 conversation_id=harness.conversation_id,
                 anchor_node_id=harness.node_id,

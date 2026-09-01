@@ -3,10 +3,7 @@ import json
 import time
 
 from backend.core.chat.chat_manager import ChatManager
-from backend.core.chat.tool_result_format import (
-    apply_round_tool_result_budget,
-    build_model_visible_tool_result,
-)
+from backend.core.chat.tool_result_format import apply_round_tool_result_budget
 from backend.core.config.config import cfg
 from backend.core.config.types import Message, Role
 from backend.core.tools.code import python_fallback as code_python_fallback
@@ -16,24 +13,7 @@ from backend.core.tools.security.capabilities import ToolCapability
 
 
 class FakeChatRepository:
-    def __init__(self):
-        self.saved = []
-        self.calls = []
-        self.persistence = None
-
-    def tool_call_exists(self, conversation_id, tool_call_id, *, run_id=None):
-        return any(
-            call.get("tool_call_id") == tool_call_id
-            for call in self.calls
-        )
-
-    def add_tool_call(self, *args, **kwargs):
-        self.calls.append(kwargs)
-        return kwargs.get("tool_call_id")
-
-    def add_tool_result(self, *args, **kwargs):
-        self.saved.append(kwargs)
-        return f"result-{len(self.saved)}"
+    persistence = None
 
 
 class FakeToolManager:
@@ -89,117 +69,6 @@ def make_manager(tool_manager):
     return manager
 
 
-def test_small_command_tool_result_keeps_canonical_dto(monkeypatch):
-    monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 2000})
-    raw_result = json.dumps(
-        {
-            "status": "failed",
-            "exit_code": 1,
-            "stdout": "first line\nsecond line",
-            "stderr": "boom",
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    manager = make_manager(FakeToolManager())
-
-    content = build_model_visible_tool_result(
-        manager.chat_repository,
-        raw_result=raw_result,
-        name="shell",
-        conversation_id="conv-1",
-        node_id="node-1",
-        tool_call_id="call-1",
-    )
-
-    assert content == raw_result
-    assert manager.chat_repository.saved[0]["output"] == raw_result
-    assert manager.chat_repository.calls[0]["tool_call_id"] == "call-1"
-    assert manager.chat_repository.saved[0]["tool_call_id"] == "call-1"
-
-
-def test_large_command_tool_result_uses_generic_persisted_preview(monkeypatch):
-    monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 20})
-    manager = make_manager(FakeToolManager())
-    raw_result = json.dumps({
-        "status": "failed",
-        "exit_code": 1,
-        "stdout": "x" * 100,
-        "stderr": "boom",
-    }, separators=(",", ":"))
-
-    content = build_model_visible_tool_result(
-        manager.chat_repository,
-        raw_result=raw_result,
-        name="shell",
-        conversation_id="conv-1",
-        node_id="node-1",
-        tool_call_id="call-1",
-    )
-
-    payload = json.loads(content)
-    assert payload == {
-        "tool_result_id": "result-1",
-        "total_chars": len(raw_result),
-        "truncated": True,
-        "preview": raw_result[:20],
-        "read_more": 'read({"tool_result_id":"result-1","offset":20})',
-    }
-    assert manager.chat_repository.saved[0]["output"] == raw_result
-
-
-def test_model_visible_tool_result_initial_persistence_binds_tool_call_id(monkeypatch):
-    monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 2000})
-    manager = make_manager(FakeToolManager())
-
-    content = build_model_visible_tool_result(
-        manager.chat_repository,
-        raw_result="bound output",
-        name="web_search",
-        conversation_id="conv-1",
-        node_id="node-1",
-        tool_call_id="call-bound",
-    )
-
-    assert content == "bound output"
-    assert manager.chat_repository.calls == [{
-        "tool_call_id": "call-bound",
-        "name": "web_search",
-        "arguments": None,
-        "status": "running",
-    }]
-    assert manager.chat_repository.saved == [{
-        "conversation_id": "conv-1",
-        "node_id": "node-1",
-        "tool_call_id": "call-bound",
-        "output": "bound output",
-        "metadata": {"tool_name": "web_search"},
-    }]
-
-
-def test_non_command_tool_result_keeps_preview_with_metadata(monkeypatch):
-    monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 5})
-    manager = make_manager(FakeToolManager())
-
-    content = build_model_visible_tool_result(
-        manager.chat_repository,
-        raw_result="abcdefghi",
-        name="web_search",
-        conversation_id="conv-1",
-        node_id="node-1",
-        tool_call_id="call-1",
-    )
-
-    payload = json.loads(content)
-    assert payload == {
-        "tool_result_id": "result-1",
-        "total_chars": 9,
-        "truncated": True,
-        "preview": "abcde",
-        "read_more": 'read({"tool_result_id":"result-1","offset":5})',
-    }
-
-
 def test_execute_tool_calls_preserves_raw_and_model_visible_content(monkeypatch):
     monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 5})
     manager = make_manager(FakeToolManager(result="abcdefghi"))
@@ -207,7 +76,7 @@ def test_execute_tool_calls_preserves_raw_and_model_visible_content(monkeypatch)
         {
             "id": "call-1",
             "type": "function",
-            "function": {"name": "web_search", "arguments": "{\"query\":\"ChatTree\"}"},
+            "function": {"name": "grep", "arguments": "{\"pattern\":\"ChatTree\"}"},
         }
     ]
 
@@ -221,7 +90,7 @@ def test_execute_tool_calls_preserves_raw_and_model_visible_content(monkeypatch)
     assert tool_msg["tool_call_id"] == "call-1"
     assert tool_msg["raw_content"] == "abcdefghi"
     assert tool_msg["content"] == tool_msg["model_visible_content"]
-    assert tool_msg["tool_result_id"] == "result-1"
+    assert tool_msg["tool_result_id"]
     assert json.loads(tool_msg["model_visible_content"])["preview"] == "abcde"
 
 
@@ -288,14 +157,18 @@ def test_execute_tool_calls_streams_lifecycle_without_heartbeat_before_batch_fin
         await asyncio.sleep(0.04)
         event_types = [event["event_type"] for _, event in events]
         assert event_types == ["tool_execution_started", "tool_execution_started"]
-        assert "tool_result" not in event_types
+        assert "tool_result_committed" not in event_types
         results = await task
         return results
 
     results = asyncio.run(run_case())
 
     assert [message["tool_call_id"] for message in results] == ["call-read", "call-search"]
-    final_events = [event for _, event in events if event["event_type"] == "tool_result"]
+    final_events = [
+        event
+        for _, event in events
+        if event["event_type"] == "tool_result_committed"
+    ]
     assert not any(event["event_type"] == "tool_progress" for _, event in events)
     assert {event["ref"] for event in final_events} == {0, 1}
 
@@ -335,9 +208,9 @@ def test_wait_agent_emits_one_semantic_wait_progress_without_elapsed_heartbeat(m
         "data": {"child_run_ids": ["run-child"]},
     }]
     assert [event["event_type"] for event in events] == [
-        "tool_execution_started",
         "tool_progress",
-        "tool_result",
+        "tool_execution_started",
+        "tool_result_committed",
     ]
     assert "data" not in events[-1]
 
@@ -369,14 +242,11 @@ def test_command_tool_result_event_keeps_one_canonical_output(monkeypatch):
     ))
 
     result_event = events[-1]
-    assert result_event == {
-        "event_type": "tool_result",
-        "ref": 0,
-        "status": "completed",
-        "output": command_result,
-        "result_id": "result-1",
-    }
-    assert manager.chat_repository.saved[0]["output"] == command_result
+    assert result_event["event_type"] == "tool_result_committed"
+    assert result_event["ref"] == 0
+    assert result_event["status"] == "completed"
+    assert result_event["output"] == command_result
+    assert result_event["result_id"]
 
 
 def test_execute_tool_calls_flushes_tool_sink_events_before_final_result(monkeypatch):
@@ -411,7 +281,7 @@ def test_execute_tool_calls_flushes_tool_sink_events_before_final_result(monkeyp
         if event["event_type"] == "tool_progress"
         and event.get("phase") == "fake-tool-manager"
     )
-    final_index = event_types.index("tool_result")
+    final_index = event_types.index("tool_result_committed")
     assert sink_progress_index < final_index
 
 
@@ -428,7 +298,7 @@ def test_execute_tool_calls_keeps_mutating_tools_as_order_barriers(monkeypatch):
         {
             "id": "call-write",
             "type": "function",
-            "function": {"name": "write", "arguments": "{\"path\":\"out.txt\",\"content\":\"x\"}"},
+            "function": {"name": "edit", "arguments": "{\"path\":\"out.txt\",\"content\":\"x\"}"},
         },
         {
             "id": "call-read-after",
@@ -446,8 +316,8 @@ def test_execute_tool_calls_keeps_mutating_tools_as_order_barriers(monkeypatch):
         "call-write",
         "call-read-after",
     ]
-    assert tool_manager.finished["read"] <= tool_manager.started["write"]
-    assert tool_manager.finished["write"] <= tool_manager.started["grep"]
+    assert tool_manager.finished["read"] <= tool_manager.started["edit"]
+    assert tool_manager.finished["edit"] <= tool_manager.started["grep"]
 
 
 def test_glob_tool_sync_work_runs_off_event_loop(monkeypatch, tmp_path):

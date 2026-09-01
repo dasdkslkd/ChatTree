@@ -251,6 +251,12 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
         parent = await run_manager.create_run(
             conversation_id="conv_1",
             kind=RunKind.CHAT,
+            metadata={
+                "provider_id": "provider",
+                "model_id": "model",
+                "permission_mode": "default",
+                "task_context_mode": "attached",
+            },
         )
         binding = await task_service.prepare_run_binding(
             conversation_id="conv_1",
@@ -271,17 +277,19 @@ class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
             task_binding=binding,
         )
 
-        child_events = run_manager.read_events(child.run_id)
-        parent_events = run_manager.read_events(parent.run_id)
+        child_events = run_manager.read_records(child.run_id)
+        parent_events = run_manager.read_records(parent.run_id)
         serialized = json.dumps({"child": child_events, "parent": parent_events})
 
         self.assertNotIn("task_generation_id", serialized)
         self.assertNotIn("task_revision", serialized)
         self.assertNotIn("task_step_position", serialized)
-        self.assertEqual(public_run_dict(run_manager.get_run(child.run_id))["step"], 1)
+        active_task = await task_service.get_active_task("conv_1")
+        self.assertEqual(active_task.active_step, 1)
+        self.assertNotIn("step", public_run_dict(run_manager.get_run(child.run_id)))
         child_started = next(
             event for event in parent_events
-            if event.get("event_type") == "child_run_started"
+            if event.get("record_type") == "child_run_started"
         )
         self.assertEqual(child_started["child_run_id"], child.run_id)
         self.assertNotIn("step", child_started)

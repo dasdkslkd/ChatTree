@@ -36,14 +36,48 @@ def _notifications_client(persistence: SQLitePersistence, service: TaskNotificat
     return TestClient(app)
 
 
+def _create_run(runs, conversation_id, node_id, kind):
+    metadata = {
+        "workflow": {
+            "script": "export default () => null",
+            "args": {},
+            "budget": {},
+            "permission_mode": "default",
+        },
+        "chat": {
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        "subagent": {
+            "agent_name": "implementer",
+            "provider_id": "provider",
+            "model_id": "model",
+            "context_mode": "fresh",
+            "task_context_mode": "detached",
+            "delivery_policy": "notify",
+            "permission_mode": "default",
+        },
+    }[kind]
+
+    async def create():
+        manager = RunManager(repository=runs)
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind=kind,
+            anchor_node_id=node_id,
+            target_node_id=node_id if kind == "chat" else None,
+            metadata=metadata,
+        )
+        return run.run_id
+
+    return asyncio.run(create())
+
+
 def test_create_route_forbids_status_override_and_uses_unbound(tmp_path):
     persistence, conversation_id, node_id, runs, service = _storage(tmp_path)
-    run_id = runs.create_run(
-        conversation_id,
-        kind="workflow",
-        anchor_node_id=node_id,
-        summary="workflow",
-    )
+    run_id = _create_run(runs, conversation_id, node_id, "workflow")
     client = _notifications_client(persistence, service)
 
     invalid = client.post(
@@ -72,18 +106,8 @@ def test_create_route_forbids_status_override_and_uses_unbound(tmp_path):
 
 def test_notification_state_machine_rejects_illegal_transitions(tmp_path):
     persistence, conversation_id, node_id, runs, service = _storage(tmp_path)
-    source_run_id = runs.create_run(
-        conversation_id,
-        kind="workflow",
-        anchor_node_id=node_id,
-        summary="workflow",
-    )
-    delivery_run_id = runs.create_run(
-        conversation_id,
-        kind="chat",
-        target_node_id=node_id,
-        summary="deliver notification",
-    )
+    source_run_id = _create_run(runs, conversation_id, node_id, "workflow")
+    delivery_run_id = _create_run(runs, conversation_id, node_id, "chat")
     service.create(
         conversation_id=conversation_id,
         source_run_id=source_run_id,
@@ -109,12 +133,7 @@ def test_notification_state_machine_rejects_illegal_transitions(tmp_path):
 
 def test_bind_delete_do_not_create_messages_or_nodes(tmp_path):
     persistence, conversation_id, node_id, runs, service = _storage(tmp_path)
-    source_run_id = runs.create_run(
-        conversation_id,
-        kind="subagent",
-        anchor_node_id=node_id,
-        summary="agent",
-    )
+    source_run_id = _create_run(runs, conversation_id, node_id, "subagent")
     service.create(
         conversation_id=conversation_id,
         source_run_id=source_run_id,
@@ -126,7 +145,7 @@ def test_bind_delete_do_not_create_messages_or_nodes(tmp_path):
     service.delete(conversation_id, "notification-1")
 
     with persistence.connect() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM run_records").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 1
         row = conn.execute("SELECT status FROM task_notifications").fetchone()
     assert row["status"] == "delivery_cancelled"
@@ -134,12 +153,7 @@ def test_bind_delete_do_not_create_messages_or_nodes(tmp_path):
 
 def test_duplicate_create_does_not_rewind_state(tmp_path):
     _, conversation_id, node_id, runs, service = _storage(tmp_path)
-    source_run_id = runs.create_run(
-        conversation_id,
-        kind="workflow",
-        anchor_node_id=node_id,
-        summary="workflow",
-    )
+    source_run_id = _create_run(runs, conversation_id, node_id, "workflow")
     service.create(
         conversation_id=conversation_id,
         source_run_id=source_run_id,
@@ -164,18 +178,8 @@ def test_duplicate_create_does_not_rewind_state(tmp_path):
 
 def test_duplicate_create_cannot_change_source_run(tmp_path):
     _, conversation_id, node_id, runs, service = _storage(tmp_path)
-    first_run_id = runs.create_run(
-        conversation_id,
-        kind="workflow",
-        anchor_node_id=node_id,
-        summary="workflow 1",
-    )
-    second_run_id = runs.create_run(
-        conversation_id,
-        kind="workflow",
-        anchor_node_id=node_id,
-        summary="workflow 2",
-    )
+    first_run_id = _create_run(runs, conversation_id, node_id, "workflow")
+    second_run_id = _create_run(runs, conversation_id, node_id, "workflow")
     service.create(
         conversation_id=conversation_id,
         source_run_id=first_run_id,
@@ -202,8 +206,9 @@ async def _finished_run_creates_canonical_notification(tmp_path):
         anchor_node_id=node_id,
         summary="实现子任务",
         metadata={
-            "delegated_task": "实现子任务",
             "agent_name": "implementer",
+            "provider_id": "provider",
+            "model_id": "model",
             "context_mode": "fresh",
             "task_context_mode": "detached",
             "delivery_policy": "notify",
@@ -213,8 +218,13 @@ async def _finished_run_creates_canonical_notification(tmp_path):
     await run_manager.append_event(
         run.run_id,
         {
-            "event_type": "process_content_delta",
-            "text": "子任务完成",
+            "event_type": "message_committed",
+            "message_id": "assistant-final",
+            "role": "assistant",
+            "content": run_manager.stored_text("子任务完成"),
+            "audience": "both",
+            "created_at": 1.0,
+            "round_index": 0,
         },
     )
     await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
@@ -244,14 +254,16 @@ async def _silent_finished_run_does_not_create_notification(tmp_path):
             "script": "export default () => null",
             "args": {},
             "budget": {},
-            "delivery_policy": "silent",
+            "permission_mode": "default",
         },
     )
+    await run_manager.update_metadata(run.run_id, {"delivery_policy": "silent"})
     await run_manager.append_event(
         run.run_id,
         {
             "event_type": "run_result",
             "content": "done",
+            "created_at": 1.0,
         },
     )
     await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)

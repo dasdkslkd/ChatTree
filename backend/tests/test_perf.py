@@ -10,7 +10,7 @@ from backend.api.routes import perf as perf_route
 from backend.core.perf import NoopProfiler, configure_profiler
 from backend.core.perf.aggregate import summarize_events, write_reports
 from backend.core.perf.config import PerfConfig
-from backend.core.runs import RunKind, RunManager, RunStatus
+from backend.core.runs import RunKind, RunManager, RunStatus, canonical_run_record
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
@@ -85,7 +85,16 @@ def test_run_manager_emits_perf_spans_when_enabled(tmp_path):
         configure_profiler(PerfConfig(enabled=True, perf_run_id="run-test", output_dir=tmp_path))
         try:
             manager = RunManager()
-            record = await manager.create_run(conversation_id="conv", kind=RunKind.CHAT)
+            record = await manager.create_run(
+                conversation_id="conv",
+                kind=RunKind.CHAT,
+                metadata={
+                    "provider_id": "provider",
+                    "model_id": "model",
+                    "permission_mode": "default",
+                    "task_context_mode": "attached",
+                },
+            )
             await manager.append_event(record.run_id, {
                 "event_type": "process_content_delta",
                 "text": "hello",
@@ -94,7 +103,18 @@ def test_run_manager_emits_perf_spans_when_enabled(tmp_path):
                 {"event_type": "process_content_delta", "text": "a"},
                 {"event_type": "process_content_delta", "text": "b"},
             ])
-            assert [item["event_index"] for item in batch] == [1, 2]
+            assert [item["stream_revision"] for item in batch] == [1, 2]
+            await manager.append_event(record.run_id, canonical_run_record(
+                "message_committed",
+                {
+                    "message_id": "assistant-final",
+                    "role": "assistant",
+                    "content": manager.stored_text("done"),
+                    "audience": "both",
+                    "created_at": 1.0,
+                    "round_index": 0,
+                },
+            ))
             await manager.finish_run(record.run_id, RunStatus.COMPLETED)
         finally:
             configure_profiler(PerfConfig(enabled=False, output_dir=tmp_path))
@@ -106,7 +126,13 @@ def test_run_manager_emits_perf_spans_when_enabled(tmp_path):
         for line in (tmp_path / "backend-events.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     names = {row["name"] for row in rows}
-    assert {"run.create", "run.append_event", "run.finish"} <= names
+    assert {
+        "run.create",
+        "run.create.start",
+        "run.append_event",
+        "run.append_events",
+        "run.finish",
+    } <= names
 
 
 def test_perf_aggregate_writes_reports(tmp_path):
@@ -152,14 +178,19 @@ def test_transcript_patch_session_feed_records_perf_span(tmp_path):
         repository = ChatRepository(persistence)
         conversation_id = repository.create_conversation(title="feed")
         node_id = repository.create_node(conversation_id, parent_id=None, child_order=0)
-        run_id = SQLiteRunRepository(persistence).create_run(
-            conversation_id,
-            kind="chat",
-            target_node_id=node_id,
-        )
+        run_id = "run-feed"
+        run = {
+            "run_id": run_id,
+            "conversation_id": conversation_id,
+            "kind": "chat",
+            "status": "running",
+            "target_node_id": node_id,
+            "anchor_node_id": node_id,
+            "created_at": 1.0,
+        }
         session = TranscriptPatchSession(
             TranscriptAssembler(persistence),
-            SQLiteRunRepository(persistence).get_run(run_id),
+            run,
         )
         patch = session.feed({
             "event_type": "process_content_delta",

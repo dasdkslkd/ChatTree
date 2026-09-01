@@ -20,6 +20,14 @@ from backend.core.tools.code import CodeToolConfig, RunCommandTool, WaitCommandT
 from backend.core.tools.tool_manager import ToolManager
 
 
+CHAT_METADATA = {
+    "provider_id": "provider",
+    "model_id": "model",
+    "permission_mode": "default",
+    "task_context_mode": "attached",
+}
+
+
 class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
     async def test_command_tool_descriptions_expose_shell_profile_and_background_boundaries(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -200,26 +208,29 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
 
             await run_manager.append_event(
                 record.run_id,
-                canonical_run_event("command_started", {"pid": 1234}),
+                canonical_run_event("command_started", {"pid": 1234, "started_at": 1.0}),
             )
 
             await run_manager.append_event(
                 record.run_id,
-                canonical_run_event("command_output", {
+                canonical_run_event("command_output_committed", {
                     "channel": "stdout",
-                    "text": "repo-out\n",
+                    "content": run_manager.stored_text("repo-out\n"),
+                    "created_at": 1.0,
                 }),
             )
             await run_manager.append_event(
                 record.run_id,
-                canonical_run_event("command_output", {
+                canonical_run_event("command_output_committed", {
                     "channel": "stderr",
-                    "text": "repo-err\n",
+                    "content": run_manager.stored_text("repo-err\n"),
+                    "created_at": 1.0,
                 }),
             )
             await run_manager.append_event(
                 record.run_id,
                 canonical_run_event("run_result", {
+                    "created_at": 1.0,
                     "data": {"exit_code": 0, "duration_seconds": 0.1},
                 }),
             )
@@ -264,7 +275,7 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             record = run_manager.get_run(run["run_id"])
             self.assertNotIn("task_id", record["metadata"])
             self.assertNotIn("task_step_id", record["metadata"])
-            self.assertEqual(record["metadata"]["task_step_position"], 1)
+            self.assertNotIn("task_step_position", record["metadata"])
             self.assertEqual(record["metadata"]["task_outcome"]["step"], 1)
             self.assertEqual(record["metadata"]["task_outcome"]["step_status"], "completed")
             self.assertEqual(record["metadata"]["task_outcome"]["task_status"], "active")
@@ -294,6 +305,7 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 kind=RunKind.CHAT,
                 anchor_node_id="node_1",
                 target_node_id="node_2",
+                metadata=CHAT_METADATA,
             )
             tool = RunCommandTool(CodeToolConfig.from_dict({
                 "workspace_roots": [tmpdir],
@@ -450,10 +462,10 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 set(snapshot),
                 {"status", "duration_seconds", "error"},
             )
-            state = run_manager.repository.get_timeline_snapshot(run["run_id"])["state"]
+            state = run_manager.timeline_snapshot(run["run_id"])["state"]
             self.assertIsNone(state["run_result"]["data"]["exit_code"])
             self.assertEqual(
-                run_manager.read_events(run["run_id"])[-1]["event_type"],
+                run_manager.read_records(run["run_id"])[-1]["record_type"],
                 "run_finished",
             )
 
@@ -477,7 +489,7 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("stderr", snapshot)
             self.assertIn("command exited with code 1", snapshot["error"])
             self.assertIn(command, snapshot["error"])
-            state = run_manager.repository.get_timeline_snapshot(run["run_id"])["state"]
+            state = run_manager.timeline_snapshot(run["run_id"])["state"]
             self.assertEqual(state["run_result"]["data"]["exit_code"], 1)
 
     async def test_stop_run_tree_recursively_stops_cancellation_children(self):
@@ -489,6 +501,7 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 kind=RunKind.CHAT,
                 anchor_node_id="node_1",
                 target_node_id="node_2",
+                metadata=CHAT_METADATA,
             )
             child = await command_executor.start(
                 conversation_id="conv_1",
@@ -509,10 +522,10 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(parent.run_id, stopped)
             self.assertIn(child["run_id"], stopped)
             self.assertEqual(run_manager.get_run(child["run_id"])["status"], RunStatus.CANCELLED.value)
-            state = run_manager.repository.get_timeline_snapshot(child["run_id"])["state"]
+            state = run_manager.timeline_snapshot(child["run_id"])["state"]
             self.assertIn("exit_code", state["run_result"]["data"])
             self.assertEqual(
-                run_manager.read_events(child["run_id"])[-1]["event_type"],
+                run_manager.read_records(child["run_id"])[-1]["record_type"],
                 "run_finished",
             )
 
@@ -676,10 +689,10 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 super().__init__()
                 self.fail_run_id = None
 
-            def finish_run(self, run_id, status, error=None, **kwargs):
+            def commit_records(self, run_id, rows):
                 if run_id == self.fail_run_id:
                     raise OSError("finish persistence unavailable")
-                return super().finish_run(run_id, status, error, **kwargs)
+                return super().commit_records(run_id, rows)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             repository = FailingFinishRepository()
@@ -710,13 +723,11 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(run_id, command_executor._processes)
             self.assertNotIn(run_id, command_executor._tasks)
             self.assertEqual(
-                repository.get_run(run_id)["status"],
+                run_manager.get_run(run_id)["status"],
                 RunStatus.STOPPING.value,
             )
             repository.fail_run_id = None
-            terminal = run_manager.journal.read_events("conv_1", run_id)[-1][
-                "payload"
-            ]
+            terminal = run_manager.journal.read_rows("conv_1", run_id)[-1][2]
             await run_manager.finish_run(
                 run_id,
                 terminal["status"],
@@ -730,10 +741,10 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 super().__init__()
                 self.fail_run_id = None
 
-            def finish_run(self, run_id, status, error=None, **kwargs):
+            def commit_records(self, run_id, rows):
                 if run_id == self.fail_run_id:
                     raise OSError("finish persistence unavailable")
-                return super().finish_run(run_id, status, error, **kwargs)
+                return super().commit_records(run_id, rows)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             repository = FailingFinishRepository()
@@ -758,9 +769,7 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 (run_id,),
             )
             repository.fail_run_id = None
-            terminal = run_manager.journal.read_events("conv_1", run_id)[-1][
-                "payload"
-            ]
+            terminal = run_manager.journal.read_rows("conv_1", run_id)[-1][2]
             await run_manager.finish_run(
                 run_id,
                 terminal["status"],
@@ -777,6 +786,7 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 kind=RunKind.CHAT,
                 anchor_node_id="node_1",
                 target_node_id="node_2",
+                metadata=CHAT_METADATA,
             )
 
             tool = RunCommandTool(CodeToolConfig.from_dict({

@@ -1,0 +1,780 @@
+import asyncio
+import json
+from uuid import uuid4
+
+import pytest
+
+from backend.core.chat.canonical_reader import messages_by_node
+from backend.core.persistence.database import SQLitePersistence
+from backend.core.persistence.repository import ChatRepository
+from backend.core.persistence.run_repository import SQLiteRunRepository
+from backend.core.runs import RunJournal, RunManager, RunStatus, canonical_run_record
+
+
+def _runtime(tmp_path):
+    persistence = SQLitePersistence(tmp_path)
+    persistence.initialize()
+    chat = ChatRepository(persistence)
+    conversation_id = chat.create_conversation(title="V3")
+    node_id = chat.create_node(conversation_id, parent_id=None)
+    journal = RunJournal(tmp_path / "conversations")
+    manager = RunManager(
+        repository=SQLiteRunRepository(persistence),
+        journal=journal,
+    )
+    return persistence, chat, journal, manager, conversation_id, node_id
+
+
+def _message(manager, *, message_id, role, content, audience="both", **extra):
+    return canonical_run_record("message_committed", {
+        "message_id": message_id,
+        "role": role,
+        "content": manager.stored_text(content),
+        "audience": audience,
+        "created_at": 1.0,
+        **extra,
+    })
+
+
+def _restart_recover(persistence):
+    repository = SQLiteRunRepository(persistence)
+    journal = RunJournal(persistence.home / "conversations")
+    recovered = RunManager.recover_incomplete_runs(repository, journal)
+    return repository, journal, recovered
+
+
+async def _active_tool_run(manager, conversation_id, node_id):
+    run = await manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-tool", role="user", content="执行")
+        ],
+    )
+    await manager.append_event(run.run_id, _message(
+        manager,
+        message_id="assistant-tool-recovery",
+        role="assistant",
+        content="",
+        round_index=0,
+        tool_calls=[{
+            "ref": 0,
+            "tool_call_id": "call-recovery",
+            "name": "write_marker",
+            "arguments": manager.stored_text('{"path":"marker.txt"}'),
+        }],
+    ))
+    return run
+
+
+def test_active_journal_becomes_exact_completed_sql_history(tmp_path):
+    asyncio.run(_active_journal_becomes_exact_completed_sql_history(tmp_path))
+
+
+async def _active_journal_becomes_exact_completed_sql_history(tmp_path):
+    persistence, chat, journal, manager, conversation_id, root_node_id = _runtime(tmp_path)
+    node_id = str(uuid4())
+    run = await manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        anchor_node_id=root_node_id,
+        target_node_id=node_id,
+        create_target_node=True,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(
+                manager,
+                message_id="user-1",
+                role="user",
+                content="问题",
+            )
+        ],
+    )
+
+    active_path = journal.path_for(conversation_id, run.run_id)
+    assert active_path.exists()
+    with persistence.connect() as connection:
+        assert connection.execute(
+            "SELECT parent_id FROM nodes WHERE id = ?", (node_id,)
+        ).fetchone()[0] == root_node_id
+        assert connection.execute(
+            "SELECT run_id FROM node_runs WHERE node_id = ?", (node_id,)
+        ).fetchone()[0] == run.run_id
+        assert connection.execute(
+            "SELECT COUNT(*) FROM run_records WHERE run_id = ?",
+            (run.run_id,),
+        ).fetchone()[0] == 0
+    assert [message["content"] for message in messages_by_node(
+        chat, conversation_id, [node_id]
+    )[node_id]] == ["问题"]
+
+    emitted = await manager.append_event(
+        run.run_id,
+        _message(
+            manager,
+            message_id="assistant-1",
+            role="assistant",
+            content="回答",
+            round_index=0,
+        ),
+    )
+    assert emitted["stream_revision"] == 0
+    assert emitted["record_index"] == 2
+    journal_rows = journal.read_rows(conversation_id, run.run_id)
+
+    await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+
+    assert not active_path.exists()
+    with persistence.connect() as connection:
+        sql_rows = connection.execute(
+            """
+            SELECT record_index, record_type, payload_json
+            FROM run_records
+            WHERE run_id = ?
+            ORDER BY record_index
+            """,
+            (run.run_id,),
+        ).fetchall()
+        assert connection.execute(
+            "SELECT committed_at FROM runs WHERE id = ?", (run.run_id,)
+        ).fetchone()[0] is not None
+    assert [
+        [row["record_index"], row["record_type"], json.loads(row["payload_json"])]
+        for row in sql_rows[:-1]
+    ] == journal_rows
+    assert sql_rows[-1]["record_type"] == "run_finished"
+    assert manager.read_events(run.run_id) == []
+    assert run.run_id not in manager._events
+    assert run.run_id not in manager._records
+    assert run.run_id not in manager._stop_events
+    assert run.run_id not in manager._subscribers
+    assert manager.read_records(run.run_id)[-1]["record_type"] == "run_finished"
+    assert manager.get_run(run.run_id)["record_count"] == 4
+    assert [message["content"] for message in messages_by_node(
+        chat, conversation_id, [node_id]
+    )[node_id]] == ["问题", "回答"]
+
+
+def test_terminal_cache_waits_for_existing_subscriber_then_uses_sql_projection(tmp_path):
+    asyncio.run(_terminal_cache_waits_for_existing_subscriber_then_uses_sql_projection(tmp_path))
+
+
+async def _terminal_cache_waits_for_existing_subscriber_then_uses_sql_projection(tmp_path):
+    persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = await manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-cache", role="user", content="问题")
+        ],
+    )
+    await manager.append_event(
+        run.run_id,
+        {"event_type": "reasoning_delta", "text": "推理"},
+    )
+    await manager.append_event(
+        run.run_id,
+        _message(
+            manager,
+            message_id="assistant-cache",
+            role="assistant",
+            content="回答",
+            reasoning=manager.stored_text("推理"),
+            round_index=0,
+        ),
+    )
+
+    subscription = manager.subscribe(run.run_id, 0)
+    first = await anext(subscription)
+    assert first["event_type"] == "reasoning_delta"
+
+    await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+    assert run.run_id in manager._events
+    assert run.run_id in manager._records
+    assert run.run_id in manager._stop_events
+
+    snapshot = manager.timeline_snapshot(run.run_id)
+    blocks = [
+        entry["block"]
+        for entry in snapshot["state"]["entries"]
+        if entry["type"] == "block"
+    ]
+    assert [(block["type"], block["content"]) for block in blocks] == [
+        ("reasoning", "推理"),
+    ]
+    assert snapshot["state"]["answer"] == "回答"
+
+    remaining = [event async for event in subscription]
+    assert remaining[-1]["event_type"] == "run_finished"
+    assert run.run_id not in manager._events
+    assert run.run_id not in manager._records
+    assert run.run_id not in manager._stop_events
+    assert run.run_id not in manager._subscribers
+    assert SQLiteRunRepository(persistence).read_records(run.run_id, 0)[-1][
+        "record_type"
+    ] == "run_finished"
+
+
+def test_tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
+    asyncio.run(_tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path))
+
+
+async def _tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
+    persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = await manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-1", role="user", content="读取")
+        ],
+    )
+    await manager.append_event(run.run_id, _message(
+        manager,
+        message_id="assistant-tool",
+        role="assistant",
+        content="",
+        round_index=0,
+        tool_calls=[{
+            "ref": 0,
+            "tool_call_id": "call-1",
+            "name": "read_file",
+            "arguments": manager.stored_text('{"path":"a.txt"}'),
+        }],
+    ))
+    await manager.append_event(run.run_id, canonical_run_record(
+        "tool_execution_started",
+        {"ref": 0, "started_at": 2.0},
+    ))
+    raw = "完整原始结果" * 100
+    await manager.append_event(run.run_id, canonical_run_record(
+        "tool_result_committed",
+        {
+            "ref": 0,
+            "result_id": "result-1",
+            "status": "completed",
+            "output": "截断结果",
+            "raw_ref": manager.blob_reference(raw),
+            "created_at": 3.0,
+        },
+    ))
+    repository = SQLiteRunRepository(persistence)
+    assert repository.get_tool_result_slice(
+        conversation_id, "result-1", offset=0, limit=12
+    )["content"] == raw[:12]
+    await manager.append_event(run.run_id, _message(
+        manager,
+        message_id="assistant-final",
+        role="assistant",
+        content="完成",
+        round_index=1,
+    ))
+    await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+
+    assert repository.get_tool_result_slice(
+        conversation_id, "result-1", offset=0, limit=12
+    ) == {
+        "tool_result_id": "result-1",
+        "content": raw[:12],
+        "offset": 0,
+        "total_chars": len(raw),
+        "next_offset": 12,
+    }
+    assert repository.get_tool_result_slice(
+        "another-conversation", "result-1", offset=0, limit=12
+    ) is None
+
+
+def test_schema_contains_only_v3_conversation_history_tables(tmp_path):
+    persistence = SQLitePersistence(tmp_path)
+    persistence.initialize()
+    with persistence.connect() as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    assert {"runs", "node_runs", "run_records", "nodes"} <= tables
+    assert not {
+        "messages",
+        "tool_calls",
+        "tool_results",
+        "model_state_items",
+        "run_events",
+        "run_timeline_snapshots",
+    } & tables
+
+
+def test_startup_recovery_recreates_orphan_skeleton_and_interrupts_run(tmp_path):
+    asyncio.run(_startup_recovery_recreates_orphan_skeleton_and_interrupts_run(tmp_path))
+
+
+async def _startup_recovery_recreates_orphan_skeleton_and_interrupts_run(tmp_path):
+    persistence, _chat, journal, manager, conversation_id, root_node_id = _runtime(tmp_path)
+    target_node_id = str(uuid4())
+    original_create = manager.repository.create_or_get_run
+    failed = False
+
+    def fail_once(*args, **kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("骨架创建失败")
+        return original_create(*args, **kwargs)
+
+    manager.repository.create_or_get_run = fail_once
+    with pytest.raises(OSError, match="骨架创建失败"):
+        await manager.create_run(
+            conversation_id=conversation_id,
+            kind="chat",
+            anchor_node_id=root_node_id,
+            target_node_id=target_node_id,
+            create_target_node=True,
+            metadata={
+                "provider_id": "provider",
+                "model_id": "model",
+                "permission_mode": "default",
+                "task_context_mode": "attached",
+            },
+            initial_records=[
+                _message(manager, message_id="user-recovery", role="user", content="保留我")
+            ],
+        )
+
+    [path] = journal.list_run_files()
+    _stored_conversation_id, run_id = journal.ids_from_path(path)
+    repository, restarted_journal, recovered = _restart_recover(persistence)
+
+    assert recovered == [run_id]
+    assert not restarted_journal.path_for(conversation_id, run_id).exists()
+    run = repository.get_run(run_id)
+    assert run["status"] == "interrupted"
+    assert run["target_node_id"] == target_node_id
+    with persistence.connect() as connection:
+        assert connection.execute(
+            "SELECT parent_id FROM nodes WHERE id = ?", (target_node_id,)
+        ).fetchone()[0] == root_node_id
+        assert connection.execute(
+            "SELECT run_id FROM node_runs WHERE node_id = ?", (target_node_id,)
+        ).fetchone()[0] == run_id
+
+
+def test_startup_recovery_rejects_active_skeleton_without_journal(tmp_path):
+    persistence, _chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-missing", role="user", content="不能伪造")
+        ],
+    ))
+    journal.delete_journal(conversation_id, run.run_id)
+
+    with pytest.raises(RuntimeError, match="缺少权威 journal"):
+        _restart_recover(persistence)
+
+    repository = SQLiteRunRepository(persistence)
+    assert repository.get_run(run.run_id)["committed_at"] is None
+    assert repository.read_records(run.run_id, 0) == []
+
+
+def test_startup_recovery_keeps_user_message_without_model_frame(tmp_path):
+    persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-before-frame", role="user", content="保留用户消息")
+        ],
+    ))
+
+    repository, _journal, recovered = _restart_recover(persistence)
+    records = repository.read_records(run.run_id, 0)
+
+    assert recovered == [run.run_id]
+    assert [record["role"] for record in records if record["record_type"] == "message_committed"] == ["user"]
+    assert records[-1]["status"] == "interrupted"
+
+
+def test_startup_recovery_cancels_declared_tool_before_execution(tmp_path):
+    persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(_active_tool_run(manager, conversation_id, node_id))
+
+    repository, _journal, recovered = _restart_recover(persistence)
+    records = repository.read_records(run.run_id, 0)
+    results = [record for record in records if record["record_type"] == "tool_result_committed"]
+
+    assert recovered == [run.run_id]
+    assert len(results) == 1
+    assert results[0]["status"] == "cancelled"
+    assert results[0]["output"] == "运行在工具执行前中断。"
+    assert records[-1]["status"] == "interrupted"
+
+
+def test_startup_recovery_does_not_execute_approved_tool_without_started_record(tmp_path):
+    persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(_active_tool_run(manager, conversation_id, node_id))
+    asyncio.run(manager.append_event(run.run_id, canonical_run_record(
+        "tool_approval",
+        {
+            "ref": 0,
+            "phase": "requested",
+            "approval_id": "approval-recovery",
+            "risk_level": "high",
+            "reason": "写入标记",
+            "suggested_actions": ["批准一次"],
+            "created_at": 2.0,
+        },
+    )))
+    asyncio.run(manager.append_event(run.run_id, canonical_run_record(
+        "tool_approval",
+        {
+            "ref": 0,
+            "phase": "resolved",
+            "approval_id": "approval-recovery",
+            "decision": "approved",
+            "scope": "once",
+            "resolved_at": 3.0,
+        },
+    )))
+
+    repository, _journal, recovered = _restart_recover(persistence)
+    records = repository.read_records(run.run_id, 0)
+    results = [record for record in records if record["record_type"] == "tool_result_committed"]
+
+    assert recovered == [run.run_id]
+    assert len(results) == 1
+    assert results[0]["status"] == "cancelled"
+    assert records[-1]["status"] == "interrupted"
+
+
+def test_transient_deltas_never_touch_active_journal(tmp_path):
+    asyncio.run(_transient_deltas_never_touch_active_journal(tmp_path))
+
+
+async def _transient_deltas_never_touch_active_journal(tmp_path):
+    _persistence, _chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = await manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-delta", role="user", content="问题")
+        ],
+    )
+    path = journal.path_for(conversation_id, run.run_id)
+    before = path.read_bytes()
+
+    for _ in range(100):
+        await manager.append_event(
+            run.run_id,
+            {"event_type": "process_content_delta", "text": "片段"},
+        )
+
+    assert path.read_bytes() == before
+    assert manager.get_run(run.run_id)["stream_revision"] == 100
+    assert len(journal.read_rows(conversation_id, run.run_id)) == 2
+
+
+def test_terminal_sql_failure_keeps_sealed_journal_for_restart_commit(tmp_path):
+    asyncio.run(_terminal_sql_failure_keeps_sealed_journal_for_restart_commit(tmp_path))
+
+
+async def _terminal_sql_failure_keeps_sealed_journal_for_restart_commit(tmp_path):
+    persistence, _chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = await manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-retry", role="user", content="问题")
+        ],
+    )
+    await manager.append_event(run.run_id, _message(
+        manager,
+        message_id="assistant-retry",
+        role="assistant",
+        content="回答",
+        round_index=0,
+    ))
+    repository = manager.repository
+    original_commit = repository.commit_records
+    failed = False
+
+    def fail_once(run_id, rows):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("SQL 提交失败")
+        return original_commit(run_id, rows)
+
+    repository.commit_records = fail_once
+    with pytest.raises(OSError, match="SQL 提交失败"):
+        await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+
+    path = journal.path_for(conversation_id, run.run_id)
+    sealed_rows = journal.read_rows(conversation_id, run.run_id)
+    assert path.exists()
+    assert sealed_rows[-1][1] == "run_finished"
+    with persistence.connect() as connection:
+        assert connection.execute(
+            "SELECT committed_at FROM runs WHERE id = ?", (run.run_id,)
+        ).fetchone()[0] is None
+        assert connection.execute(
+            "SELECT COUNT(*) FROM run_records WHERE run_id = ?", (run.run_id,)
+        ).fetchone()[0] == 0
+
+    restarted_repository, restarted_journal, recovered = _restart_recover(persistence)
+
+    assert recovered == []
+    assert not path.exists()
+    assert restarted_repository.get_run(run.run_id)["status"] == "completed"
+    assert restarted_repository.read_records(run.run_id, 0) == [
+        {"record_index": index, "record_type": record_type, **payload}
+        for index, record_type, payload in sealed_rows
+    ]
+    assert not restarted_journal.path_for(conversation_id, run.run_id).exists()
+
+
+def test_started_tool_without_result_recovers_as_unknown_side_effect(tmp_path):
+    persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(_active_tool_run(manager, conversation_id, node_id))
+    asyncio.run(manager.append_event(run.run_id, canonical_run_record(
+        "tool_execution_started", {"ref": 0, "started_at": 2.0}
+    )))
+    marker = tmp_path / "tool-side-effect.txt"
+    marker.write_text("一次", encoding="utf-8")
+
+    repository, _journal, recovered = _restart_recover(persistence)
+    records = repository.read_records(run.run_id, 0)
+    result = next(
+        record for record in records if record["record_type"] == "tool_result_committed"
+    )
+
+    assert recovered == [run.run_id]
+    assert result["status"] == "failed"
+    assert result["error"] == "工具副作用状态未知"
+    assert marker.read_text(encoding="utf-8") == "一次"
+    assert records[-1]["status"] == "interrupted"
+    with persistence.connect() as connection:
+        assert connection.execute(
+            "SELECT committed_at FROM runs WHERE id = ?", (run.run_id,)
+        ).fetchone()[0] is not None
+
+
+def test_completed_tool_result_is_retained_without_reexecution_on_recovery(tmp_path):
+    persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(_active_tool_run(manager, conversation_id, node_id))
+    asyncio.run(manager.append_event(run.run_id, canonical_run_record(
+        "tool_execution_started", {"ref": 0, "started_at": 2.0}
+    )))
+    marker = tmp_path / "completed-tool-side-effect.txt"
+    marker.write_text("一次", encoding="utf-8")
+    asyncio.run(manager.append_event(run.run_id, canonical_run_record(
+        "tool_result_committed",
+        {
+            "ref": 0,
+            "result_id": "result-recovery",
+            "status": "completed",
+            "output": "已执行",
+            "created_at": 3.0,
+        },
+    )))
+
+    repository, _journal, recovered = _restart_recover(persistence)
+    records = repository.read_records(run.run_id, 0)
+    results = [record for record in records if record["record_type"] == "tool_result_committed"]
+
+    assert recovered == [run.run_id]
+    assert len(results) == 1
+    assert results[0]["result_id"] == "result-recovery"
+    assert results[0]["status"] == "completed"
+    assert marker.read_text(encoding="utf-8") == "一次"
+    assert records[-1]["status"] == "interrupted"
+
+
+def test_restart_verifies_committed_records_before_deleting_leftover_journal(tmp_path):
+    asyncio.run(_restart_verifies_committed_records_before_deleting_leftover_journal(tmp_path))
+
+
+async def _restart_verifies_committed_records_before_deleting_leftover_journal(tmp_path):
+    persistence, _chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = await manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-leftover", role="user", content="问题")
+        ],
+    )
+    await manager.append_event(run.run_id, _message(
+        manager,
+        message_id="assistant-leftover",
+        role="assistant",
+        content="回答",
+        round_index=0,
+    ))
+    original_delete = journal.delete_journal
+    failed = False
+
+    def fail_once(*args, **kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError("日志删除失败")
+        return original_delete(*args, **kwargs)
+
+    journal.delete_journal = fail_once
+    await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+    path = journal.path_for(conversation_id, run.run_id)
+    records_before_restart = manager.repository.read_records(run.run_id, 0)
+
+    assert path.exists()
+    repository, restarted_journal, recovered = _restart_recover(persistence)
+    records_after_restart = repository.read_records(run.run_id, 0)
+
+    assert recovered == []
+    assert not restarted_journal.path_for(conversation_id, run.run_id).exists()
+    assert records_after_restart == records_before_restart
+    assert [record["record_index"] for record in records_after_restart] == list(
+        range(len(records_after_restart))
+    )
+    assert sum(record["record_type"] == "run_finished" for record in records_after_restart) == 1
+    assert records_after_restart[-1]["status"] == "completed"
+
+
+def test_blob_recovery_cleans_temp_and_orphan_but_keeps_active_journal_reference(tmp_path):
+    persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(_active_tool_run(manager, conversation_id, node_id))
+    asyncio.run(manager.append_event(run.run_id, canonical_run_record(
+        "tool_execution_started", {"ref": 0, "started_at": 2.0}
+    )))
+    referenced = manager.blob_reference("活动日志引用正文")
+    asyncio.run(manager.append_event(run.run_id, canonical_run_record(
+        "tool_result_committed",
+        {
+            "ref": 0,
+            "result_id": "result-blob-recovery",
+            "status": "completed",
+            "output": "正文已截断",
+            "raw_ref": referenced,
+            "created_at": 3.0,
+        },
+    )))
+    orphan = manager.blob_reference("无引用正文")
+    referenced_path = persistence.blobs_dir / referenced["blob_id"][:2] / f"{referenced['blob_id']}.gz"
+    orphan_path = persistence.blobs_dir / orphan["blob_id"][:2] / f"{orphan['blob_id']}.gz"
+    abandoned_temp = persistence.tmp_dir / "abandoned.tmp"
+    abandoned_temp.write_bytes(b"incomplete")
+
+    assert referenced_path.exists()
+    assert orphan_path.exists()
+    assert abandoned_temp.exists()
+
+    restarted_persistence = SQLitePersistence(tmp_path)
+    restarted_persistence.initialize()
+    assert not abandoned_temp.exists()
+    assert orphan_path.exists()
+
+    restarted_persistence.reclaim_blobs()
+
+    assert referenced_path.exists()
+    assert not orphan_path.exists()
+
+
+def test_torn_final_row_is_discarded_even_when_json_is_valid(tmp_path):
+    _persistence, _chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-torn", role="user", content="问题")
+        ],
+    ))
+    path = journal.path_for(conversation_id, run.run_id)
+    with path.open("ab") as handle:
+        handle.write(b'[2,"message_committed",{}]')
+
+    assert len(journal.read_rows(conversation_id, run.run_id)) == 2
+    assert path.read_bytes().endswith(b"\n")
+
+
+@pytest.mark.parametrize(
+    ("conversation_id", "run_id"),
+    [
+        ("../outside", "run"),
+        ("conversation", "../outside"),
+        ("conversation\\outside", "run"),
+        ("conversation", "run/outside"),
+    ],
+)
+def test_journal_identifiers_cannot_escape_root(tmp_path, conversation_id, run_id):
+    journal = RunJournal(tmp_path / "conversations")
+
+    with pytest.raises(ValueError, match="path separators"):
+        journal.path_for(conversation_id, run_id)

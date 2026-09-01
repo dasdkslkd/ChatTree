@@ -8,6 +8,7 @@ from backend.core.runs import (
     ProducerRegistry,
     RunIdempotency,
     RunIdempotencyConflictError,
+    RunJournal,
     RunKind,
     RunManager,
     RunStartCoordinator,
@@ -15,8 +16,9 @@ from backend.core.runs import (
     RunStartSchedulingError,
     RunStartSpec,
     RunStatus,
-    canonical_journal_header,
+    canonical_run_record,
 )
+from backend.core.runs.events import canonical_run_opened
 from backend.core.runs.repository import MemoryRunRepository
 
 
@@ -33,6 +35,12 @@ def _spec(
         summary="hello",
         idempotency=RunIdempotency(key, fingerprint),
         request_id=request_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
     )
 
 
@@ -52,6 +60,21 @@ async def _close(
     await manager.close()
 
 
+async def _complete(manager: RunManager, run_id: str) -> None:
+    await manager.append_event(run_id, canonical_run_record(
+        "message_committed",
+        {
+            "message_id": f"assistant-{run_id}",
+            "role": "assistant",
+            "content": manager.stored_text("done"),
+            "audience": "both",
+            "round_index": 0,
+            "created_at": 1.0,
+        },
+    ))
+    await manager.finish_run(run_id, RunStatus.COMPLETED)
+
+
 def test_concurrent_same_key_runs_one_bootstrap_and_returns_canonical_run():
     async def scenario() -> None:
         manager, registry, coordinator = _runtime()
@@ -68,7 +91,7 @@ def test_concurrent_same_key_runs_one_bootstrap_and_returns_canonical_run():
 
             async def producer() -> None:
                 await release_producer.wait()
-                await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+                await _complete(manager, record.run_id)
 
             return asyncio.create_task(producer())
 
@@ -106,7 +129,7 @@ def test_created_start_returns_run_mutations_committed_by_bootstrap():
 
             async def producer() -> None:
                 await release_producer.wait()
-                await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+                await _complete(manager, record.run_id)
 
             return asyncio.create_task(producer())
 
@@ -135,7 +158,7 @@ def test_same_key_different_fingerprint_returns_conflict_with_winner_run():
 
             async def producer() -> None:
                 await release_producer.wait()
-                await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+                await _complete(manager, record.run_id)
 
             return asyncio.create_task(producer())
 
@@ -174,7 +197,7 @@ def test_http_request_cancellation_does_not_cancel_accepted_bootstrap():
 
             async def producer() -> None:
                 await release_producer.wait()
-                await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+                await _complete(manager, record.run_id)
 
             return asyncio.create_task(producer())
 
@@ -234,11 +257,11 @@ def test_replay_retries_terminalization_that_failed_after_bootstrap():
             self.fail_run_id: str | None = None
             self.failed = False
 
-        def finish_run(self, run_id, status, error=None, **kwargs):
+        def commit_records(self, run_id, rows):
             if run_id == self.fail_run_id and not self.failed:
                 self.failed = True
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error, **kwargs)
+            return super().commit_records(run_id, rows)
 
     async def scenario() -> None:
         repository = FailFirstFinishRepository()
@@ -277,10 +300,10 @@ def test_close_reports_bootstrap_terminalization_failure_after_request_is_gone()
             super().__init__()
             self.fail_run_id: str | None = None
 
-        def finish_run(self, run_id, status, error=None, **kwargs):
+        def commit_records(self, run_id, rows):
             if run_id == self.fail_run_id:
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error, **kwargs)
+            return super().commit_records(run_id, rows)
 
     async def scenario() -> None:
         repository = FailingFinishRepository()
@@ -305,9 +328,9 @@ def test_close_reports_bootstrap_terminalization_failure_after_request_is_gone()
             await coordinator.start(_spec(request_id="retry-tree"), bootstrap)
         assert calls == 1
         assert await coordinator.close(timeout=0.2) == (run_id,)
-        assert repository.get_run(run_id)["status"] == RunStatus.RUNNING.value
+        assert repository.get_run(run_id)["committed_at"] is None
         repository.fail_run_id = None
-        terminal = manager.journal.read_events("conv-1", run_id)[-1]["payload"]
+        terminal = manager.journal.read_rows("conv-1", run_id)[-1][2]
         await manager.finish_run(
             run_id,
             terminal["status"],
@@ -376,13 +399,13 @@ def test_reservation_creates_header_before_bootstrap():
         release = asyncio.Event()
 
         async def bootstrap(record):
-            path = manager.journal._path_for(record.conversation_id, record.run_id)
+            path = manager.journal.path_for(record.conversation_id, record.run_id)
             assert path.exists()
             assert manager.read_events(record.run_id, 0) == []
 
             async def producer():
                 await release.wait()
-                await manager.finish_run(record.run_id, RunStatus.COMPLETED)
+                await _complete(manager, record.run_id)
 
             return asyncio.create_task(producer())
 
@@ -395,12 +418,11 @@ def test_reservation_creates_header_before_bootstrap():
     asyncio.run(scenario())
 
 
-def test_repository_loser_load_failure_does_not_interrupt_running_winner():
+def test_repository_loser_load_failure_does_not_interrupt_running_winner(tmp_path):
     class RacingRepository(MemoryRunRepository):
         def __init__(self):
             super().__init__()
             self.hide_lookup_once = True
-            self.fail_read_once = True
 
         def get_run_by_idempotency_key(self, idempotency_key):
             if self.hide_lookup_once:
@@ -408,28 +430,40 @@ def test_repository_loser_load_failure_does_not_interrupt_running_winner():
                 return None
             return super().get_run_by_idempotency_key(idempotency_key)
 
-        def read_events(self, run_id, from_event=0):
-            if self.fail_read_once:
-                self.fail_read_once = False
-                raise OSError("transient replay failure")
-            return super().read_events(run_id, from_event)
-
     async def scenario() -> None:
         repository = RacingRepository()
+        journal = RunJournal(tmp_path / "conversations")
+        manager = RunManager(repository=repository, journal=journal)
+        run_id = "winner"
+        opened = canonical_run_opened({
+            "kind": RunKind.CHAT.value,
+            "created_at": 1.0,
+            "summary": "hello",
+            "anchor_node_id": "node-1",
+            "idempotency_key": "message-key",
+            "request_fingerprint": "fingerprint-a",
+            "metadata": _spec().metadata,
+        })
+        journal.create_journal("conv-1", run_id, [opened])
+        opened_payload = {key: value for key, value in opened.items() if key != "record_type"}
         winner, created = repository.create_or_get_run(
             "conv-1",
-            kind=RunKind.CHAT.value,
-            idempotency_key="message-key",
-            request_fingerprint="fingerprint-a",
-            anchor_node_id="node-1",
+            run_id=run_id,
+            journal_key=journal.journal_key("conv-1", run_id),
+            opened=opened_payload,
         )
         assert created is True
-        manager = RunManager(repository=repository)
-        manager.journal.create_journal(
-            "conv-1",
-            winner["run_id"],
-            canonical_journal_header(winner),
-        )
+        original_read = journal.read_records
+        fail_read_once = True
+
+        def read_records(conversation_id, current_run_id):
+            nonlocal fail_read_once
+            if fail_read_once:
+                fail_read_once = False
+                raise OSError("transient replay failure")
+            return original_read(conversation_id, current_run_id)
+
+        journal.read_records = read_records
         registry = ProducerRegistry.for_run_manager(manager)
         coordinator = RunStartCoordinator(manager, registry)
         bootstrap_calls = 0
@@ -443,9 +477,9 @@ def test_repository_loser_load_failure_does_not_interrupt_running_winner():
             await coordinator.start(_spec(), bootstrap)
 
         assert bootstrap_calls == 0
-        assert repository.get_run(winner["run_id"])["status"] == "running"
-        assert manager.get_run(winner["run_id"])["status"] == "running"
-        await manager.finish_run(winner["run_id"], RunStatus.INTERRUPTED)
+        assert repository.get_run(run_id)["committed_at"] is None
+        assert manager.get_run(run_id)["status"] == "running"
+        await manager.finish_run(run_id, RunStatus.INTERRUPTED)
         assert await coordinator.close() == ()
         assert await registry.close() == ()
         await manager.close()

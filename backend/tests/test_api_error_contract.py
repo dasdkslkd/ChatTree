@@ -155,6 +155,9 @@ class _FinishedRunManager:
             "finished_at": 1.0,
         }]
 
+    def read_records(self, run_id: str, from_record: int):
+        return []
+
     def timeline_snapshot(self, run_id: str):
         return {
             "version": 1,
@@ -187,6 +190,9 @@ class _RaceFinishedRunManager:
                 "finished_at": 1.0,
             }
         ]
+
+    def read_records(self, run_id: str, from_record: int):
+        return []
 
     def timeline_snapshot(self, run_id: str):
         return {

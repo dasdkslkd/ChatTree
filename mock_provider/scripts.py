@@ -101,7 +101,11 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             ToolCall("read", '{"path": "hello.txt"}'),
             Finish("tool_calls"),
         ],
-        1: [Content("test3 read 工具执行完成。"), Finish("stop")],
+        1: [
+            Delay("{pause}"),
+            Content("test3 read 工具执行完成。"),
+            Finish("stop"),
+        ],
     },
     "test4": {
         0: [ToolCall("read", '{"path": "hello.txt"}'), Finish("tool_calls")],
@@ -130,7 +134,7 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
         ],
         1: [
             VerifyToolResult('"path"'),
-            Delay(5.0),
+            Delay("{pause}"),
             Content("test_parallel_tool_calls 两个并行读取请求均已返回。"),
             Finish("stop"),
         ],
@@ -142,11 +146,17 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Finish("stop"),
         ],
     },
-    "test7": {0: [Delay(30.0), Content("test7 迟到的内容。"), Finish("stop")]},
+    "test7": {
+        0: [
+            Delay("{stop_window}"),
+            Content("test7 迟到的内容。"),
+            Finish("stop"),
+        ],
+    },
     "test8": {
         0: [
             Content("test8 前半段。"),
-            Delay(30.0),
+            Delay("{stop_window}"),
             Content("test8 后半段。"),
             Finish("stop"),
         ],
@@ -303,6 +313,35 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Finish("stop"),
         ],
     },
+    "test_long_content": {
+        0: [
+            Content("长" * 32768),
+            Delay("{pause}"),
+            Finish("stop"),
+        ],
+    },
+    "test_approval_side_effect": {
+        0: [
+            _powershell_shell_call(
+                "Add-Content -LiteralPath 'approval-marker.txt' -Value 'MOCK_APPROVAL_EFFECT'"
+            ),
+            Finish("tool_calls"),
+        ],
+        1: [Content("test_approval_side_effect 已处理工具结果。"), Finish("stop")],
+    },
+    "test_command_stream": {
+        0: [
+            _powershell_shell_call(
+                "1..3 | ForEach-Object { Write-Output \"MOCK_STREAM_$_\"; Start-Sleep -Milliseconds 100 }"
+            ),
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult("MOCK_STREAM_3"),
+            Content("test_command_stream 持续输出完成。"),
+            Finish("stop"),
+        ],
+    },
     # 回显收到的系统提示词与全部上下文：内容由 server 端用实际请求 messages 填充。
     "test_echo_context": {
         0: [Content(""), Finish("stop")],
@@ -407,7 +446,8 @@ def _materialize_segments(
                 else placeholder
             )
             try:
-                seconds = float(str(params.get(key, "0")))
+                default = "30" if key == "stop_window" else "0"
+                seconds = float(str(params.get(key, default)))
             except ValueError:
                 seconds = 0.0
             out.append(Delay(seconds))

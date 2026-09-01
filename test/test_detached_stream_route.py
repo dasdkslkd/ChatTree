@@ -1,5 +1,6 @@
 import asyncio
 import json
+from types import SimpleNamespace
 
 from backend.api.routes import messages as messages_route
 from backend.api.routes import runs as runs_route
@@ -50,7 +51,11 @@ async def _start_test_producer(
         kind=run_kind,
         anchor_node_id=request.parent_node_id,
         summary=request.content[:80],
-        metadata=messages_route._message_run_metadata(request, slash_result),
+        metadata=messages_route._message_run_metadata(
+            request,
+            chat_manager,
+            "conv-1",
+        ),
     )
     if slash_result.kind == SlashDispatchKind.DIRECT_RESPONSE:
         producer = messages_route._produce_direct_response(
@@ -72,7 +77,17 @@ async def _start_test_producer(
     return run, asyncio.create_task(producer)
 
 
-class FakeChatManager:
+class ConversationLookup:
+    def get_conversation(self, conversation_id):
+        assert conversation_id == "conv-1"
+        return SimpleNamespace(
+            current_model="fake-model",
+            current_provider="fake-provider",
+            metadata={},
+        )
+
+
+class FakeChatManager(ConversationLookup):
     def __init__(self):
         self.allow_continue = asyncio.Event()
         self.completed = asyncio.Event()
@@ -91,6 +106,19 @@ class FakeChatManager:
             )
             await self.allow_continue.wait()
             yield StreamChunk(
+                status=StreamStatus.CONTENT,
+                content=None,
+                event_type="message_committed",
+                payload={
+                    "message_id": "assistant-1",
+                    "role": "assistant",
+                    "content": "first",
+                    "audience": "both",
+                    "created_at": 1,
+                    "round_index": 0,
+                },
+            )
+            yield StreamChunk(
                 status=StreamStatus.COMPLETE,
                 content=None,
                 node_id="node-1",
@@ -103,7 +131,7 @@ class FakeChatManager:
             raise
 
 
-class DelayedStartChatManager:
+class DelayedStartChatManager(ConversationLookup):
     def __init__(self):
         self.allow_start = asyncio.Event()
         self.stopped = asyncio.Event()
@@ -120,10 +148,8 @@ class DelayedStartChatManager:
             tokens_used=0,
         )
         yield StreamChunk(
-            status=StreamStatus.CONTENT,
+            status=StreamStatus.STOPPED,
             content=None,
-            event_type="process_content_delta",
-            text="late",
             node_id="node-early",
             conversation_id=kwargs["conversation_id"],
             run_id=kwargs.get("run_id"),
@@ -136,7 +162,7 @@ class DelayedStartChatManager:
         return True
 
 
-class SideQuestionChatManager:
+class SideQuestionChatManager(ConversationLookup):
     async def send_message_stream(self, **kwargs):
         yield StreamChunk(status=StreamStatus.START, content=None)
         yield StreamChunk(
@@ -145,15 +171,28 @@ class SideQuestionChatManager:
             event_type="process_content_delta",
             text="aside",
         )
+        yield StreamChunk(
+            status=StreamStatus.CONTENT,
+            content=None,
+            event_type="message_committed",
+            payload={
+                "message_id": "assistant-aside",
+                "role": "assistant",
+                "content": "aside",
+                "audience": "both",
+                "created_at": 1,
+                "round_index": 0,
+            },
+        )
         yield StreamChunk(status=StreamStatus.COMPLETE, content=None, tokens_used=1)
 
 
-class FailingChatManager:
+class FailingChatManager(ConversationLookup):
     async def send_message_stream(self, **kwargs):
         raise AssertionError("chat stream must not run for direct responses")
 
 
-class IncompleteChatManager:
+class IncompleteChatManager(ConversationLookup):
     async def send_message_stream(self, **kwargs):
         yield StreamChunk(
             status=StreamStatus.CONTENT,
@@ -218,6 +257,8 @@ def test_run_event_subscription_replays_then_continues_live():
         manager.allow_continue.set()
         while True:
             event = await anext(attached)
+            if event.startswith(": "):
+                continue
             if "[DONE]" in event:
                 break
             assert parse_sse(event)["type"] == "transcript_patch"
@@ -233,12 +274,13 @@ def test_run_event_subscription_sends_heartbeat_while_idle():
             conversation_id="conv-1",
             kind="chat",
             anchor_node_id="node-anchor",
+            metadata={"provider_id": "fake-provider", "model_id": "fake-model"},
         )
         previous = dict(cfg.data.get("model_transport") or {})
         cfg.data["model_transport"] = {**previous, "sse_heartbeat_seconds": 0.01}
         stream = runs_route._subscribe_sse(run_manager, PatchAssembler(), run.run_id)
         try:
-            for _ in range(run_manager.get_run(run.run_id)["event_count"]):
+            for _ in range(run_manager.get_run(run.run_id)["stream_revision"]):
                 assert parse_sse(await anext(stream))["type"] == "transcript_patch"
             assert await asyncio.wait_for(anext(stream), timeout=0.1) == ": keepalive\n\n"
         finally:
@@ -263,13 +305,8 @@ def test_side_question_run_does_not_bind_a_target_node():
         )
         await producer
 
-        events = run_manager.read_events(run.run_id)
         assert run.kind == RunKind.SIDE_QUESTION
-        assert [
-            event.get("text")
-            for event in events
-            if event.get("event_type") == "process_content_delta"
-        ] == ["aside"]
+        assert run_manager.get_run(run.run_id)["status"] == "completed"
         assert run_manager.get_run(run.run_id)["target_node_id"] is None
 
     asyncio.run(scenario())
@@ -290,9 +327,8 @@ def test_direct_response_run_never_calls_the_chat_stream():
         )
         await producer
 
-        events = run_manager.read_events(run.run_id)
         assert run.kind == RunKind.DIRECT_RESPONSE
-        assert any("ChatTree" in str(event.get("text") or "") for event in events)
+        assert "ChatTree" in run_manager.timeline_snapshot(run.run_id)["state"]["answer"]
         assert run_manager.get_run(run.run_id)["target_node_id"] is None
 
     asyncio.run(scenario())

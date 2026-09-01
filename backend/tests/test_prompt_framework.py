@@ -47,13 +47,15 @@ from backend.core.runs import (
     RunRecord,
     RunStartResult,
     RunStatus,
+    canonical_run_record,
 )
 
 
 def _subagent_metadata(agent_name="implementer", task="test"):
     return {
-        "delegated_task": task,
         "agent_name": agent_name,
+        "provider_id": "provider",
+        "model_id": "model",
         "context_mode": "fresh",
         "task_context_mode": "detached",
         "delivery_policy": "notify",
@@ -71,11 +73,40 @@ def _command_metadata(**extra):
 
 
 def _workflow_metadata():
-    return {"script": "export default () => null", "args": {}, "budget": {}}
+    return {
+        "script": "export default () => null",
+        "args": {},
+        "budget": {},
+        "permission_mode": "default",
+    }
+
+
+def _chat_metadata():
+    return {
+        "provider_id": "provider",
+        "model_id": "model",
+        "permission_mode": "default",
+        "task_context_mode": "attached",
+    }
+
+
+async def _append_final_assistant(run_manager, run_id, message_id="assistant-final"):
+    await run_manager.append_event(run_id, canonical_run_record(
+        "message_committed",
+        {
+            "message_id": message_id,
+            "role": "assistant",
+            "content": run_manager.stored_text("完成"),
+            "audience": "both",
+            "created_at": 1.0,
+            "round_index": 0,
+        },
+    ))
 from backend.core.runs.journal import RunJournal
 from backend.core.plans import PlanLedger
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.plan_repository import SQLitePlanRepository
+from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.tasks import ActiveTaskService, TaskContextMode, TaskOutcome, TaskTurnContext
 from backend.core.workflows.workflow_manager import WorkflowManager
 from backend.core.slash.dispatcher import SlashCommandDispatcher
@@ -147,7 +178,12 @@ async def _produce_message_events(request, chat_manager, run_manager):
         kind=RunKind(str(slash_result.run_kind or RunKind.CHAT.value)),
         anchor_node_id=request.parent_node_id,
         summary=request.content[:80],
-        metadata=messages_route._message_run_metadata(request, slash_result),
+        metadata={
+            "provider_id": request.provider_id or "provider",
+            "model_id": request.model_id or "model",
+            "permission_mode": request.tool_permission_mode or "default",
+            "task_context_mode": request.task_context_mode or "attached",
+        },
     )
     if slash_result.kind.value == "direct_response":
         await messages_route._produce_direct_response(
@@ -189,29 +225,71 @@ def _append_canonical_turn(manager, conversation, user_content, assistant_conten
     node = NodeManager.create_node(parent_id=parent_id)
     conversation.add_node(node, parent_id=parent_id)
     manager.chat_repository.save(conversation)
-    manager.chat_repository.add_message(
-        conversation.metadata["id"],
-        node["id"],
-        role=Role.USER.value,
-        content=user_content,
+    run_manager = manager.run_manager or RunManager(
+        repository=SQLiteRunRepository(manager.chat_repository.persistence)
     )
-    if assistant_content is not None:
-        manager.chat_repository.add_message(
-            conversation.metadata["id"],
-            node["id"],
-            role=Role.ASSISTANT.value,
-            content=assistant_content,
+    manager.run_manager = run_manager
+
+    async def commit_turn():
+        records = [canonical_run_record("message_committed", {
+            "message_id": f"user:{node['id']}",
+            "role": Role.USER.value,
+            "content": run_manager.stored_text(user_content),
+            "audience": "both",
+            "created_at": 1.0,
+        })]
+        records.append(canonical_run_record("message_committed", {
+            "message_id": f"assistant:{node['id']}",
+            "role": Role.ASSISTANT.value,
+            "content": run_manager.stored_text(assistant_content or "已记录"),
+            "audience": "both",
+            "created_at": 2.0,
+            "round_index": 0,
+        }))
+        run = await run_manager.create_run(
+            conversation_id=conversation.metadata["id"],
+            kind=RunKind.CHAT,
+            anchor_node_id=parent_id,
+            target_node_id=node["id"],
+            metadata=_chat_metadata(),
+            initial_records=records,
         )
+        await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
+
+    asyncio.run(commit_turn())
     return node
 
 
 def _add_canonical_user_message(manager, conversation, content):
-    manager.chat_repository.add_message(
-        conversation.metadata["id"],
-        conversation.current_node_id,
-        role=Role.USER.value,
-        content=content,
+    run_manager = manager.run_manager or RunManager(
+        repository=SQLiteRunRepository(manager.chat_repository.persistence)
     )
+    manager.run_manager = run_manager
+
+    async def commit_message():
+        run = await run_manager.create_run(
+            conversation_id=conversation.metadata["id"],
+            kind=RunKind.CHAT,
+            target_node_id=conversation.current_node_id,
+            metadata=_chat_metadata(),
+            initial_records=[canonical_run_record("message_committed", {
+                "message_id": f"user:{conversation.current_node_id}",
+                "role": Role.USER.value,
+                "content": run_manager.stored_text(content),
+                "audience": "both",
+                "created_at": 1.0,
+            }), canonical_run_record("message_committed", {
+                "message_id": f"assistant:{conversation.current_node_id}",
+                "role": Role.ASSISTANT.value,
+                "content": run_manager.stored_text("已记录"),
+                "audience": "both",
+                "created_at": 2.0,
+                "round_index": 0,
+            })],
+        )
+        await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
+
+    asyncio.run(commit_message())
 
 
 def _plan_ledger_for_storage(storage):
@@ -1631,7 +1709,7 @@ class StreamChunkRoutingTests(unittest.TestCase):
             "assistant_message_id": "assistant-1",
             "node_id": "node-1",
             "conversation_id": "conversation-1",
-        })
+        }, RunManager())
 
         self.assertEqual(payload, {
             "event_type": "assistant_message_bound",
@@ -1650,7 +1728,7 @@ class StreamChunkRoutingTests(unittest.TestCase):
             "tokens_used": 0,
         }
 
-        payload = messages_route.build_run_event_data(chunk)
+        payload = messages_route.build_run_event_data(chunk, RunManager())
 
         self.assertEqual(payload["event_type"], "permission_mode_changed")
         self.assertEqual(payload["permission_mode"], "modify_only")
@@ -1780,8 +1858,23 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
             async def send_message_stream(self, **kwargs):
                 self.kwargs = kwargs
                 yield {
+                    "status": "content",
+                    "event_type": "message_committed",
+                    "payload": {
+                        "message_id": "side-answer",
+                        "role": "assistant",
+                        "content": "side answer",
+                        "audience": "both",
+                        "created_at": 1.0,
+                        "round_index": 0,
+                    },
+                    "node_id": None,
+                    "target_node_id": None,
+                    "run_id": kwargs["run_id"],
+                }
+                yield {
                     "status": "complete",
-                    "content": "side answer",
+                    "content": "",
                     "node_id": None,
                     "target_node_id": None,
                     "run_id": kwargs["run_id"],
@@ -1830,6 +1923,7 @@ class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
             kind=RunKind.CHAT,
             target_node_id="assistant-node-1",
             summary="parent",
+            metadata=_chat_metadata(),
         )
 
         async def collect_parent_stream():
@@ -1852,6 +1946,7 @@ class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
             summary="reviewer: inspect",
             metadata=_subagent_metadata("reviewer", "inspect"),
         )
+        await _append_final_assistant(run_manager, parent.run_id)
         await run_manager.finish_run(parent.run_id, RunStatus.COMPLETED)
         events = await stream_task
         payloads = [
@@ -1875,6 +1970,7 @@ class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
             kind=RunKind.CHAT,
             target_node_id="assistant-node-1",
             summary="parent",
+            metadata=_chat_metadata(),
         )
 
         child = await run_manager.create_run(
@@ -1887,13 +1983,10 @@ class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
             metadata=_subagent_metadata("reviewer", "inspect"),
         )
 
-        parent_events = [
-            event["payload"]
-            for event in run_manager.journal.read_events("conversation-1", parent.run_id)
-        ]
+        parent_events = run_manager.read_records(parent.run_id)
         child_events = [
             payload for payload in parent_events
-            if payload.get("event_type") == "child_run_started"
+            if payload.get("record_type") == "child_run_started"
         ]
 
         self.assertEqual(len(child_events), 1)
@@ -1957,6 +2050,7 @@ class DetachedSlashStopRouteTests(unittest.TestCase):
             kind=RunKind.CHAT,
             target_node_id="assistant-node-1",
             summary="parent chat",
+            metadata=_chat_metadata(),
         ))
         child = asyncio.run(run_manager.create_run(
             conversation_id="conversation-1",
@@ -1996,31 +2090,39 @@ class DetachedSlashStopRouteTests(unittest.TestCase):
         foreground = asyncio.run(run_manager.create_run(
             conversation_id="conversation-1",
             kind=RunKind.COMMAND,
-            metadata=_command_metadata(shell_auto_backgrounded=False),
+            metadata=_command_metadata(),
         ))
         self.assertEqual(client.post(f"/runs/{foreground.run_id}/observe").status_code, 400)
 
         running = asyncio.run(run_manager.create_run(
             conversation_id="conversation-1",
             kind=RunKind.COMMAND,
-            metadata=_command_metadata(shell_auto_backgrounded=True),
+            metadata=_command_metadata(),
+        ))
+        asyncio.run(run_manager.update_metadata(
+            running.run_id, {"shell_auto_backgrounded": True}
         ))
         self.assertEqual(client.post(f"/runs/{running.run_id}/observe").status_code, 409)
 
         finished = asyncio.run(run_manager.create_run(
             conversation_id="conversation-1",
             kind=RunKind.COMMAND,
-            metadata=_command_metadata(shell_auto_backgrounded=True),
+            metadata=_command_metadata(),
+        ))
+        asyncio.run(run_manager.update_metadata(
+            finished.run_id, {"shell_auto_backgrounded": True}
         ))
 
         async def finish_command():
             await run_manager.append_event(finished.run_id, {
                 "event_type": "command_started",
                 "pid": 1234,
+                "started_at": 1.0,
             })
             await run_manager.append_event(finished.run_id, {
                 "event_type": "run_result",
                 "data": {"exit_code": 0, "duration_seconds": 0.1},
+                "created_at": 2.0,
             })
             await run_manager.finish_run(finished.run_id, RunStatus.COMPLETED)
 
@@ -2283,6 +2385,7 @@ class RuntimePolicyTests(unittest.TestCase):
                     anchor_node_id="node-1",
                     target_node_id="assistant-node-1",
                     summary="parent chat",
+                    metadata=_chat_metadata(),
                 )
 
                 class FakeSubagentExecutor:
@@ -2320,13 +2423,10 @@ class RuntimePolicyTests(unittest.TestCase):
                     context_mode="fresh",
                 )
 
-                payloads = [
-                    event["payload"]
-                    for event in run_manager.journal.read_events("conversation-1", parent.run_id)
-                ]
+                payloads = run_manager.read_records(parent.run_id)
                 child_events = [
                     payload for payload in payloads
-                    if payload.get("event_type") == "child_run_started"
+                    if payload.get("record_type") == "child_run_started"
                 ]
                 self.assertEqual(len(child_events), 1)
                 self.assertEqual(child_events[0]["child_run_id"], result["run_id"])
@@ -2401,6 +2501,7 @@ class RuntimePolicyTests(unittest.TestCase):
             active = await task_service.get_active_task("conversation-1")
             self.assertEqual(active.active_run_id, result["run_id"])
             self.assertEqual(active.active_step, 1)
+            await _append_final_assistant(run_manager, result["run_id"])
             await run_manager.finish_run(result["run_id"], RunStatus.COMPLETED)
             active = await task_service.get_active_task("conversation-1")
             self.assertEqual(active.steps[0].status.value, "completed")

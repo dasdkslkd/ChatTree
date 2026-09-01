@@ -84,8 +84,16 @@ def is_approval_request(event):
     )
 
 
+def approval_events(events):
+    return [
+        event
+        for event in events
+        if event.get("event_type") == "tool_approval"
+    ]
+
+
 def approval_phases(events):
-    return [event["phase"] for event in events]
+    return [event["phase"] for event in approval_events(events)]
 
 
 async def _allowed_tool_executes_manager(tmp_path):
@@ -286,7 +294,11 @@ async def _ask_approval_approve_once_executes_manager(tmp_path):
         tool_ref=0,
     )
 
-    assert {event["event_type"] for event in events} == {"tool_approval"}
+    assert [event["event_type"] for event in events] == [
+        "tool_approval",
+        "tool_approval",
+        "tool_execution_started",
+    ]
     assert approval_phases(events) == ["requested", "resolved"]
     assert events[1] == {
         "event_type": "tool_approval",
@@ -295,7 +307,9 @@ async def _ask_approval_approve_once_executes_manager(tmp_path):
         "approval_id": events[0]["approval_id"],
         "decision": "approved",
         "scope": "once",
+        "resolved_at": events[1]["resolved_at"],
     }
+    assert events[1]["resolved_at"] > 0
     assert tool_manager.calls == [("filesystem__read", {"path": "notes.txt"})]
     assert json.loads(message["content"]) == {
         "ok": True,
@@ -454,16 +468,19 @@ async def _ask_approval_session_scope_bypasses_second_prompt(tmp_path):
         tool_ref=1,
     )
 
+    approvals = approval_events(events)
     assert approval_phases(events) == ["requested", "resolved", "reused"]
-    assert events[1]["decision"] == "approved"
-    assert events[1]["scope"] == "session"
-    assert events[2] == {
+    assert approvals[1]["decision"] == "approved"
+    assert approvals[1]["scope"] == "session"
+    assert approvals[2] == {
         "event_type": "tool_approval",
         "ref": 1,
         "phase": "reused",
         "scope": "session",
         "reason": "Session approval grant reused.",
+        "reused_at": approvals[2]["reused_at"],
     }
+    assert approvals[2]["reused_at"] > 0
     assert tool_manager.calls == [
         ("filesystem__read", {"path": "one.txt"}),
         ("filesystem__read", {"path": "two.txt"}),
@@ -935,16 +952,19 @@ async def _shell_session_scope_bypasses_second_command_policy_prompt(tmp_path):
         tool_ref=1,
     )
 
+    approvals = approval_events(events)
     assert approval_phases(events) == ["requested", "resolved", "reused"]
-    assert events[1]["decision"] == "approved"
-    assert events[1]["scope"] == "session"
-    assert events[2] == {
+    assert approvals[1]["decision"] == "approved"
+    assert approvals[1]["scope"] == "session"
+    assert approvals[2] == {
         "event_type": "tool_approval",
         "ref": 1,
         "phase": "reused",
         "scope": "session",
         "reason": "Session approval grant reused.",
+        "reused_at": approvals[2]["reused_at"],
     }
+    assert approvals[2]["reused_at"] > 0
     assert tool_manager.calls == [
         ("shell", {"command": "python custom_script.py"}),
         ("shell", {"command": "python another_script.py"}),

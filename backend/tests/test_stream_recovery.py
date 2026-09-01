@@ -21,6 +21,43 @@ from backend.api.routes.messages import (
 )
 
 
+CHAT_METADATA = {
+    "provider_id": "openai",
+    "model_id": "gpt-4",
+    "permission_mode": "default",
+    "task_context_mode": "attached",
+}
+
+
+class _AutoContinueChatManager:
+    def get_conversation(self, _conversation_id):
+        return type("Conversation", (), {
+            "current_model": "gpt-4",
+            "current_provider": "openai",
+        })()
+
+
+def _assistant_chunk(run_id: str, content: str = "continued") -> StreamChunk:
+    return StreamChunk(
+        status=StreamStatus.CONTENT,
+        content=None,
+        event_type="message_committed",
+        payload={
+            "message_id": f"assistant:{run_id}",
+            "role": "assistant",
+            "content": content,
+            "audience": "both",
+            "created_at": 1.0,
+            "round_index": 0,
+        },
+        node_id="node-target",
+        conversation_id="conv-1",
+        run_id=run_id,
+        error=None,
+        tokens_used=0,
+    )
+
+
 # ── helpers ────────────────────────────────────────────────────────────
 
 def _route(protocol: str) -> ModelRoute:
@@ -371,16 +408,7 @@ def test_responses_api_without_created_event_still_retries():
 # ═══════════════════════════════════════════════════════════════════════
 
 class _FakeRunRepository(MemoryRunRepository):
-    """记录 finish_run 调用的内存仓库。"""
     manages_task_bindings = False
-
-    def __init__(self):
-        super().__init__()
-        self.finished: list[tuple] = []
-
-    def finish_run(self, run_id, status, error=None, **kwargs):
-        self.finished.append((run_id, status, error))
-        return super().finish_run(run_id, status, error, **kwargs)
 
 
 @pytest.mark.parametrize("failure", [
@@ -402,7 +430,7 @@ def test_auto_continue_triggers_on_recoverable_stream_error(failure):
         tokens_used=0,
     )
 
-    class FakeChatManager:
+    class FakeChatManager(_AutoContinueChatManager):
         def __init__(self):
             self.calls = []
             self._call_index = 0
@@ -419,16 +447,7 @@ def test_auto_continue_triggers_on_recoverable_stream_error(failure):
                     raise failure
                 else:
                     # auto-continue 调用：正常完成
-                    yield StreamChunk(
-                        status=StreamStatus.CONTENT,
-                        content=None,
-                        event_type="content_delta",
-                        text=" continued",
-                        node_id="node-target",
-                        conversation_id="conv-1",
-                        error=None,
-                        tokens_used=0,
-                    )
+                    yield _assistant_chunk(kwargs["run_id"])
                     yield StreamChunk(
                         status=StreamStatus.COMPLETE,
                         content=None,
@@ -446,7 +465,7 @@ def test_auto_continue_triggers_on_recoverable_stream_error(failure):
 
     async def scenario():
         run = await run_manager.create_run(
-            conversation_id="conv-1", kind=RunKind.CHAT
+            conversation_id="conv-1", kind=RunKind.CHAT, metadata=CHAT_METADATA
         )
         request = SendMessageRequest(
             content="hello",
@@ -487,9 +506,7 @@ def test_auto_continue_triggers_on_recoverable_stream_error(failure):
     assert second["focus_new_node"] is False
 
     # 原始 run 应标记为 FAILED
-    finished = [f for f in repository.finished if f[0] == run.run_id]
-    assert len(finished) == 1
-    assert finished[0][1] == RunStatus.FAILED.value
+    assert run_manager.get_run(run.run_id)["status"] == RunStatus.FAILED.value
 
     # 续写必须是真实子 run：事件正常广播，前端可实时接入；
     # 子 run 完成后 transcript 取节点最新 run 状态，错误徽章随之消失
@@ -502,13 +519,13 @@ def test_auto_continue_triggers_on_recoverable_stream_error(failure):
     assert child["anchor_node_id"] == "node-target"
     assert child["target_node_id"] == "node-target"
     assert child["status"] == "completed"
-    assert run_manager.read_events(child["run_id"], 0)
+    assert run_manager.read_records(child["run_id"], 0)
 
 
 def test_auto_continue_skips_on_non_retryable_error():
     """非网络错误的失败不应触发自动续写。"""
 
-    class FakeChatManager:
+    class FakeChatManager(_AutoContinueChatManager):
         def __init__(self):
             self.calls = []
 
@@ -517,6 +534,7 @@ def test_auto_continue_skips_on_non_retryable_error():
 
             async def _gen():
                 raise ValueError("model returned nonsense")
+                yield  # pragma: no cover
 
             return _gen()
 
@@ -526,7 +544,7 @@ def test_auto_continue_skips_on_non_retryable_error():
 
     async def scenario():
         run = await run_manager.create_run(
-            conversation_id="conv-1", kind=RunKind.CHAT
+            conversation_id="conv-1", kind=RunKind.CHAT, metadata=CHAT_METADATA
         )
         request = SendMessageRequest(
             content="hello",
@@ -553,7 +571,7 @@ def test_auto_continue_triggers_on_error_chunk_with_retryable_metadata():
     """provider 以 ERROR chunk 报告可恢复网络错误时（异常未抛到路由层），
     应依据 chunk metadata.retryable 触发自动续写。"""
 
-    class FakeChatManager:
+    class FakeChatManager(_AutoContinueChatManager):
         def __init__(self):
             self.calls = []
             self._call_index = 0
@@ -585,6 +603,7 @@ def test_auto_continue_triggers_on_error_chunk_with_retryable_metadata():
                         metadata={"retryable": True},
                     )
                 else:
+                    yield _assistant_chunk(kwargs["run_id"])
                     yield StreamChunk(
                         status=StreamStatus.COMPLETE,
                         content=None,
@@ -602,7 +621,7 @@ def test_auto_continue_triggers_on_error_chunk_with_retryable_metadata():
 
     async def scenario():
         run = await run_manager.create_run(
-            conversation_id="conv-1", kind=RunKind.CHAT
+            conversation_id="conv-1", kind=RunKind.CHAT, metadata=CHAT_METADATA
         )
         request = SendMessageRequest(
             content="hello",
@@ -627,13 +646,13 @@ def test_auto_continue_triggers_on_error_chunk_with_retryable_metadata():
     ]
     assert len(children) == 1
     assert children[0]["status"] == "completed"
-    assert run_manager.read_events(children[0]["run_id"], 0)
+    assert run_manager.read_records(children[0]["run_id"], 0)
 
 
 def test_auto_continue_skips_when_no_bound_node():
     """如果流在绑定节点前就失败了（没有 node_id），不应触发自动续写。"""
 
-    class FakeChatManager:
+    class FakeChatManager(_AutoContinueChatManager):
         def __init__(self):
             self.calls = []
 
@@ -652,7 +671,7 @@ def test_auto_continue_skips_when_no_bound_node():
 
     async def scenario():
         run = await run_manager.create_run(
-            conversation_id="conv-1", kind=RunKind.CHAT
+            conversation_id="conv-1", kind=RunKind.CHAT, metadata=CHAT_METADATA
         )
         request = SendMessageRequest(
             content="hello",

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from time import time
 
 import pytest
 
 from backend.core.runs import (
     ProducerRegistry,
     ProducerRegistryClosingError,
+    RunJournal,
     RunKind,
     RunManager,
     RunStatus,
@@ -17,10 +19,18 @@ from backend.core.runs.repository import MemoryRunRepository
 SUBAGENT_METADATA = {
     "delegated_task": "test",
     "agent_name": "implementer",
+    "provider_id": "provider",
+    "model_id": "model",
     "context_mode": "fresh",
     "task_context_mode": "detached",
     "delivery_policy": "notify",
     "permission_mode": "default",
+}
+CHAT_METADATA = {
+    "provider_id": "provider",
+    "model_id": "model",
+    "permission_mode": "default",
+    "task_context_mode": "attached",
 }
 WORKFLOW_METADATA = {
     "script": "export default () => null",
@@ -35,11 +45,18 @@ async def _wait_until(predicate, timeout: float = 1.0) -> None:
             await asyncio.sleep(0)
 
 
-def test_registry_terminalizes_failed_and_cancelled_producers():
+def test_registry_terminalizes_failed_and_cancelled_producers(tmp_path):
     async def scenario() -> None:
-        manager = RunManager(repository=MemoryRunRepository())
+        manager = RunManager(
+            repository=MemoryRunRepository(),
+            journal=RunJournal(tmp_path / "conversations"),
+        )
         registry = ProducerRegistry(manager)
-        failed = await manager.create_run(conversation_id="conv-1", kind=RunKind.CHAT)
+        failed = await manager.create_run(
+            conversation_id="conv-1",
+            kind=RunKind.CHAT,
+            metadata=CHAT_METADATA,
+        )
         cancelled = await manager.create_run(
             conversation_id="conv-1",
             kind=RunKind.SUBAGENT,
@@ -75,9 +92,12 @@ def test_registry_terminalizes_failed_and_cancelled_producers():
     asyncio.run(scenario())
 
 
-def test_registry_does_not_overwrite_domain_terminal_status():
+def test_registry_does_not_overwrite_domain_terminal_status(tmp_path):
     async def scenario() -> None:
-        manager = RunManager(repository=MemoryRunRepository())
+        manager = RunManager(
+            repository=MemoryRunRepository(),
+            journal=RunJournal(tmp_path / "conversations"),
+        )
         registry = ProducerRegistry(manager)
         run = await manager.create_run(
             conversation_id="conv-1",
@@ -89,6 +109,7 @@ def test_registry_does_not_overwrite_domain_terminal_status():
             await manager.append_event(run.run_id, {
                 "event_type": "run_result",
                 "data": {"ok": True},
+                "created_at": time(),
             })
             await manager.finish_run(run.run_id, RunStatus.COMPLETED)
 
@@ -104,11 +125,18 @@ def test_registry_does_not_overwrite_domain_terminal_status():
     asyncio.run(scenario())
 
 
-def test_registry_close_drains_producer_and_background_tasks():
+def test_registry_close_drains_producer_and_background_tasks(tmp_path):
     async def scenario() -> None:
-        manager = RunManager(repository=MemoryRunRepository())
+        manager = RunManager(
+            repository=MemoryRunRepository(),
+            journal=RunJournal(tmp_path / "conversations"),
+        )
         registry = ProducerRegistry(manager)
-        run = await manager.create_run(conversation_id="conv-1", kind=RunKind.CHAT)
+        run = await manager.create_run(
+            conversation_id="conv-1",
+            kind=RunKind.CHAT,
+            metadata=CHAT_METADATA,
+        )
         producer_cancelled = asyncio.Event()
         background_cancelled = asyncio.Event()
 
@@ -137,13 +165,17 @@ def test_registry_close_drains_producer_and_background_tasks():
     asyncio.run(scenario())
 
 
-def test_begin_close_synchronously_cancels_and_rejects_new_work():
+def test_begin_close_synchronously_cancels_and_rejects_new_work(tmp_path):
     async def scenario() -> None:
-        manager = RunManager(repository=MemoryRunRepository())
+        manager = RunManager(
+            repository=MemoryRunRepository(),
+            journal=RunJournal(tmp_path / "conversations"),
+        )
         registry = ProducerRegistry(manager)
         run = await manager.create_run(
             conversation_id="conv-1",
             kind=RunKind.CHAT,
+            metadata=CHAT_METADATA,
         )
         cancelled = asyncio.Event()
 
@@ -176,26 +208,30 @@ def test_begin_close_synchronously_cancels_and_rejects_new_work():
     asyncio.run(scenario())
 
 
-def test_registry_close_retries_terminalization_that_failed_before_close():
+def test_registry_close_retries_terminalization_that_failed_before_close(tmp_path):
     class FailFirstFinishRepository(MemoryRunRepository):
         def __init__(self) -> None:
             super().__init__()
             self.fail_run_id: str | None = None
             self.failed = False
 
-        def finish_run(self, run_id, status, error=None, **kwargs):
+        def commit_records(self, run_id, rows):
             if run_id == self.fail_run_id and not self.failed:
                 self.failed = True
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error, **kwargs)
+            return super().commit_records(run_id, rows)
 
     async def scenario() -> None:
         repository = FailFirstFinishRepository()
-        manager = RunManager(repository=repository)
+        manager = RunManager(
+            repository=repository,
+            journal=RunJournal(tmp_path / "conversations"),
+        )
         registry = ProducerRegistry(manager)
         run = await manager.create_run(
             conversation_id="conv-1",
             kind=RunKind.CHAT,
+            metadata=CHAT_METADATA,
         )
         repository.fail_run_id = run.run_id
 
@@ -216,24 +252,28 @@ def test_registry_close_retries_terminalization_that_failed_before_close():
     asyncio.run(scenario())
 
 
-def test_registry_close_reports_persistent_terminalization_failure():
+def test_registry_close_reports_persistent_terminalization_failure(tmp_path):
     class FailingFinishRepository(MemoryRunRepository):
         def __init__(self) -> None:
             super().__init__()
             self.fail_run_id: str | None = None
 
-        def finish_run(self, run_id, status, error=None, **kwargs):
+        def commit_records(self, run_id, rows):
             if run_id == self.fail_run_id:
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error, **kwargs)
+            return super().commit_records(run_id, rows)
 
     async def scenario() -> None:
         repository = FailingFinishRepository()
-        manager = RunManager(repository=repository)
+        manager = RunManager(
+            repository=repository,
+            journal=RunJournal(tmp_path / "conversations"),
+        )
         registry = ProducerRegistry(manager)
         run = await manager.create_run(
             conversation_id="conv-1",
             kind=RunKind.CHAT,
+            metadata=CHAT_METADATA,
         )
         repository.fail_run_id = run.run_id
 
@@ -248,9 +288,9 @@ def test_registry_close_reports_persistent_terminalization_failure():
         )
 
         assert await registry.close(timeout=0.2) == (run.run_id,)
-        assert repository.get_run(run.run_id)["status"] == RunStatus.RUNNING.value
+        assert repository.get_run(run.run_id)["committed_at"] is None
         repository.fail_run_id = None
-        terminal = manager.journal.read_events("conv-1", run.run_id)[-1]["payload"]
+        terminal = manager.journal.read_rows("conv-1", run.run_id)[-1][2]
         await manager.finish_run(
             run.run_id,
             terminal["status"],
@@ -261,20 +301,23 @@ def test_registry_close_reports_persistent_terminalization_failure():
     asyncio.run(scenario())
 
 
-def test_explicit_terminalization_failure_remains_owned_until_close():
+def test_explicit_terminalization_failure_remains_owned_until_close(tmp_path):
     class FailingFinishRepository(MemoryRunRepository):
         def __init__(self) -> None:
             super().__init__()
             self.fail_run_id: str | None = None
 
-        def finish_run(self, run_id, status, error=None, **kwargs):
+        def commit_records(self, run_id, rows):
             if run_id == self.fail_run_id:
                 raise OSError("terminal persistence unavailable")
-            return super().finish_run(run_id, status, error, **kwargs)
+            return super().commit_records(run_id, rows)
 
     async def scenario() -> None:
         repository = FailingFinishRepository()
-        manager = RunManager(repository=repository)
+        manager = RunManager(
+            repository=repository,
+            journal=RunJournal(tmp_path / "conversations"),
+        )
         registry = ProducerRegistry(manager)
         run = await manager.create_run(
             conversation_id="conv-1",
@@ -292,7 +335,7 @@ def test_explicit_terminalization_failure_remains_owned_until_close():
 
         assert await registry.close(timeout=0.2) == (run.run_id,)
         repository.fail_run_id = None
-        terminal = manager.journal.read_events("conv-1", run.run_id)[-1]["payload"]
+        terminal = manager.journal.read_rows("conv-1", run.run_id)[-1][2]
         await manager.finish_run(
             run.run_id,
             terminal["status"],

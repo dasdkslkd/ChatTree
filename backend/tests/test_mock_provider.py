@@ -3,12 +3,11 @@
 import asyncio
 import json
 import sys
-import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
-import uvicorn
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -38,10 +37,18 @@ from backend.core.config.config import DEFAULT_MODEL_TRANSPORT, cfg
 from backend.core.config.types import Message, ModelRoute, Role, StreamStatus
 from backend.core.model.model_manager import ModelManager
 from backend.core.model.providers.openai_compatible import OpenAICompatibleProvider
+from backend.core.notifications import TaskNotificationService
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
-from backend.core.runs import RunJournal, RunKind, RunManager, RunStartCoordinator, RunStatus
+from backend.core.runs import (
+    RunJournal,
+    RunKind,
+    RunManager,
+    RunStartCoordinator,
+    RunStatus,
+    canonical_run_record,
+)
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.tools.code.common import CodeToolConfig
@@ -126,7 +133,8 @@ def test_resolve_scenario_rounds():
     ]
     keyword, params, segments = resolve_scenario(messages, {})
     assert keyword == "test3"
-    assert [type(s).__name__ for s in segments] == ["Content", "Finish"]
+    assert [type(s).__name__ for s in segments] == ["Delay", "Content", "Finish"]
+    assert segments[0].seconds == 0.0
 
 
 def test_resolve_scenario_default_fallback():
@@ -239,7 +247,29 @@ def test_parallel_tool_calls_scenario_has_one_parallel_tool_round():
         "Content",
         "Finish",
     ]
-    assert final_segments[1].seconds == 5.0
+    assert final_segments[1].seconds == 0.0
+
+
+@pytest.mark.parametrize(
+    ("keyword", "expected_types"),
+    [
+        ("test_long_content", ["Content", "Delay", "Finish"]),
+        ("test_approval_side_effect", ["ToolCall", "Finish"]),
+        ("test_command_stream", ["ToolCall", "Finish"]),
+    ],
+)
+def test_p0_supplemental_scenarios_are_deterministic(keyword, expected_types):
+    resolved, _params, segments = resolve_scenario(
+        [{"role": "user", "content": keyword}],
+        {},
+    )
+    assert resolved == keyword
+    assert [type(segment).__name__ for segment in segments] == expected_types
+    if keyword == "test_long_content":
+        assert len(segments[0].text) == 32768
+        assert segments[1].seconds == 0.0
+    else:
+        assert segments[0].name == "shell"
 
 
 def test_sleep_scenario_delay_placeholder():
@@ -441,22 +471,6 @@ def test_chat_completions_verify_failure(asgi_client):
 
 
 # ── 真实 HTTP 端到端（uvicorn 线程 + OpenAICompatibleProvider）──────────
-
-@pytest.fixture()
-def mock_server():
-    app = create_app()
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.time() + 10
-    while not server.started and time.time() < deadline:
-        time.sleep(0.01)
-    assert server.started, "mock server failed to start"
-    port = server.servers[0].sockets[0].getsockname()[1]
-    yield f"http://127.0.0.1:{port}/v1", app.state.mock_state
-    server.should_exit = True
-    thread.join(timeout=5)
 
 
 def _route() -> ModelRoute:
@@ -717,6 +731,7 @@ def _make_chat_manager(
     *,
     create_files: bool = True,
     shell_enabled: bool = False,
+    shell_initial_wait_seconds: float = 1.0,
 ) -> ChatManager:
     if create_files:
         (tmp_path / "hello.txt").write_text("MOCK_FILE_SENTINEL_HELLO\n", encoding="utf-8")
@@ -728,37 +743,107 @@ def _make_chat_manager(
         "command": {"enabled": False},
     }
     if shell_enabled:
-        # 把默认后台化阈值调小，让长命令在测试内必然触发自动后台化。
-        tools["code"] = {"enabled": True, "shell_initial_wait_seconds": 1.0}
+        tools["code"] = {
+            "enabled": True,
+            "shell_initial_wait_seconds": shell_initial_wait_seconds,
+        }
         tools["command"] = {"enabled": True}
     tool_manager = ToolManager({"tools": tools})
-    if shell_enabled:
-        tool_manager.command_executor = CommandExecutor(RunManager())
     persistence = SQLitePersistence(tmp_path / "sqlite")
     persistence.initialize()
     repository = ChatRepository(persistence)
-    return ChatManager(
+    run_manager = RunManager(repository=SQLiteRunRepository(persistence))
+    manager = ChatManager(
         model_manager=ModelManager(),
         storage=ChatStorage(str(tmp_path / "conversations")),
         prompts=PromptStorage(str(tmp_path / "prompts")),
         tool_manager=tool_manager,
         chat_repository=repository,
+        run_manager=run_manager,
     )
+    if shell_enabled:
+        tool_manager.command_executor = CommandExecutor(run_manager)
+
+    original_send = manager.send_message_stream
+
+    async def send_message_stream_v3(
+        conversation_id: str,
+        content: str,
+        **kwargs,
+    ):
+        if kwargs.get("run_id"):
+            async for chunk in original_send(conversation_id, content, **kwargs):
+                yield chunk
+            return
+        conversation = manager.get_conversation(conversation_id)
+        parent_node_id = kwargs.get("parent_node_id")
+        target_node_id = (
+            parent_node_id
+            if kwargs.get("append_to_existing_node")
+            else str(uuid4())
+        )
+        model_id = kwargs.get("model_id") or conversation.current_model
+        provider_id = kwargs.get("provider_id") or conversation.current_provider
+        initial_records = []
+        if not kwargs.get("suppress_user_message"):
+            initial_records.append(canonical_run_record("message_committed", {
+                "message_id": str(uuid4()),
+                "role": "user",
+                "content": run_manager.stored_text(content),
+                "audience": "model" if kwargs.get("hidden_user_message") else "both",
+                "created_at": time.time(),
+            }))
+        run = await run_manager.create_run(
+            conversation_id=conversation_id,
+            kind=RunKind.CHAT,
+            anchor_node_id=parent_node_id,
+            target_node_id=target_node_id,
+            create_target_node=not kwargs.get("append_to_existing_node"),
+            metadata={
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "permission_mode": kwargs.get("tool_permission_mode") or "default",
+                "task_context_mode": kwargs.get("task_context_mode") or "attached",
+            },
+            initial_records=initial_records,
+        )
+        final_status = RunStatus.COMPLETED
+        final_error = None
+        async for chunk in original_send(
+            conversation_id,
+            content,
+            **kwargs,
+            run_id=run.run_id,
+            reserved_node_id=target_node_id,
+        ):
+            status = str(getattr(chunk.get("status"), "value", chunk.get("status")) or "")
+            record = messages_route.build_run_event_data(chunk, run_manager)
+            if record is not None and status not in {"complete", "error", "stopped"}:
+                await run_manager.append_event(run.run_id, record)
+            if status == "error":
+                final_status = RunStatus.FAILED
+                final_error = chunk.get("error") or "unknown error"
+            elif status == "stopped":
+                final_status = RunStatus.CANCELLED
+            yield chunk
+        await run_manager.finish_run(run.run_id, final_status, final_error)
+
+    manager.send_message_stream = send_message_stream_v3
+    return manager
 
 
 def _register_agent_runtime(
     manager: ChatManager,
     agents: list[AgentDefinition],
 ) -> tuple[RunManager, SubagentExecutor, WorkflowManager]:
-    run_manager = RunManager(
-        repository=SQLiteRunRepository(manager.chat_repository.persistence)
-    )
+    run_manager = manager.run_manager
     registry = CapabilityRegistry()
     registry.add_agents(agents)
     subagent_executor = SubagentExecutor(
         chat_manager=manager,
         run_manager=run_manager,
         capability_registry=registry,
+        run_start_coordinator=RunStartCoordinator(run_manager),
     )
     workflow_manager = WorkflowManager(
         run_manager=run_manager,
@@ -856,7 +941,7 @@ def test_parallel_tool_calls_do_not_require_workspace_fixture_files(tmp_path, mo
     started = time.perf_counter()
     chunks = asyncio.run(_collect(manager.send_message_stream(
         conversation.metadata["id"],
-        "test_parallel_tool_calls",
+        "test_parallel_tool_calls pause=5",
         model_id="mock-model",
         provider_id="mock",
         parent_node_id=conversation.current_node_id,
@@ -902,9 +987,10 @@ def test_chat_manager_tool_result_verified(tmp_path, mock_config):
     [
         ("test_command_success", 0, "MOCK_COMMAND_OK"),
         ("test_command_nonzero", 7, "MOCK_COMMAND_NONZERO"),
+        ("test_command_stream", 0, "MOCK_STREAM_3"),
     ],
 )
-def test_mock_provider_command_preserves_v2_result_snapshot(
+def test_mock_provider_command_preserves_v3_result_projection(
     tmp_path,
     mock_config,
     scenario,
@@ -912,7 +998,11 @@ def test_mock_provider_command_preserves_v2_result_snapshot(
     expected_output,
 ):
     _base_url, state = mock_config
-    manager = _make_chat_manager(tmp_path, shell_enabled=True)
+    manager = _make_chat_manager(
+        tmp_path,
+        shell_enabled=True,
+        shell_initial_wait_seconds=30.0,
+    )
     try:
         conversation = _create_conversation(manager, tmp_path, scenario)
         chunks = asyncio.run(_collect(manager.send_message_stream(
@@ -954,17 +1044,40 @@ def test_mock_provider_command_preserves_v2_result_snapshot(
         assert snapshot is not None
         assert snapshot["exit_code"] == expected_exit_code
         assert expected_output in (snapshot.get("stdout", "") + snapshot.get("stderr", ""))
-        timeline = manager.tool_manager.command_executor.run_manager.repository.get_timeline_snapshot(
+        timeline = manager.tool_manager.command_executor.run_manager.timeline_snapshot(
             command_run["run_id"]
         )
         assert timeline["state"]["run_result"]["data"]["exit_code"] == expected_exit_code
-        events = manager.tool_manager.command_executor.run_manager.read_events(
+        events = manager.tool_manager.command_executor.run_manager.read_records(
             command_run["run_id"]
         )
-        assert events[-1]["event_type"] == "run_finished"
+        event_types = [event["record_type"] for event in events]
+        assert event_types.index("command_started") < event_types.index(
+            "command_output_committed"
+        )
+        assert event_types.index("command_output_committed") < event_types.index(
+            "run_result"
+        )
+        assert events[-1]["record_type"] == "run_finished"
         assert events[-1]["status"] == (
             "completed" if expected_exit_code == 0 else "failed"
         )
+        if scenario == "test_command_stream":
+            output = "".join(
+                event["content"]["inline"]
+                for event in events
+                if event["record_type"] == "command_output_committed"
+            )
+            assert all(f"MOCK_STREAM_{index}" in output for index in range(1, 4))
+
+        restarted_run_manager = RunManager(
+            repository=SQLiteRunRepository(manager.chat_repository.persistence),
+            journal=RunJournal(tmp_path / "restart-command-journal"),
+        )
+        restarted_snapshot = CommandExecutor(restarted_run_manager).snapshot(
+            command_run["run_id"]
+        )
+        assert restarted_snapshot == snapshot
     finally:
         asyncio.run(manager.tool_manager.command_executor.close(timeout=5))
 
@@ -1031,28 +1144,33 @@ def test_mock_provider_workflow_keyword_uses_chat_tool_entrypoint(
         tools=[],
         permission_mode="auto_approve",
     )])
+    notification_service = TaskNotificationService(manager.chat_repository.persistence)
+    run_manager.add_finish_listener(notification_service.create_from_finished_run)
     conversation = _create_conversation(manager, tmp_path, keyword)
+    request_keyword = (
+        keyword
+        if keyword == "test_workflow_cancel"
+        else f"{keyword} sleep=0.01"
+    )
 
     async def run_keyword():
-        chat_run = await run_manager.create_run(
-            conversation_id=conversation.metadata["id"],
-            kind=RunKind.CHAT,
-            anchor_node_id=conversation.current_node_id,
-            summary=keyword,
-        )
         chunks = await _collect(manager.send_message_stream(
             conversation.metadata["id"],
-            keyword,
+            request_keyword,
             model_id="mock-model",
             provider_id="mock",
             parent_node_id=conversation.current_node_id,
-            run_id=chat_run.run_id,
         ))
+        chat_run = next(
+            run
+            for run in run_manager.list_runs(conversation.metadata["id"])
+            if run["kind"] == RunKind.CHAT.value
+        )
         workflow_runs = [
             run
             for run in run_manager.list_runs(conversation.metadata["id"])
             if run["kind"] == RunKind.WORKFLOW.value
-            and run.get("created_by_run_id") == chat_run.run_id
+            and run.get("created_by_run_id") == chat_run["run_id"]
         ]
         assert len(workflow_runs) == 1
         workflow_run = workflow_runs[0]
@@ -1073,20 +1191,78 @@ def test_mock_provider_workflow_keyword_uses_chat_tool_entrypoint(
             workflow_run["run_id"],
             timeout=10,
         )
-        await run_manager.finish_run(chat_run.run_id, RunStatus.COMPLETED)
         return chunks, workflow_run, result
 
     chunks, workflow_run, result = asyncio.run(run_keyword())
     assert f"{keyword} 已启动 workflow" in _content_of(chunks)
     assert result["status"] == expected_status
-    timeline = run_manager.repository.get_timeline_snapshot(workflow_run["run_id"])
+    workflow_records = run_manager.read_records(workflow_run["run_id"], 0)
+    workflow_record_types = [record["record_type"] for record in workflow_records]
+    phase_records = [
+        record
+        for record in workflow_records
+        if record["record_type"] == "workflow_phase"
+    ]
+    child_runs = [
+        run
+        for run in run_manager.list_runs(conversation.metadata["id"])
+        if run.get("created_by_run_id") == workflow_run["run_id"]
+    ]
+    assert child_runs
+    assert {run["kind"] for run in child_runs} == {RunKind.WORKFLOW_STEP.value}
+    assert phase_records[0]["state"] == "started"
+    assert phase_records[0]["name"] == phase_name
+    if expected_status == RunStatus.CANCELLED.value:
+        assert len(phase_records) == 1
+    else:
+        assert phase_records[-1]["state"] == "finished"
+        assert phase_records[-1]["name"] == phase_name
+    assert workflow_record_types.count("child_run_started") == len(child_runs)
+    assert workflow_records[-1]["record_type"] == "run_finished"
+    assert workflow_records[-1]["status"] == expected_status
+    if expected_status == RunStatus.COMPLETED.value:
+        assert workflow_record_types[-2:] == ["run_result", "run_finished"]
+        assert workflow_record_types.index("workflow_log") < workflow_record_types.index(
+            "workflow_phase"
+        )
+        workflow_result = workflow_records[-2]
+        assert workflow_result["data"] == {"child_content": "test_sleep 等待完成。"}
+    else:
+        assert "run_result" not in workflow_record_types
+    for child in child_runs:
+        child_records = run_manager.read_records(child["run_id"], 0)
+        assert child_records[0]["record_type"] == "run_opened"
+        assert child_records[1]["record_type"] == "message_committed"
+        assert child_records[1]["role"] == "user"
+        assert child_records[-1]["record_type"] == "run_finished"
+
+    notifications = notification_service.list(conversation.metadata["id"])
+    assert [notification["source_run_id"] for notification in notifications] == [
+        workflow_run["run_id"]
+    ]
+    assert notifications[0]["source_run_kind"] == RunKind.WORKFLOW.value
+
+    restarted = RunManager(
+        repository=SQLiteRunRepository(manager.chat_repository.persistence),
+        journal=RunJournal(tmp_path / "restart-journal"),
+    )
+    assert restarted.read_records(workflow_run["run_id"], 0) == workflow_records
+    assert {
+        restarted.get_run(child["run_id"])["kind"]
+        for child in child_runs
+    } == {RunKind.WORKFLOW_STEP.value}
+    for child in child_runs:
+        assert restarted.read_records(child["run_id"], 0) == run_manager.read_records(
+            child["run_id"], 0
+        )
+    timeline = run_manager.timeline_snapshot(workflow_run["run_id"])
     assert timeline is not None
     assert timeline["state"]["workflow_phases"][0] == {
         "state": "started",
         "name": phase_name,
     }
     assert any(
-        message.get("role") == "user" and message.get("content") == keyword
+        message.get("role") == "user" and message.get("content") == request_keyword
         for request in state.requests
         for message in request.get("messages") or []
     )
@@ -1178,14 +1354,18 @@ def test_mock_provider_wait_agent_uses_compact_tool_result_contract(tmp_path, mo
         }],
     }
 
+    parent_records = run_manager.read_records(started["run_id"])
     result_events = [
-        event for event in run_manager.read_events(started["run_id"])
-        if event.get("event_type") == "tool_result"
+        event for event in parent_records
+        if event.get("record_type") == "tool_result_committed"
     ]
     assert len(result_events) == 2
     assert [event["ref"] for event in result_events] == [0, 1]
     assert all(event["status"] == "completed" for event in result_events)
     assert all("data" not in event for event in result_events)
+    assert "tool_progress" not in {
+        event["record_type"] for event in parent_records
+    }
     active_journal_names = {
         path.name for path in run_manager.journal.list_run_files()
     }
@@ -1201,34 +1381,17 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     manager = _make_chat_manager(tmp_path)
     conversation = _create_conversation(manager, tmp_path, "mock child timeline")
     conversation_id = conversation.metadata["id"]
-    anchor_node_id = conversation.current_node_id
-    manager.chat_repository.add_message(
+    asyncio.run(_collect(manager.send_message_stream(
         conversation_id,
-        anchor_node_id,
-        role="user",
-        content="parent transcript sentinel",
-    )
-    manager.chat_repository.add_tool_call(
-        conversation_id,
-        anchor_node_id,
-        tool_call_id="call_0",
-        name="read",
-        arguments='{"path":"parent.txt"}',
-        status="complete",
-    )
-    manager.chat_repository.add_tool_result(
-        conversation_id,
-        anchor_node_id,
-        tool_call_id="call_0",
-        output='{"content":"parent tool result"}',
-    )
+        "echo:parent transcript sentinel",
+        model_id="mock-model",
+        provider_id="mock",
+        parent_node_id=conversation.current_node_id,
+    )))
+    anchor_node_id = manager.get_conversation(conversation_id).current_node_id
     assembler = TranscriptAssembler(manager.chat_repository.persistence)
     parent_before = assembler.snapshot(conversation_id, anchor_node_id)
-    run_manager = RunManager(
-        repository=SQLiteRunRepository(manager.chat_repository.persistence)
-    )
-    registry = CapabilityRegistry()
-    registry.add_agents([
+    run_manager, executor, _workflow_manager = _register_agent_runtime(manager, [
         AgentDefinition(
             name="implementer",
             system_prompt="Execute the requested deterministic mock scenario.",
@@ -1236,12 +1399,6 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
             permission_mode="auto_approve",
         )
     ])
-    executor = SubagentExecutor(
-        chat_manager=manager,
-        run_manager=run_manager,
-        capability_registry=registry,
-        run_start_coordinator=RunStartCoordinator(run_manager),
-    )
 
     async def run_child():
         request = Request({
@@ -1305,58 +1462,33 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
         for message in request.get("messages") or []
         if message.get("role") == "user"
     )
-    timeline_snapshot = run_manager.repository.get_timeline_snapshot(child_run_id)
-    assert timeline_snapshot is not None
-    child_transcript = assembler.restored_run_snapshot(
-        child_run,
-        timeline_snapshot,
-    )
-    child_events = run_manager.read_events(child_run_id, 0)
+    child_events = run_manager.read_records(child_run_id, 0)
+    child_transcript = assembler.run_snapshot(child_run, child_events)
     event_types = [
-        event["event_type"]
+        event["record_type"]
         for event in child_events
     ]
     assert event_types[-1] == "run_finished"
-    assert event_types.index("reasoning_delta") < event_types.index("tool_calls_committed")
-    assert event_types.index("tool_calls_committed") < event_types.index("tool_result")
-    assert event_types.index("tool_result") < event_types.index("run_finished")
+    assert "reasoning_delta" not in event_types
+    assert event_types.index("tool_execution_started") < event_types.index("tool_result_committed")
+    assert event_types.index("tool_result_committed") < event_types.index("run_finished")
     tool_events = [
         event
         for event in child_events
-        if event["event_type"]
+        if event["record_type"]
         in {
-            "tool_call_declared",
-            "tool_call_arguments",
-            "tool_calls_committed",
             "tool_execution_started",
-            "tool_progress",
             "tool_approval",
-            "tool_result",
+            "tool_result_committed",
         }
     ]
-    tool_event_types = [event["event_type"] for event in tool_events]
-    assert tool_event_types.count("tool_call_declared") == 1
-    assert tool_event_types.count("tool_call_arguments") == 1
-    assert tool_event_types.count("tool_calls_committed") == 1
+    tool_event_types = [event["record_type"] for event in tool_events]
     assert tool_event_types.count("tool_execution_started") == 1
-    assert tool_event_types.count("tool_result") == 1
-    declared = next(event for event in tool_events if event.get("event_type") == "tool_call_declared")
-    committed = next(event for event in tool_events if event.get("event_type") == "tool_calls_committed")
-    started_event = next(event for event in tool_events if event.get("event_type") == "tool_execution_started")
-    result_event = next(event for event in tool_events if event.get("event_type") == "tool_result")
-    assert declared["ref"] == 0
-    assert declared["tool_call_id"]
-    assert declared["name"] == "read"
-    assert committed["refs"] == [0]
+    assert tool_event_types.count("tool_result_committed") == 1
+    started_event = next(event for event in tool_events if event.get("record_type") == "tool_execution_started")
+    result_event = next(event for event in tool_events if event.get("record_type") == "tool_result_committed")
     assert started_event["ref"] == 0
     assert result_event["ref"] == 0
-    for event in tool_events:
-        if event is not declared:
-            assert "tool_call_id" not in event
-            assert "name" not in event
-        assert "function" not in event
-        assert "tool_call" not in event
-        assert "tool_calls" not in event
 
     process = next(
         item for item in child_transcript["items"]
@@ -1386,35 +1518,28 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     )
     restarted_run = restarted_manager.get_run(child_run_id)
     assert restarted_run is not None
-    restarted_snapshot = restarted_manager.repository.get_timeline_snapshot(child_run_id)
-    assert restarted_snapshot is not None
     restarted_transcript = TranscriptAssembler(
         manager.chat_repository.persistence
-    ).restored_run_snapshot(restarted_run, restarted_snapshot)
+    ).run_snapshot(restarted_run, restarted_manager.read_records(child_run_id))
     assert restarted_transcript["items"] == child_transcript["items"]
     assert [item["id"] for item in restarted_transcript["items"]] == [
         item["id"] for item in child_transcript["items"]
     ]
 
     with manager.chat_repository.persistence.connect() as conn:
-        tool_calls = conn.execute(
-            "SELECT node_id, run_id, call_index FROM tool_calls WHERE run_id = ? ORDER BY call_index",
+        persisted_types = [
+            row["record_type"]
+            for row in conn.execute(
+                "SELECT record_type FROM run_records WHERE run_id = ? ORDER BY record_index",
+                (child_run_id,),
+            )
+        ]
+        child_node_bindings = conn.execute(
+            "SELECT COUNT(*) AS count FROM node_runs WHERE run_id = ?",
             (child_run_id,),
-        ).fetchall()
-        tool_results = conn.execute(
-            "SELECT node_id, run_id FROM tool_results WHERE run_id = ? ORDER BY created_at, id",
-            (child_run_id,),
-        ).fetchall()
-        parent_tool_call = conn.execute(
-            "SELECT node_id, run_id FROM tool_calls WHERE id = 'call_0'",
-        ).fetchone()
-    assert [dict(row) for row in tool_calls] == [
-        {"node_id": None, "run_id": child_run_id, "call_index": 0},
-    ]
-    assert [dict(row) for row in tool_results] == [
-        {"node_id": None, "run_id": child_run_id},
-    ]
-    assert dict(parent_tool_call) == {"node_id": anchor_node_id, "run_id": None}
+        ).fetchone()["count"]
+    assert persisted_types == event_types
+    assert child_node_bindings == 0
     assert any("MOCK_FILE_SENTINEL_HELLO" in result for result in _tool_results_in(state))
 
     parent_after = assembler.snapshot(conversation_id, anchor_node_id)
@@ -1430,7 +1555,7 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     )
 
 
-def test_long_reasoning_uses_compact_v2_run_journal(tmp_path, mock_config):
+def test_long_reasoning_deltas_do_not_expand_v3_run_journal(tmp_path, mock_config):
     _base_url, _state = mock_config
     manager = _make_chat_manager(tmp_path)
     conversation = _create_conversation(manager, tmp_path, "mock long reasoning")
@@ -1473,18 +1598,18 @@ def test_long_reasoning_uses_compact_v2_run_journal(tmp_path, mock_config):
             await asyncio.sleep(0.01)
         path = run_manager.journal.list_run_files()[0]
         raw = path.read_bytes()
-        assert len(raw) <= 65536 + 8192
+        assert len(raw) < 8192
         rows = [
             json.loads(line)
             for line in raw.decode("utf-8").splitlines()
         ]
         run_id_bytes = run["run_id"].encode()
         assert run_id_bytes not in raw
-        header = rows[0]
-        reasoning_row = next(row for row in rows[1:] if row[1] == "reasoning_delta")
-        assert header["v"] == 2
-        assert header["context"]["task"] == "test_long_reasoning pause=1"
-        assert len(reasoning_row[2]["text"]) == 65536
+        assert rows[0][0:2] == [0, "run_opened"]
+        assert rows[0][2]["kind"] == "subagent"
+        assert rows[1][1] == "message_committed"
+        assert rows[1][2]["content"] == {"inline": "test_long_reasoning pause=1"}
+        assert all(row[1] != "reasoning_delta" for row in rows)
         await producer
 
     asyncio.run(scenario())
@@ -1662,6 +1787,8 @@ def test_wait_agent_timeout_follows_config():
             metadata={
                 "delegated_task": "long running subagent",
                 "agent_name": "implementer",
+                "provider_id": "provider",
+                "model_id": "model",
                 "context_mode": "fresh",
                 "task_context_mode": "detached",
                 "delivery_policy": "notify",

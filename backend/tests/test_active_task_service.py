@@ -30,6 +30,8 @@ def subagent_metadata():
     return {
         "delegated_task": "task step",
         "agent_name": "implementer",
+        "provider_id": "provider",
+        "model_id": "model",
         "context_mode": "fresh",
         "task_context_mode": "attached",
         "delivery_policy": "notify",
@@ -38,7 +40,12 @@ def subagent_metadata():
 
 
 def workflow_metadata():
-    return {"script": "export default () => null", "args": {}, "budget": {}}
+    return {
+        "script": "export default () => null",
+        "args": {},
+        "budget": {},
+        "permission_mode": "default",
+    }
 
 
 def sqlite_services(tmp_path):
@@ -202,6 +209,7 @@ async def _cancel_deletes_active_task_and_supersedes_binding_case(tmp_path):
     await run_manager.append_event(bound_run.run_id, {
         "event_type": "command_started",
         "pid": 1234,
+        "started_at": 1.0,
     })
 
     cancelled = await service.cancel_task(
@@ -217,6 +225,7 @@ async def _cancel_deletes_active_task_and_supersedes_binding_case(tmp_path):
     )
     await run_manager.append_event(bound_run.run_id, {
         "event_type": "run_result",
+        "created_at": 2.0,
         "data": {"exit_code": 0, "duration_seconds": 0.1},
     })
     await run_manager.finish_run(bound_run.run_id, RunStatus.COMPLETED)
@@ -386,6 +395,15 @@ async def _bound_run_completion_is_atomic_and_final_step_deletes_task_case(tmp_p
     assert running.active_run_id == first_run.run_id
     assert running.active_step == 1
 
+    await run_manager.append_event(first_run.run_id, {
+        "event_type": "message_committed",
+        "message_id": "assistant-first",
+        "role": "assistant",
+        "content": run_manager.stored_text("完成第一步"),
+        "audience": "both",
+        "created_at": 2.0,
+        "round_index": 0,
+    })
     await run_manager.finish_run(first_run.run_id, RunStatus.COMPLETED)
     first_record = run_manager.get_run(first_run.run_id)
     assert first_record["metadata"]["task_outcome"] == {
@@ -432,6 +450,7 @@ async def _bound_run_completion_is_atomic_and_final_step_deletes_task_case(tmp_p
     )
     await run_manager.append_event(second_run.run_id, {
         "event_type": "run_result",
+        "created_at": 2.0,
         "data": {"ok": True},
     })
     await run_manager.finish_run(second_run.run_id, RunStatus.COMPLETED)
@@ -571,21 +590,8 @@ async def _startup_interruption_persists_released_task_outcome_case(tmp_path):
 
     assert child.run_id in interrupted
     record = run_manager.repository.get_run(child.run_id)
-    assert record["metadata"]["task_outcome"] == {
-        "kind": "run_finished",
-        "task_status": "active",
-        "step": 1,
-        "step_status": "released",
-        "run_status": "interrupted",
-        "task_snapshot": {
-            "title": "Restartable",
-            "steps": [{
-                "position": 1,
-                "title": "Resume later",
-                "status": "pending",
-            }],
-        },
-    }
+    assert record["status"] == "interrupted"
+    assert "task_outcome" not in record["metadata"]
     current = await service.get_active_task(conversation_id)
     assert current is not None
     assert current.steps[0].status == TaskStepStatus.PENDING
@@ -623,9 +629,11 @@ async def _long_task_content_round_trips_without_locking_case(tmp_path):
     await run_manager.append_event(child.run_id, {
         "event_type": "command_started",
         "pid": 1234,
+        "started_at": 1.0,
     })
     await run_manager.append_event(child.run_id, {
         "event_type": "run_result",
+        "created_at": 2.0,
         "data": {"exit_code": 0, "duration_seconds": 0.1},
     })
     await run_manager.finish_run(child.run_id, RunStatus.COMPLETED)

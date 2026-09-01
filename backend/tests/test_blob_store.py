@@ -142,15 +142,11 @@ def test_delete_conversation_reclaims_unreferenced_blob(tmp_path: Path):
     persistence.initialize()
     repository = ChatRepository(persistence)
     conversation_id = repository.create_conversation("blob gc")
-    node_id = repository.create_node(conversation_id, None)
-    repository.add_message(
-        conversation_id,
-        node_id,
-        "user",
-        "x" * (INLINE_TEXT_LIMIT + 100),
-    )
+    record = BlobStore(persistence).put_text("x" * (INLINE_TEXT_LIMIT + 100))
     with persistence.connect() as conn:
-        row = conn.execute("SELECT id, path FROM blobs").fetchone()
+        row = conn.execute(
+            "SELECT id, path FROM blobs WHERE id = ?", (record.blob_id,)
+        ).fetchone()
     blob_path = persistence.home / row["path"]
 
     assert repository.delete_conversation(conversation_id) is True

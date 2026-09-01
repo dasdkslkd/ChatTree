@@ -7,6 +7,7 @@ from backend.core.config.config import cfg
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
+from backend.core.runs import RunManager, RunStatus, canonical_run_record
 from backend.core.tools.exposure import ToolExposureContext
 from backend.core.tools.memory import MemoryTool
 from backend.core.tools.base import BaseTool
@@ -298,59 +299,89 @@ def test_memory_permission_is_automatic_in_main_chat_but_denied_in_plan():
 
 
 def test_memory_call_remains_canonical_but_is_hidden_from_saved_and_live_transcript(tmp_path):
-    persistence = SQLitePersistence(tmp_path)
-    persistence.initialize()
-    repository = ChatRepository(persistence)
-    conversation_id = repository.create_conversation(title="memory")
-    node_id = repository.create_node(conversation_id, parent_id=None, child_order=0)
-    run_id = SQLiteRunRepository(persistence).create_run(
-        conversation_id,
-        kind="chat",
-        target_node_id=node_id,
-        summary="memory",
-    )
-    repository.add_tool_call(
-        conversation_id,
-        node_id,
-        tool_call_id="call-memory",
-        name="memory",
-        arguments={"action": "add", "scope": "user", "content": "value"},
-        run_id=run_id,
-    )
-    repository.add_tool_result(
-        conversation_id,
-        node_id,
-        tool_result_id="result-memory",
-        tool_call_id="call-memory",
-        output="ok",
-        run_id=run_id,
-    )
-    assembler = TranscriptAssembler(persistence)
-    snapshot = assembler.snapshot(conversation_id, node_id)
-    assert all(
-        block.get("tool_name") != "memory"
-        for item in snapshot["items"]
-        for block in item.get("blocks", [])
-    )
-    with persistence.connect() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM tool_calls WHERE name = 'memory'").fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM tool_results WHERE tool_call_id = 'call-memory'").fetchone()[0] == 1
+    async def scenario():
+        persistence = SQLitePersistence(tmp_path)
+        persistence.initialize()
+        repository = ChatRepository(persistence)
+        conversation_id = repository.create_conversation(title="memory")
+        node_id = repository.create_node(conversation_id, parent_id=None, child_order=0)
+        manager = RunManager(repository=SQLiteRunRepository(persistence))
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="chat",
+            target_node_id=node_id,
+            metadata={
+                "provider_id": "provider",
+                "model_id": "model",
+                "permission_mode": "default",
+                "task_context_mode": "attached",
+            },
+        )
+        await manager.append_event(run.run_id, canonical_run_record(
+            "message_committed",
+            {
+                "message_id": "assistant-memory",
+                "role": "assistant",
+                "content": manager.stored_text(""),
+                "audience": "both",
+                "created_at": 1.0,
+                "round_index": 0,
+                "tool_calls": [{
+                    "ref": 0,
+                    "tool_call_id": "call-memory",
+                    "name": "memory",
+                    "arguments": manager.stored_text(
+                        '{"action":"add","scope":"user","content":"value"}'
+                    ),
+                }],
+            },
+        ))
+        await manager.append_event(run.run_id, canonical_run_record(
+            "tool_execution_started", {"ref": 0, "started_at": 2.0}
+        ))
+        await manager.append_event(run.run_id, canonical_run_record(
+            "tool_result_committed",
+            {
+                "ref": 0,
+                "result_id": "result-memory",
+                "status": "completed",
+                "output": "ok",
+                "created_at": 3.0,
+            },
+        ))
+        await manager.append_event(run.run_id, canonical_run_record(
+            "message_committed",
+            {
+                "message_id": "assistant-final",
+                "role": "assistant",
+                "content": manager.stored_text("完成"),
+                "audience": "both",
+                "created_at": 4.0,
+                "round_index": 1,
+            },
+        ))
+        assembler = TranscriptAssembler(persistence)
+        live = assembler.run_snapshot(
+            manager.get_run(run.run_id), manager.read_records(run.run_id)
+        )
+        await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+        saved = assembler.snapshot(conversation_id, node_id)
+        with persistence.connect() as conn:
+            record_types = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT record_type FROM run_records WHERE run_id = ? ORDER BY record_index",
+                    (run.run_id,),
+                )
+            ]
+        return live, saved, record_types
 
-    session = assembler.patch_session(run_id)
-    patch = session.feed({
-        "event_type": "tool_call_declared",
-        "ref": 0,
-        "tool_call_id": "call-live-memory",
-        "name": "memory",
-    })
-    session.feed({
-        "event_type": "tool_call_arguments",
-        "ref": 0,
-        "mode": "replace",
-        "text": "{\"action\":\"add\"}",
-    })
-    session.feed({
-        "event_type": "tool_calls_committed",
-        "refs": [0],
-    })
-    assert patch is None
+    live, saved, record_types = asyncio.run(scenario())
+    for transcript in (live, saved):
+        assert all(
+            block.get("tool_name") != "memory"
+            for item in transcript["items"]
+            for block in item.get("blocks", [])
+        )
+    assert "message_committed" in record_types
+    assert "tool_result_committed" in record_types

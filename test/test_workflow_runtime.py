@@ -19,11 +19,19 @@ from backend.api.dependencies import (
 from backend.api.routes import runs as runs_route
 from backend.core.agents import AgentMailbox, AgentRuntime
 from backend.core.agents.types import AgentSource
-from backend.core.runs import RunManager
+from backend.core.runs import RunManager, canonical_run_record
 from backend.core.runs.types import RunKind, RunStatus
 from backend.core.workflows import WorkflowManager
 from backend.core.workflows.js_runner import WorkflowJsRunner, WorkflowScriptError
 from backend.core.workflows.runtime_bridge import WorkflowRuntimeBridge
+
+
+CHAT_METADATA = {
+    "provider_id": "provider",
+    "model_id": "model",
+    "permission_mode": "default",
+    "task_context_mode": "attached",
+}
 
 
 def process_exists(pid: int) -> bool:
@@ -131,7 +139,7 @@ def test_wait_agent_reads_completed_workflow_result():
             async def start(self, **kwargs):
                 record = await run_manager.create_run(
                     conversation_id=kwargs["conversation_id"],
-                    kind=RunKind.SUBAGENT,
+                    kind=RunKind.WORKFLOW_STEP,
                     created_by_run_id=kwargs.get("created_by_run_id"),
                     cancellation_parent_run_id=kwargs.get("cancellation_parent_run_id"),
                     anchor_node_id=kwargs.get("parent_node_id"),
@@ -139,6 +147,8 @@ def test_wait_agent_reads_completed_workflow_result():
                     metadata={
                         "delegated_task": str(kwargs.get("input_data") or ""),
                         "agent_name": kwargs.get("agent_name"),
+                        "provider_id": "provider",
+                        "model_id": "model",
                         "context_mode": "fresh",
                         "task_context_mode": "detached",
                         "delivery_policy": "silent",
@@ -156,10 +166,17 @@ def test_wait_agent_reads_completed_workflow_result():
                     content = "和 = 0.8333333333"
                 else:
                     content = "0.5"
-                await run_manager.append_event(run_id, {
-                    "event_type": "process_content_delta",
-                    "text": content,
-                })
+                await run_manager.append_event(run_id, canonical_run_record(
+                    "message_committed",
+                    {
+                        "message_id": f"{run_id}:assistant",
+                        "role": "assistant",
+                        "content": run_manager.stored_text(content),
+                        "audience": "both",
+                        "round_index": 0,
+                        "created_at": time.time(),
+                    },
+                ))
                 await run_manager.finish_run(run_id, RunStatus.COMPLETED)
 
         subagent_executor = FakeSubagentExecutor()
@@ -179,6 +196,7 @@ def test_wait_agent_reads_completed_workflow_result():
             kind=RunKind.CHAT,
             anchor_node_id="node-1",
             summary="chat",
+            metadata=CHAT_METADATA,
         )
         workflow_run = await workflow.start(
             conversation_id="conv-workflow-read",
@@ -315,11 +333,11 @@ export default async function workflow(ctx) {
         assert task is not None
         await task
 
-        events = run_manager.read_events(record["run_id"])
-        assert [event.get("event_type") for event in events].count("run_finished") == 1
-        assert events[-1]["event_type"] == "run_finished"
-        assert events[-1]["status"] == "failed"
-        assert not any(event.get("event_type") == "run_result" for event in events)
+        records = run_manager.read_records(record["run_id"])
+        assert [item["record_type"] for item in records].count("run_finished") == 1
+        assert records[-1]["record_type"] == "run_finished"
+        assert records[-1]["status"] == "failed"
+        assert not any(item["record_type"] == "run_result" for item in records)
 
     asyncio.run(run())
 
@@ -432,12 +450,9 @@ export default async function workflow(ctx) {
                 break
             await asyncio.sleep(0.05)
         state = run_manager.get_run(record["run_id"])
-        events = [
-            event["payload"]
-            for event in run_manager.journal.read_events("conv-stop", record["run_id"])
-        ]
+        records = run_manager.read_records(record["run_id"])
         assert state["status"] == "cancelled"
-        assert "workflow_result" not in {event.get("event_type") for event in events}
+        assert "run_result" not in {item["record_type"] for item in records}
 
     asyncio.run(run())
 

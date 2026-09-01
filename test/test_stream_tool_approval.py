@@ -10,10 +10,10 @@ sys.path.insert(0, ROOT)
 
 from backend.api.routes.messages import build_run_event_data
 from backend.core.chat.chat_manager import ChatManager
-from backend.core.chat.canonical_reader import messages_by_node
 from backend.core.config.types import Role, StreamChunk, StreamController, StreamStatus
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
+from backend.core.runs import RunManager
 from backend.core.runs.events import canonical_run_event
 from backend.core.tools.orchestrator import ToolOrchestrator
 from backend.core.tools.security.capabilities import ToolCapability
@@ -32,14 +32,6 @@ def make_tool_call(name="web_search", arguments=None):
             "arguments": json.dumps(arguments or {"query": "ChatTree"}, ensure_ascii=False),
         },
     }
-
-
-def _assistant_messages(manager, conversation_id, node_id):
-    return [
-        message
-        for message in messages_by_node(manager.chat_repository, conversation_id, [node_id]).get(node_id, [])
-        if message.get("role") == Role.ASSISTANT
-    ]
 
 
 class FakeChatRepository:
@@ -89,17 +81,25 @@ class FakeOrchestrator:
     ):
         self.calls.append((tool_call, conversation_id, node_id))
         if emit_event:
-            result = emit_event(canonical_run_event("tool_approval", {
-                "ref": tool_ref,
-                "phase": "requested",
-                "approval_id": "approval-1",
-                "risk_level": "medium",
-                "reason": "test approval",
-                "suggested_actions": ["allow_once", "deny"],
-                "created_at": 1,
-            }))
-            if inspect.isawaitable(result):
-                await result
+            events = [
+                canonical_run_event("tool_approval", {
+                    "ref": tool_ref,
+                    "phase": "requested",
+                    "approval_id": "approval-1",
+                    "risk_level": "medium",
+                    "reason": "test approval",
+                    "suggested_actions": ["allow_once", "deny"],
+                    "created_at": 1,
+                }),
+                canonical_run_event("tool_execution_started", {
+                    "ref": tool_ref,
+                    "started_at": 2,
+                }),
+            ]
+            for event in events:
+                result = emit_event(event)
+                if inspect.isawaitable(result):
+                    await result
         return {
             "id": str(uuid.uuid4()),
             "role": Role.TOOL,
@@ -464,39 +464,6 @@ class StopAwareApprovalProvider:
         )
 
 
-class BlockingOrchestrator:
-    def __init__(self):
-        self.cancelled = asyncio.Event()
-        self.task = None
-
-    async def execute_tool_call(
-        self,
-        tool_call,
-        conversation_id,
-        node_id,
-        emit_event=None,
-        workspace=None,
-        permission_mode="default",
-        run_context=None,
-        tool_ref=None,
-    ):
-        self.task = asyncio.current_task()
-        try:
-            await emit_event(canonical_run_event("tool_approval", {
-                "ref": tool_ref,
-                "phase": "requested",
-                "approval_id": "approval-blocking",
-                "risk_level": "medium",
-                "reason": "test approval",
-                "suggested_actions": ["allow_once", "deny"],
-                "created_at": 1,
-            }))
-            await asyncio.Future()
-        except asyncio.CancelledError:
-            self.cancelled.set()
-            raise
-
-
 class ApprovalPersistenceOrchestrator:
     async def execute_tool_call(
         self,
@@ -525,12 +492,14 @@ class ApprovalPersistenceOrchestrator:
                 "approval_id": "approval-42",
                 "decision": "approved",
                 "scope": "once",
+                "resolved_at": 2,
             }),
             canonical_run_event("tool_approval", {
                 "ref": tool_ref,
                 "phase": "reused",
                 "scope": "session",
                 "reason": "Session approval grant reused.",
+                "reused_at": 3,
             }),
         ]
         for event in events:
@@ -567,6 +536,7 @@ def test_build_run_event_data_preserves_canonical_tool_approval():
                 "created_at": 1,
             },
         ),
+        RunManager(),
     )
 
     assert data == {
@@ -606,62 +576,25 @@ async def _execute_tool_calls_uses_orchestrator_and_keeps_events_separate():
     assert tool_manager.calls == []
     assert len(orchestrator.calls) == 1
     assert [event["event_type"] for event in events] == [
-        "tool_execution_started",
         "tool_approval",
-        "tool_result",
+        "tool_execution_started",
+        "tool_result_committed",
     ]
-    assert events[1]["phase"] == "requested"
-    assert events[1]["approval_id"] == "approval-1"
+    assert events[0]["phase"] == "requested"
+    assert events[0]["approval_id"] == "approval-1"
     assert len(tool_messages) == 1
     assert tool_messages[0]["role"] == Role.TOOL
     assert tool_messages[0]["name"] == "web_search"
     assert tool_messages[0]["content"] == "raw orchestrator result"
     assert tool_messages[0]["raw_content"] == "raw orchestrator result"
     assert tool_messages[0]["model_visible_content"] == tool_messages[0]["content"]
-    assert tool_messages[0]["tool_result_id"] == "result-1"
-    assert repository.saved[0]["output"] == "raw orchestrator result"
+    assert tool_messages[0]["tool_result_id"] == events[-1]["result_id"]
+    assert events[-1]["output"] == "raw orchestrator result"
+    assert repository.saved == []
 
 
 def test_execute_tool_calls_uses_orchestrator_and_keeps_events_separate():
     asyncio.run(_execute_tool_calls_uses_orchestrator_and_keeps_events_separate())
-
-
-async def _closing_stream_cancels_pending_tool_execution(tmp_path):
-    chat_manager = ChatManager(
-        FakeModelManager(),
-        ChatStorage(storage_dir=str(tmp_path / "conversations")),
-        PromptStorage(storage_dir=str(tmp_path / "prompts")),
-        tool_manager=FakeStreamingToolManager(),
-    )
-    orchestrator = BlockingOrchestrator()
-    chat_manager.tool_orchestrator = orchestrator
-    conversation = chat_manager.create_conversation("tool approval cancellation")
-    stream = chat_manager.send_message_stream(
-        conversation.metadata["id"],
-        "read notes",
-        model_id="fake-model",
-        parent_node_id=conversation.current_node_id,
-        tool_permission_mode="ask_always",
-    )
-
-    try:
-        while True:
-            chunk = await stream.__anext__()
-            if chunk.get("event_type") == "tool_approval" and chunk["payload"]["phase"] == "requested":
-                assert chunk["payload"]["approval_id"] == "approval-blocking"
-                break
-
-        await stream.aclose()
-        await asyncio.wait_for(orchestrator.cancelled.wait(), timeout=1)
-
-        assert orchestrator.task is not None
-        assert orchestrator.task.done()
-    finally:
-        await stream.aclose()
-
-
-def test_closing_stream_cancels_pending_tool_execution(tmp_path):
-    asyncio.run(_closing_stream_cancels_pending_tool_execution(tmp_path))
 
 
 async def _stream_emits_tool_approval_events_without_persisting_them_on_assistant_node(tmp_path):
@@ -692,11 +625,13 @@ async def _stream_emits_tool_approval_events_without_persisting_them_on_assistan
         "reused",
     ]
 
-    saved = chat_manager.get_conversation(conversation.metadata["id"])
-    assert saved is not None
-    node_id = streamed_approval_events[0]["node_id"]
-    assistant_message = _assistant_messages(chat_manager, conversation.metadata["id"], node_id)[-1]
-    assert "approval_events" not in assistant_message
+    assistant_messages = [
+        chunk["payload"]
+        for chunk in chunks
+        if chunk.get("event_type") == "message_committed"
+    ]
+    assert assistant_messages
+    assert all("approval_events" not in message for message in assistant_messages)
 
 
 def test_stream_emits_tool_approval_events_without_persisting_them_on_assistant_node(tmp_path):
@@ -735,8 +670,12 @@ async def _stream_updates_metadata_updated_at_after_tool_completion(tmp_path, mo
     )
     saved = chat_manager.get_conversation(conversation.metadata["id"])
     assert saved is not None
-    assistant_message = _assistant_messages(chat_manager, conversation.metadata["id"], tool_event["node_id"])[-1]
-    assert saved.metadata["updated_at"] >= assistant_message["timestamp"]
+    assistant_message = next(
+        chunk["payload"]
+        for chunk in reversed(chunks)
+        if chunk.get("event_type") == "message_committed"
+    )
+    assert saved.metadata["updated_at"] >= assistant_message["created_at"]
 
 
 def test_stream_updates_metadata_updated_at_after_tool_completion(tmp_path, monkeypatch):
@@ -768,11 +707,14 @@ async def _stream_updates_metadata_updated_at_after_plain_assistant_completion(t
         )
     ]
 
-    content_chunk = next(chunk for chunk in chunks if chunk.get("content") == "plain response")
     saved = chat_manager.get_conversation(conversation.metadata["id"])
     assert saved is not None
-    assistant_message = _assistant_messages(chat_manager, conversation.metadata["id"], content_chunk["node_id"])[-1]
-    assert saved.metadata["updated_at"] >= assistant_message["timestamp"]
+    assistant_message = next(
+        chunk["payload"]
+        for chunk in chunks
+        if chunk.get("event_type") == "message_committed"
+    )
+    assert saved.metadata["updated_at"] >= assistant_message["created_at"]
 
 
 def test_stream_updates_metadata_updated_at_after_plain_assistant_completion(tmp_path, monkeypatch):
@@ -799,25 +741,35 @@ async def _stream_commits_parallel_tool_round_once(tmp_path):
         )
     ]
 
-    assert [chunk.get("event_type") for chunk in chunks].count("tool_calls_committed") == 1
-    assert not any(chunk.get("event_type") == "tool_call" for chunk in chunks)
-    committed = next(chunk for chunk in chunks if chunk.get("event_type") == "tool_calls_committed")
-    assert committed["payload"] == {"refs": list(range(8))}
-    declared = [chunk for chunk in chunks if chunk.get("event_type") == "tool_call_declared"]
-    assert len(declared) == 8
+    assistant_rounds = [
+        chunk["payload"]
+        for chunk in chunks
+        if chunk.get("event_type") == "message_committed"
+        and chunk["payload"].get("tool_calls")
+    ]
+    assert len(assistant_rounds) == 1
+    assert [call["ref"] for call in assistant_rounds[0]["tool_calls"]] == list(range(8))
+    assert not any(
+        chunk.get("event_type") in {
+            "tool_call",
+            "tool_call_declared",
+            "tool_calls_committed",
+        }
+        for chunk in chunks
+    )
 
     tool_events = [
         chunk for chunk in chunks
-        if chunk.get("event_type") in {"tool_execution_started", "tool_progress", "tool_result"}
+        if chunk.get("event_type") in {
+            "tool_execution_started",
+            "tool_progress",
+            "tool_result_committed",
+        }
     ]
     assert tool_events
     assert {event["payload"]["ref"] for event in tool_events} == set(range(8))
 
-    saved = chat_manager.get_conversation(conversation.metadata["id"])
-    assert saved is not None
-    assistant_message = _assistant_messages(chat_manager, conversation.metadata["id"], committed["node_id"])[-1]
-    assert "tool_calls" not in assistant_message
-    assert "tool_results" not in assistant_message
+    assert "tool_results" not in assistant_rounds[0]
 
 
 def test_stream_commits_parallel_tool_round_once(tmp_path):

@@ -5,13 +5,15 @@ from backend.core.agents.types import AgentSource
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
-from backend.core.runs import RunKind, RunManager, RunStatus
+from backend.core.runs import RunKind, RunManager, RunStatus, canonical_run_record
 
 
 def _subagent_metadata(agent_name="general"):
     return {
         "delegated_task": "test",
         "agent_name": agent_name,
+        "provider_id": "provider",
+        "model_id": "model",
         "context_mode": "fresh",
         "task_context_mode": "detached",
         "delivery_policy": "notify",
@@ -32,21 +34,28 @@ async def _wait_agent_reads_terminal_subagent_snapshot():
         created_by_run_id="chat-1",
         cancellation_parent_run_id=None,
         summary="general: ok",
-        metadata={
-            **_subagent_metadata(),
-            "task_outcome": {
-                "kind": "run_finished",
-                "task_status": "completed",
-                "step": 2,
-                "step_status": "completed",
-                "run_status": "completed",
-            },
-        },
+        metadata=_subagent_metadata(),
     )
-    await run_manager.append_event(run.run_id, {
-        "event_type": "process_content_delta",
-        "text": "OK",
+    await run_manager.update_metadata(run.run_id, {
+        "task_outcome": {
+            "kind": "run_finished",
+            "task_status": "completed",
+            "step": 2,
+            "step_status": "completed",
+            "run_status": "completed",
+        },
     })
+    await run_manager.append_event(run.run_id, canonical_run_record(
+        "message_committed",
+        {
+            "message_id": "subagent-answer",
+            "role": "assistant",
+            "content": run_manager.stored_text("OK"),
+            "audience": "both",
+            "round_index": 0,
+            "created_at": 1.0,
+        },
+    ))
     await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
 
     result = await runtime.wait_agent(
@@ -88,6 +97,12 @@ async def _wait_agent_reads_workflow_error_from_timeline_snapshot(tmp_path):
         kind=RunKind.CHAT,
         anchor_node_id=node_id,
         summary="chat",
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
     )
     run = await run_manager.create_run(
         conversation_id=conversation_id,
@@ -140,13 +155,6 @@ async def _wait_agent_timeout_reports_running_progress():
         summary="explorer: scan",
         metadata=_subagent_metadata("explorer"),
     )
-    await run_manager.append_events(run.run_id, [
-        {"event_type": "tool_call_declared", "ref": 0, "tool_call_id": "call-1", "name": "glob"},
-        {"event_type": "tool_call_arguments", "ref": 0, "mode": "replace", "text": "{}"},
-        {"event_type": "tool_calls_committed", "refs": [0]},
-        {"event_type": "tool_execution_started", "ref": 0},
-    ])
-
     result = await runtime.wait_agent(
         source=AgentSource(
             conversation_id="conversation-1",
@@ -184,18 +192,38 @@ async def _resume_agent_reports_running_progress():
         metadata=_subagent_metadata("explorer"),
     )
     await run_manager.append_events(run.run_id, [
-        {"event_type": "tool_call_declared", "ref": 0, "tool_call_id": "call-1", "name": "glob"},
-        {"event_type": "tool_call_arguments", "ref": 0, "mode": "replace", "text": "{}"},
-        {"event_type": "tool_calls_committed", "refs": [0]},
-        {"event_type": "tool_execution_started", "ref": 0},
-        {"event_type": "tool_result", "ref": 0, "status": "completed", "output": "ok"},
+        canonical_run_record("message_committed", {
+            "message_id": "subagent-tool-call",
+            "role": "assistant",
+            "content": run_manager.stored_text(""),
+            "audience": "both",
+            "round_index": 0,
+            "created_at": 1.0,
+            "tool_calls": [{
+                "ref": 0,
+                "tool_call_id": "call-1",
+                "name": "glob",
+                "arguments": run_manager.stored_text("{}"),
+            }],
+        }),
+        canonical_run_record(
+            "tool_execution_started",
+            {"ref": 0, "started_at": 2.0},
+        ),
+        canonical_run_record("tool_result_committed", {
+            "ref": 0,
+            "result_id": "result-1",
+            "status": "completed",
+            "output": "ok",
+            "created_at": 3.0,
+        }),
     ])
 
     result = await runtime.resume_agent(run_id=run.run_id)
 
     assert result["status"] == "running"
-    assert result["event_count"] == 5
-    assert result["last_event"]["event_type"] == "tool_result"
+    assert result["stream_revision"] == 3
+    assert result["last_event"]["event_type"] == "tool_result_committed"
     assert result["last_event"]["tool_name"] == "glob"
 
 

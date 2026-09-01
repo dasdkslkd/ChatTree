@@ -145,5 +145,5 @@ def test_single_tool_call_does_not_emit_running_heartbeat_for_short_tool():
 
     assert [event["event_type"] for event in events] == [
         "tool_execution_started",
-        "tool_result",
+        "tool_result_committed",
     ]
