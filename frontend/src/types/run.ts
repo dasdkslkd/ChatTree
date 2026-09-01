@@ -41,7 +41,8 @@ export interface RunRecord {
   cancellation_parent_run_id?: string | null;
   summary?: string;
   step?: number | null;
-  event_count: number;
+  stream_revision: number;
+  record_count?: number;
   metadata?: Record<string, unknown>;
   timeline?: RunTimelineProjection;
   created_at: number;
@@ -52,7 +53,7 @@ export interface RunRecord {
 export interface RunDiscoveredEvent {
   type: 'run_discovered';
   source_run_id: string;
-  event_index: number;
+  record_index: number;
   run: RunRecord;
 }
 

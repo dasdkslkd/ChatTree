@@ -18,7 +18,6 @@ export type ToolResultSlice = {
   limit: number;
   next_offset?: number | null;
   total_chars: number;
-  has_more: boolean;
   content: string;
 };
 
@@ -157,21 +156,27 @@ export const messageApi = {
 
   // 读取持久化工具结果切片
   getToolResult: async (
+    conversationId: string,
     toolResultId: string,
     offset = 0,
     limit = 16000,
   ): Promise<ToolResultSlice> => {
     const response = await apiClient.get(`/tool-results/${encodeURIComponent(toolResultId)}`, {
-      params: { offset, limit },
+      params: { conversation_id: conversationId, offset, limit },
     });
     return response.data;
   },
 
   // 回退写文件工具造成的变更
   revertToolResult: async (
+    conversationId: string,
     toolResultId: string,
   ): Promise<{ tool_result_id: string; reverted: string[] }> => {
-    const response = await apiClient.post(`/tool-results/${encodeURIComponent(toolResultId)}/revert`);
+    const response = await apiClient.post(
+      `/tool-results/${encodeURIComponent(toolResultId)}/revert`,
+      undefined,
+      { params: { conversation_id: conversationId } },
+    );
     return response.data;
   },
 

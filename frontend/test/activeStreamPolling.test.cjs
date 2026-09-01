@@ -22,6 +22,10 @@ const {
   getActiveStreamPollingDelay,
   shouldStartActiveStreamPolling,
 } = require(path.join(__dirname, '../src/utils/streaming.ts'));
+const mainPageSource = fs.readFileSync(
+  path.join(__dirname, '../src/pages/MainPage.tsx'),
+  'utf8',
+);
 
 function testUsesFastPollingWhenStreamsAreActive() {
   assert.equal(getActiveStreamPollingDelay({ activeStreamCount: 2, documentHidden: false }), ACTIVE_STREAM_VISIBLE_POLL_MS);
@@ -53,11 +57,27 @@ function testIdleToActiveTransitionStartsPollingImmediately() {
   }), false);
 }
 
+function testTerminalRunImmediatelyRefreshesSidebarCount() {
+  assert.match(
+    mainPageSource,
+    /if \(info\.status === 'error'\) \{[\s\S]*?return;\s*\}\s*void syncBackendActiveStreams\(\);/,
+  );
+  assert.match(
+    mainPageSource,
+    /if \(syncing\) \{\s*resyncRequested = true;\s*return;\s*\}/,
+  );
+  assert.match(
+    mainPageSource,
+    /if \(resyncRequested && !cancelled\) \{\s*resyncRequested = false;\s*void syncBackendActiveStreams\(\);\s*\}/,
+  );
+}
+
 function main() {
   testUsesFastPollingWhenStreamsAreActive();
   testStopsPollingWhenIdle();
   testPausesPollingWhenDocumentIsHidden();
   testIdleToActiveTransitionStartsPollingImmediately();
+  testTerminalRunImmediatelyRefreshesSidebarCount();
   console.log('activeStreamPolling tests passed');
 }
 

@@ -18,10 +18,12 @@ function testPendingUserBubbleRendersImmediateFeedback() {
 }
 
 function testTranscriptListAcceptsPendingUserItemsProp() {
-  assert.match(transcriptList, /pendingUserItems\?: Array<\{ id: string; content: string \}>/);
+  assert.match(transcriptList, /pendingUserItems\?: Array<\{ id: string; runId: string; content: string \}>/);
   assert.match(transcriptList, /pendingUserItems = \[\],/);
-  // 在 transcript 末尾渲染发送中气泡
-  assert.match(transcriptList, /\{pendingUserItems\.map\(\(pending\) => \(\s*<PendingUserMessage key=\{pending\.id\} content=\{pending\.content\} \/>\s*\)\)\}/);
+  assert.match(transcriptList, /if \(items\.length === 0 && pendingUserItems\.length === 0\)/);
+  // 按 run 定位到对应的模型输出之前，未开始输出时才放在末尾
+  assert.match(transcriptList, /const pendingByRunId = new Map\(pendingUserItems\.map\(\(item\) => \[item\.runId, item\]\)\)/);
+  assert.match(transcriptList, /ordered\.push\(\{ kind: 'pending', \.\.\.pending \}\);[\s\S]{0,100}ordered\.push\(group\);/);
 }
 
 function testMainPageDerivesPendingItemsFromActiveRuns() {
@@ -33,9 +35,10 @@ function testMainPageDerivesPendingItemsFromActiveRuns() {
   // 只对主会话、待落地的 chat run 显示发送中气泡
   assert.match(
     mainPage,
-    /run\.conversationId === currentConversation\.id\s*&& run\.pendingUserMessage\s*&& \(run\.status === 'streaming' \|\| run\.status === 'waiting_approval'\)\s*&& shouldPatchRunIntoMainConversation\(run\)\s*&& isRunVisibleInSelectedTranscript\(run, selectedBranchTipId, currentBranchNodeIds\)\s*&& \(!run\.nodeId \|\| !landedNodeIds\.has\(run\.nodeId\)\),/,
+    /run\.conversationId === currentConversation\.id\s*&& run\.pendingUserMessage\s*&& \(run\.status === 'streaming' \|\| run\.status === 'waiting_approval' \|\| run\.status === 'stopping'\)\s*&& shouldPatchRunIntoMainConversation\(run\)\s*&& isRunVisibleInSelectedTranscript\(run, selectedBranchTipId, currentBranchNodeIds\)\s*&& \(!run\.nodeId \|\| !landedNodeIds\.has\(run\.nodeId\)\),/,
   );
   assert.match(mainPage, /id: `pending:\$\{run\.runId\}`,/);
+  assert.match(mainPage, /runId: run\.runId,/);
   assert.match(mainPage, /content: run\.pendingUserMessage as string,/);
 }
 

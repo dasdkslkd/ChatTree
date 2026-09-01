@@ -46,14 +46,13 @@ function testTranscriptErrorMessageWrapsInsteadOfTruncating() {
   assert.doesNotMatch(renderer, /truncate">\{item\.message \|\| label\}/);
 }
 
-function testIncompleteAnswerDisplaysProviderFinishReason() {
-  assert.match(assistantAnswer, /item\.status === 'error' && item\.finish_reason/);
-  assert.match(assistantAnswer, /生成未完成：\$\{item\.finish_reason\}/);
+function testAnswerDoesNotDuplicateRunStatus() {
+  assert.doesNotMatch(assistantAnswer, /getStreamStatusText|statusLabel|text-destructive/);
 }
 
 testMainTranscriptUsesSnapshotPlusPatchesOnly();
 testPatchReducerHasOnlyUpsertRemovePlacement();
 testStreamManagerConsumesTranscriptPatchPayloads();
 testTranscriptErrorMessageWrapsInsteadOfTruncating();
-testIncompleteAnswerDisplaysProviderFinishReason();
+testAnswerDoesNotDuplicateRunStatus();
 console.log('streamingTimelinePlacement tests passed');

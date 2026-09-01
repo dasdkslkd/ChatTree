@@ -11,7 +11,6 @@ const PROCESS_ITEM_TYPES = new Set<TranscriptItem['type']>([
   'plan_question',
   'plan_approval',
   'tool_approval',
-  'run_status',
   'task_notification',
 ]);
 
@@ -49,7 +48,7 @@ interface TranscriptListProps extends TranscriptActionHandlers {
   items: TranscriptItem[];
   isLoading?: boolean;
   transcriptError?: string | null;
-  pendingUserItems?: Array<{ id: string; content: string }>;
+  pendingUserItems?: Array<{ id: string; runId: string; content: string }>;
   renderItem?: (item: TranscriptItem, defaultItem: ReactNode) => ReactNode;
 }
 
@@ -99,12 +98,18 @@ function ProcessedItemsFold({
   );
 }
 
-type TranscriptGroup =
+type CanonicalTranscriptGroup =
   | { kind: 'single'; item: TranscriptItem }
   | { kind: 'process'; items: TranscriptItem[]; duration: number };
 
-function groupTranscriptItems(items: TranscriptItem[]): TranscriptGroup[] {
-  const groups: TranscriptGroup[] = [];
+type TranscriptGroup = CanonicalTranscriptGroup
+  | { kind: 'pending'; id: string; runId: string; content: string };
+
+function groupTranscriptItems(
+  items: TranscriptItem[],
+  pendingUserItems: Array<{ id: string; runId: string; content: string }>,
+): TranscriptGroup[] {
+  const groups: CanonicalTranscriptGroup[] = [];
   let pending: TranscriptItem[] = [];
   const flush = () => {
     if (pending.length === 0) return;
@@ -128,7 +133,23 @@ function groupTranscriptItems(items: TranscriptItem[]): TranscriptGroup[] {
     }
   }
   flush();
-  return groups;
+  const pendingByRunId = new Map(pendingUserItems.map((item) => [item.runId, item]));
+  const ordered: TranscriptGroup[] = [];
+  for (const group of groups) {
+    const item = group.kind === 'single' ? group.item : group.items[0];
+    const runId = item && 'run_id' in item ? item.run_id : null;
+    const pending = runId ? pendingByRunId.get(runId) : undefined;
+    if (runId && pending) {
+      ordered.push({ kind: 'pending', ...pending });
+      pendingByRunId.delete(runId);
+    }
+    ordered.push(group);
+  }
+  ordered.push(...Array.from(
+    pendingByRunId.values(),
+    (item) => ({ kind: 'pending' as const, ...item }),
+  ));
+  return ordered;
 }
 
 export function TranscriptList({
@@ -153,7 +174,10 @@ export function TranscriptList({
   renderItem,
 }: TranscriptListProps) {
   // 数据契约：MainPage 入口（onSnapshot / applyTranscriptPatch）已逐 item 归一化（幂等），此处直接消费
-  const groups = useMemo(() => groupTranscriptItems(items), [items]);
+  const groups = useMemo(
+    () => groupTranscriptItems(items, pendingUserItems),
+    [items, pendingUserItems],
+  );
   const renderDefault = useCallback(
     (item: TranscriptItem) => (
       <TranscriptItemRenderer
@@ -177,7 +201,7 @@ export function TranscriptList({
     [onApprovePlan, onRejectPlan, onAnswerPlanQuestion, onApproveTool, onRejectTool, onCopyItem, onEditUserMessage, onDeleteUserMessage, onRetryAnswer, onEditBranchAnswer, planActionPending, planErrorByItem, toolApprovalPending, toolApprovalErrorByItem],
   );
 
-  if (items.length === 0) {
+  if (items.length === 0 && pendingUserItems.length === 0) {
     return (
       <div className="transcript-list flex w-full flex-col" role="list">
         {transcriptError && (
@@ -200,6 +224,9 @@ export function TranscriptList({
         </div>
       )}
       {groups.map((group, index) => {
+        if (group.kind === 'pending') {
+          return <PendingUserMessage key={group.id} content={group.content} />;
+        }
         if (group.kind === 'single') {
           const item = group.item;
           const defaultItem = renderDefault(item);
@@ -218,9 +245,6 @@ export function TranscriptList({
           />
         );
       })}
-      {pendingUserItems.map((pending) => (
-        <PendingUserMessage key={pending.id} content={pending.content} />
-      ))}
     </div>
   );
 }

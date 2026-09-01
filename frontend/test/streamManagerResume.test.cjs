@@ -25,7 +25,10 @@ class RetryableApiError extends Error {
   }
 }
 
-const calls = { start: 0, attach: [], status: [] };
+const calls = { start: 0, attach: [], status: [], stop: [] };
+let scenario = 'reconnect';
+let signalStopStreamReady;
+let releaseStopStream;
 const messageApi = {
   async startRun() {
     calls.start += 1;
@@ -44,8 +47,29 @@ const runsApi = {
     calls.status.push(runId);
     return { run_id: runId, status: 'running' };
   },
-  async *attach(runId) {
+  async *attach(runId, options = {}) {
     calls.attach.push(runId);
+    if (scenario === 'stop-drain') {
+      signalStopStreamReady?.();
+      await new Promise((resolve) => { releaseStopStream = resolve; });
+      if (options.signal?.aborted) {
+        const error = new Error('aborted');
+        error.name = 'AbortError';
+        throw error;
+      }
+      yield {
+        type: 'transcript_patch',
+        conversation_id: 'conv-1',
+        node_id: 'node-1',
+        revision: 1,
+        operations: [{
+          op: 'upsert',
+          index: 0,
+          item: { type: 'run_status', run_id: runId, status: 'stopped' },
+        }],
+      };
+      return;
+    }
     if (calls.attach.length === 1) throw new RetryableApiError('stream dropped');
     yield {
       type: 'transcript_patch',
@@ -58,6 +82,10 @@ const runsApi = {
         item: { type: 'run_status', run_id: runId, status: 'completed' },
       }],
     };
+  },
+  async stop(runId) {
+    calls.stop.push(runId);
+    releaseStopStream?.();
   },
 };
 
@@ -96,6 +124,24 @@ async function main() {
     assert.deepEqual(calls.attach, ['run-1', 'run-1']);
     assert.deepEqual(calls.status, ['run-1']);
     assert.equal(manager.getConversationStates('conv-1')[0].status, 'completed');
+
+    scenario = 'stop-drain';
+    calls.attach.length = 0;
+    const stopManager = new StreamManager();
+    const streamReady = new Promise((resolve) => { signalStopStreamReady = resolve; });
+    const finished = new Promise((resolve) => { stopManager.onFinish(resolve); });
+    const streaming = stopManager.startStream('conv-1', { content: 'stop me' }, 'stop me');
+    await streamReady;
+    await stopManager.stopRun('run-1');
+    await streaming;
+    const finishInfo = await finished;
+
+    assert.deepEqual(calls.stop, ['run-1']);
+    assert.equal(stopManager.getConversationStates('conv-1')[0].status, 'stopped');
+    assert.deepEqual(
+      { status: finishInfo.status, drained: finishInfo.drained },
+      { status: 'stopped', drained: true },
+    );
     console.log('streamManager resume tests passed');
   } finally {
     Module._load = originalLoad;

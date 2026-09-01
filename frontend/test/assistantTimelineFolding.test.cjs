@@ -39,6 +39,13 @@ function testProcessedFoldTracksStreaming() {
   assert.match(source, /useEffect\(\(\) =>/);
 }
 
+function testRunStatusStaysOutsideProcessedFold() {
+  const source = readSource('src/components/transcript/TranscriptList.tsx');
+  const processItemTypes = source.match(/const PROCESS_ITEM_TYPES = new Set<TranscriptItem\['type'\]>\(\[(.*?)\]\);/s);
+  assert.ok(processItemTypes);
+  assert.doesNotMatch(processItemTypes[1], /'run_status'/);
+}
+
 function testProcessedFoldShowsLiveDurationWhileStreaming() {
   // 运行中：以 totalDuration 为起点叠加本地秒级计时，标签实时刷新等待用时
   const source = readSource('src/components/transcript/TranscriptList.tsx');
@@ -51,5 +58,6 @@ function testProcessedFoldShowsLiveDurationWhileStreaming() {
 
 testFormatsProcessedDurationWithHours();
 testProcessedFoldTracksStreaming();
+testRunStatusStaysOutsideProcessedFold();
 testProcessedFoldShowsLiveDurationWhileStreaming();
 console.log('assistantTimelineFolding tests passed');

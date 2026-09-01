@@ -970,13 +970,14 @@ export default function ChatPage() {
       .filter((run) =>
         run.conversationId === currentConversation.id
         && run.pendingUserMessage
-        && (run.status === 'streaming' || run.status === 'waiting_approval')
+        && (run.status === 'streaming' || run.status === 'waiting_approval' || run.status === 'stopping')
         && shouldPatchRunIntoMainConversation(run)
         && isRunVisibleInSelectedTranscript(run, selectedBranchTipId, currentBranchNodeIds)
         && (!run.nodeId || !landedNodeIds.has(run.nodeId)),
       )
       .map((run) => ({
         id: `pending:${run.runId}`,
+        runId: run.runId,
         content: run.pendingUserMessage as string,
       }));
   }, [
@@ -1927,6 +1928,7 @@ export default function ChatPage() {
     let cancelled = false;
     let timer: number | null = null;
     let syncing = false;
+    let resyncRequested = false;
     let locallyActive = streamManager.isStreaming();
 
     const clearTimer = () => {
@@ -1947,7 +1949,11 @@ export default function ChatPage() {
     };
 
     const syncBackendActiveStreams = async () => {
-      if (syncing || cancelled) return;
+      if (cancelled) return;
+      if (syncing) {
+        resyncRequested = true;
+        return;
+      }
       syncing = true;
       if (document.hidden) {
         syncing = false;
@@ -2000,6 +2006,10 @@ export default function ChatPage() {
         scheduleNextSync(hasUnresolvedRuns || streamManager.isStreaming() ? 1 : 0);
       } finally {
         syncing = false;
+        if (resyncRequested && !cancelled) {
+          resyncRequested = false;
+          void syncBackendActiveStreams();
+        }
       }
     };
 
@@ -2024,12 +2034,16 @@ export default function ChatPage() {
       void syncBackendActiveStreams();
     };
 
-    // 流出错终止后后端可能已启动自动续写子 run，稍候立即同步一次以尽快接入续写流
+    // 普通终态立即校准侧栏计数；出错后后端可能启动自动续写子 run，稍候再同步。
     const unsubscribeFinish = streamManager.onFinish((info) => {
-      if (info.status !== 'error' || info.conversationId !== currentConversationIdRef.current) return;
-      window.setTimeout(() => {
-        if (!cancelled) void syncBackendActiveStreams();
-      }, 1000);
+      if (info.status === 'error') {
+        if (info.conversationId !== currentConversationIdRef.current) return;
+        window.setTimeout(() => {
+          if (!cancelled) void syncBackendActiveStreams();
+        }, 1000);
+        return;
+      }
+      void syncBackendActiveStreams();
     });
     const unsubscribeStreamState = streamManager.subscribe(handleStreamStateChange);
 

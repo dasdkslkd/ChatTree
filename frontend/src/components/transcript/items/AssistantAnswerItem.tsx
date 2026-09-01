@@ -6,7 +6,6 @@ import { useConversationStore } from '../../../store/conversationStore';
 import { useNavigationStore } from '../../../store/navigationStore';
 import type { AssistantAnswerItem as AssistantAnswerTranscriptItem, TranscriptCopyHandler } from '../../../types/transcript';
 import { getItemText } from './itemText';
-import { getStreamStatusText } from '../../../utils/streaming';
 import { formatClockTime } from '../../../utils/time';
 
 export function AssistantAnswerItem({
@@ -35,9 +34,6 @@ export function AssistantAnswerItem({
   const switchNode = useConversationStore((state) => state.switchNode);
   const setChatViewMode = useNavigationStore((state) => state.setChatViewMode);
   const text = useMemo(() => getItemText(item), [item]);
-  const statusLabel = item.status === 'error' && item.finish_reason
-    ? `生成未完成：${item.finish_reason}`
-    : getStreamStatusText(item.status || '', null);
 
   // 兄弟分支翻页器：复用树数据 children_ids 与 switchNode，原地切换分支；
   // parentNode.user_content 即该回答对应的用户输入，供重试/编辑分叉使用
@@ -140,11 +136,6 @@ export function AssistantAnswerItem({
             {metaParts.length > 0 && (
               <span className="msg-action-meta">{metaParts.join(' · ')}</span>
             )}
-          </div>
-        )}
-        {statusLabel && (
-          <div className="mt-1 text-xs text-destructive">
-            {statusLabel}
           </div>
         )}
       </div>

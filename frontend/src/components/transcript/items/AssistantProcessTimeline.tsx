@@ -13,6 +13,7 @@ export type ToolRenderItem = {
   argsText: string;
   outputText: string;
   toolResultId?: string;
+  conversationId: string;
   status: 'done' | 'error' | 'running';
 };
 
@@ -24,16 +25,7 @@ export type ProcessRenderBlock =
 export type AssistantProcessRenderProps = {
   timeline: ProcessRenderBlock[];
   status: string | null;
-  errorMessage: string | null;
-  showStatusLabel?: boolean;
 };
-
-function getStreamStatusLabel(status: AssistantProcessRenderProps['status'], errorMessage: string | null): string | null {
-  if (status === 'error') return errorMessage || '生成失败';
-  if (status === 'stopping') return '正在停止...';
-  if (status === 'stopped') return '已停止';
-  return null;
-}
 
 function ThoughtBlock({ reasoning, streaming }: { reasoning: string; streaming?: boolean }) {
   const [expanded, setExpanded] = useState(Boolean(streaming));
@@ -139,7 +131,6 @@ export function AssistantProcessTimeline({
   props: AssistantProcessRenderProps;
 }) {
   const timeline = Array.isArray(props.timeline) ? props.timeline : [];
-  const statusLabel = props.showStatusLabel === false ? null : getStreamStatusLabel(props.status, props.errorMessage);
 
   return (
     <div className="contents">
@@ -154,11 +145,6 @@ export function AssistantProcessTimeline({
             <div className="stream-stage" role="status">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
               <span className="stream-stage-text">思考中…</span>
-            </div>
-          )}
-          {statusLabel && (
-            <div className="flex items-center gap-2 mt-1 text-xs text-muted-foreground">
-              <span className="text-destructive">{statusLabel}</span>
             </div>
           )}
         </div>

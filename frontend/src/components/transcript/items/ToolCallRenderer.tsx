@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Bot,
   Check,
@@ -16,6 +16,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { messageApi } from '../../../api/message';
 import MarkdownContent from '../../MarkdownContent';
 import { FileDiffView } from './FileDiffView';
 import type { ToolRenderItem } from './AssistantProcessTimeline';
@@ -34,7 +35,13 @@ import {
 
 interface ToolSpec {
   icon: LucideIcon;
-  detail: (args: ToolArgs, result: ToolResult, status: ToolStatus, toolResultId?: string) => ReactNode;
+  detail: (
+    args: ToolArgs,
+    result: ToolResult,
+    status: ToolStatus,
+    toolResultId?: string,
+    conversationId?: string,
+  ) => ReactNode;
 }
 
 function CopyButton({ text, label, variant = 'default' }: { text: string; label: string; variant?: 'default' | 'subtle' }) {
@@ -321,7 +328,7 @@ function readSpec(): ToolSpec {
 function fileDiffSpec(icon: LucideIcon): ToolSpec {
   return {
     icon,
-    detail: (args, result, status, toolResultId) => {
+    detail: (args, result, status, toolResultId, conversationId) => {
       const path = asString(args.path) || asString(args.file_path);
       const errorMessage = getErrorMessage(result);
       if (errorMessage) {
@@ -347,7 +354,12 @@ function fileDiffSpec(icon: LucideIcon): ToolSpec {
         );
       }
       return (
-        <FileDiffView path={path} toolResultId={toolResultId} args={args} />
+        <FileDiffView
+          path={path}
+          toolResultId={toolResultId}
+          conversationId={conversationId}
+          args={args}
+        />
       );
     },
   };
@@ -651,11 +663,41 @@ export function ToolCallPreview({
 
 export function ToolCallCard({ item }: { item: ToolRenderItem }) {
   const [expanded, setExpanded] = useState(false);
+  const [rawOutput, setRawOutput] = useState<string | null>(null);
+  const [rawHasMore, setRawHasMore] = useState(false);
+  const [rawLoading, setRawLoading] = useState(false);
+  const [rawLoadError, setRawLoadError] = useState(false);
   const args = useMemo(() => asObject(tryParseJSON(item.argsText)) || {}, [item.argsText]);
-  const result = useMemo(() => asObject(tryParseJSON(item.outputText)), [item.outputText]);
+  const storedResult = useMemo(() => asObject(tryParseJSON(item.outputText)), [item.outputText]);
+  const hasRawResult = storedResult?.truncated === true && typeof storedResult.preview === 'string';
+  const displayOutput = rawOutput ?? item.outputText;
+  const result = useMemo(() => asObject(tryParseJSON(displayOutput)), [displayOutput]);
   const spec = getToolSpec(item.name);
   const Icon = spec.icon;
   const statusLabel = item.status === 'done' ? '完成' : item.status === 'error' ? '失败' : '运行中';
+
+  useEffect(() => {
+    if (!expanded || !hasRawResult || rawOutput !== null || !item.toolResultId) return;
+    let cancelled = false;
+    setRawLoading(true);
+    setRawLoadError(false);
+    messageApi
+      .getToolResult(item.conversationId, item.toolResultId)
+      .then((slice) => {
+        if (cancelled) return;
+        setRawOutput(slice.content);
+        setRawHasMore(slice.next_offset !== null && slice.next_offset !== undefined);
+      })
+      .catch(() => {
+        if (!cancelled) setRawLoadError(true);
+      })
+      .finally(() => {
+        if (!cancelled) setRawLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [expanded, hasRawResult, item.conversationId, item.toolResultId, rawOutput]);
 
   return (
     <div className={cn('tool-call', expanded && 'expanded')}>
@@ -679,7 +721,16 @@ export function ToolCallCard({ item }: { item: ToolRenderItem }) {
       {expanded && (
         <div className="tc-body">
           <div className="tc-body-inner">
-            {spec.detail(args, result, item.status, item.toolResultId)}
+            {rawLoading && <EmptyState text="加载完整结果中..." />}
+            {!rawLoading && rawLoadError && <EmptyState text="加载工具结果失败" />}
+            {!rawLoading && !rawLoadError && hasRawResult && rawOutput !== null && !result
+              ? <PreBlock variant="output">{rawOutput}</PreBlock>
+              : !rawLoading && !rawLoadError
+                ? spec.detail(args, result, item.status, item.toolResultId, item.conversationId)
+                : null}
+            {!rawLoading && !rawLoadError && rawHasMore && (
+              <div className="tc-truncated">结果较大，仅显示前 16000 个字符</div>
+            )}
           </div>
         </div>
       )}

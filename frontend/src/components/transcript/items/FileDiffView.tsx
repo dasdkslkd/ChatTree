@@ -7,6 +7,7 @@ import { messageApi } from '../../../api/message';
 interface FileDiffViewProps {
   path: string;
   toolResultId?: string;
+  conversationId?: string;
   args: Record<string, unknown>;
 }
 
@@ -105,21 +106,21 @@ function DiffHunk({ before, after }: { before: string; after: string }) {
   );
 }
 
-export function FileDiffView({ path, toolResultId, args }: FileDiffViewProps) {
+export function FileDiffView({ path, toolResultId, conversationId, args }: FileDiffViewProps) {
   const [entry, setEntry] = useState<DiffEntry | null>(null);
   const [loading, setLoading] = useState(Boolean(toolResultId));
   const [loadError, setLoadError] = useState(false);
   const [reverting, setReverting] = useState(false);
 
   useEffect(() => {
-    if (!toolResultId) {
+    if (!toolResultId || !conversationId) {
       setLoading(false);
       return;
     }
     let cancelled = false;
     setLoadError(false);
     messageApi
-      .getToolResult(toolResultId)
+      .getToolResult(conversationId, toolResultId)
       .then((slice) => {
         if (cancelled) return;
         const before = slice.diff_before;
@@ -137,7 +138,7 @@ export function FileDiffView({ path, toolResultId, args }: FileDiffViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [toolResultId]);
+  }, [conversationId, toolResultId]);
 
   const hasAfter = (entry && typeof entry.after === 'string')
     || Object.prototype.hasOwnProperty.call(args, 'content');
@@ -146,18 +147,18 @@ export function FileDiffView({ path, toolResultId, args }: FileDiffViewProps) {
     : (typeof args.content === 'string' ? args.content : '');
 
   const handleRevert = useCallback(async () => {
-    if (!toolResultId) return;
+    if (!toolResultId || !conversationId) return;
     if (!window.confirm('确定要回退这个文件的变更吗？')) return;
     setReverting(true);
     try {
-      await messageApi.revertToolResult(toolResultId);
+      await messageApi.revertToolResult(conversationId, toolResultId);
       toast.success('已回退变更');
     } catch {
       toast.error('回退失败');
     } finally {
       setReverting(false);
     }
-  }, [toolResultId]);
+  }, [conversationId, toolResultId]);
 
   const revertible = Boolean(toolResultId);
 

@@ -762,15 +762,11 @@ export class StreamManager {
     if (!state || (state.status !== 'streaming' && state.status !== 'waiting_approval' && state.status !== 'stopping')) return;
     this.streams.set(runId, { ...state, version: state.version + 1, status: 'stopping' });
     this.notify(state.conversationId, true);
-    const stopRequest = !runId.startsWith('client_')
-      ? runsApi.stop(runId)
-      : Promise.resolve();
-    state.abortController?.abort();
-    try {
-      await stopRequest;
-    } catch {
+    if (runId.startsWith('client_')) {
       state.abortController?.abort();
+      return;
     }
+    await runsApi.stop(runId);
   }
 
   detachRun(runId: string): void {

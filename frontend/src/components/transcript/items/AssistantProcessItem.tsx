@@ -14,7 +14,10 @@ interface AssistantProcessItemProps {
   item: AssistantProcessTranscriptItem;
 }
 
-function toolBlockToRenderItem(block: Extract<AssistantProcessBlock, { type: 'tool_call' }>): ToolRenderItem {
+function toolBlockToRenderItem(
+  block: Extract<AssistantProcessBlock, { type: 'tool_call' }>,
+  conversationId: string,
+): ToolRenderItem {
   const outputText = block.result_preview || '';
   const argsText = block.args_preview || '';
   const status = block.status === 'running'
@@ -28,6 +31,7 @@ function toolBlockToRenderItem(block: Extract<AssistantProcessBlock, { type: 'to
     argsText,
     outputText,
     toolResultId: block.tool_result_id,
+    conversationId,
     status,
     summary: summarizeToolCall(block.tool_name || 'tool', argsText, outputText, status),
   };
@@ -53,7 +57,7 @@ function timelineFromBlocks(item: AssistantProcessTranscriptItem): ProcessRender
     const block = blocks[index];
     const isLast = index === lastIndex;
     if (block.type === 'tool_call') {
-      pendingTools.push(toolBlockToRenderItem(block));
+      pendingTools.push(toolBlockToRenderItem(block, item.conversation_id));
       continue;
     }
     flushTools();
@@ -83,7 +87,6 @@ function getProcessProps(item: AssistantProcessTranscriptItem): AssistantProcess
   return {
     timeline,
     status,
-    errorMessage: typeof item.message === 'string' ? item.message : null,
   };
 }
 
