@@ -58,7 +58,7 @@ class RunRecord:
     created_by_run_id: Optional[str] = None
     cancellation_parent_run_id: Optional[str] = None
     summary: str = ""
-    event_count: int = 0
+    stream_revision: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time)
     updated_at: float = field(default_factory=time)
@@ -72,16 +72,16 @@ class RunRecord:
 
 
 @dataclass
-class RunEvent:
+class RunStreamEvent:
     run_id: str
-    event_index: int
+    stream_revision: int
     payload: Dict[str, Any]
     created_at: float = field(default_factory=time)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "run_id": self.run_id,
-            "event_index": self.event_index,
+            "stream_revision": self.stream_revision,
             "payload": self.payload,
             "created_at": self.created_at,
         }

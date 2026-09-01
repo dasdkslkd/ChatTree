@@ -8,7 +8,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 from .idempotency import RunIdempotency, RunIdempotencyConflictError, RunStartResult
 from .producer_registry import ProducerRegistry
 from .run_manager import RunManager
-from .types import FINISHED_RUN_STATUSES, RunKind, RunRecord, RunStatus
+from .types import RunKind, RunRecord, RunStatus
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,9 @@ class RunStartSpec:
     created_by_run_id: Optional[str] = None
     cancellation_parent_run_id: Optional[str] = None
     task_binding: Optional[Dict[str, Any]] = None
+    initial_records: tuple[Dict[str, Any], ...] = ()
+    create_target_node: bool = False
+    focus_target_node: bool = True
 
 
 class RunStartSchedulingError(RuntimeError):
@@ -194,6 +197,9 @@ class RunStartCoordinator:
                 summary=spec.summary,
                 metadata=spec.metadata,
                 task_binding=spec.task_binding,
+                initial_records=list(spec.initial_records),
+                create_target_node=spec.create_target_node,
+                focus_target_node=spec.focus_target_node,
                 on_reserved=lambda run_id: setattr(barrier, "run_id", run_id),
             )
             barrier.run_id = record.run_id
@@ -297,10 +303,7 @@ class RunStartCoordinator:
             run = self.run_manager.repository.get_run(run_id)
         except Exception:
             return False
-        return bool(
-            run is not None
-            and RunStatus(str(run.get("status"))) in FINISHED_RUN_STATUSES
-        )
+        return bool(run is not None and run.get("committed_at") is not None)
 
     def _request_done(self, task: asyncio.Task[RunStartResult]) -> None:
         self._request_tasks.pop(task, None)

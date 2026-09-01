@@ -3,24 +3,30 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from backend.api.dependencies import get_persistence
 from backend.api.errors import ApiError
-from backend.core.persistence.repository import ChatRepository
+from backend.core.persistence.run_repository import SQLiteRunRepository
 
 router = APIRouter()
 
 
 def _tool_result_slice(
-    repository: ChatRepository,
+    repository: SQLiteRunRepository,
+    conversation_id: str,
     tool_result_id: str,
     *,
     offset: int,
     limit: int,
 ) -> dict[str, Any] | None:
     try:
-        return repository.get_tool_result_slice(tool_result_id, offset=offset, limit=limit)
+        return repository.get_tool_result_slice(
+            conversation_id,
+            tool_result_id,
+            offset=offset,
+            limit=limit,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="工具结果 blob 不存在") from exc
     except (OSError, EOFError, UnicodeDecodeError) as exc:
@@ -29,16 +35,20 @@ def _tool_result_slice(
 
 @router.get("/tool-results/{tool_result_id}")
 async def get_tool_result(
-    request: Request,
     tool_result_id: str,
+    conversation_id: str = Query(..., min_length=1),
     offset: int = Query(0, ge=0),
     limit: int = Query(16000, ge=1),
     persistence: Any = Depends(get_persistence),
 ):
-    repository = getattr(request.app.state, "chat_repository", None)
-    if not isinstance(repository, ChatRepository):
-        repository = ChatRepository(persistence)
-    result = _tool_result_slice(repository, tool_result_id, offset=offset, limit=limit)
+    repository = SQLiteRunRepository(persistence)
+    result = _tool_result_slice(
+        repository,
+        conversation_id,
+        tool_result_id,
+        offset=offset,
+        limit=limit,
+    )
     if result is None:
         raise HTTPException(status_code=404, detail="工具结果不存在")
     return result
@@ -46,15 +56,19 @@ async def get_tool_result(
 
 @router.post("/tool-results/{tool_result_id}/revert")
 async def revert_tool_result(
-    request: Request,
     tool_result_id: str,
+    conversation_id: str = Query(..., min_length=1),
     persistence: Any = Depends(get_persistence),
 ):
     """回退写文件工具造成的变更：把旧内容快照写回文件（原不存在则删除）。"""
-    repository = getattr(request.app.state, "chat_repository", None)
-    if not isinstance(repository, ChatRepository):
-        repository = ChatRepository(persistence)
-    result = _tool_result_slice(repository, tool_result_id, offset=0, limit=1)
+    repository = SQLiteRunRepository(persistence)
+    result = _tool_result_slice(
+        repository,
+        conversation_id,
+        tool_result_id,
+        offset=0,
+        limit=1,
+    )
     if result is None:
         raise HTTPException(status_code=404, detail="工具结果不存在")
     snapshot = result.get("diff_before")

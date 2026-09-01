@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from time import time
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Dict, Optional
@@ -381,12 +382,16 @@ class WorkflowManager:
             if await self.run_manager.is_stop_requested(run_id):
                 final_status = RunStatus.CANCELLED
                 return
+            result_payload: Dict[str, Any] = {
+                "created_at": time(),
+                "data": result,
+            }
+            preview = _result_preview(result)
+            if preview:
+                result_payload["content"] = preview
             await self.run_manager.append_event(
                 run_id,
-                canonical_run_event("run_result", {
-                    "content": _result_preview(result),
-                    "data": result,
-                }),
+                canonical_run_event("run_result", result_payload),
             )
         except asyncio.CancelledError:
             final_status = RunStatus.CANCELLED

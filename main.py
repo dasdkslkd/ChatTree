@@ -339,6 +339,7 @@ async def _initialize_server() -> None:
         plan_ledger=plan_ledger,
         chat_repository=chat_repository,
         memory_store=memory_store,
+        run_manager=run_manager,
     )
     chat_manager.plan_ledger = plan_ledger
     chat_manager.capability_registry = capability_registry

@@ -562,20 +562,20 @@ class CommandExecutor:
                     **_subprocess_group_kwargs(),
                 )
             except NotImplementedError:
-                await self._run_process_with_popen(
+                final_status, error = await self._run_process_with_popen(
                     run_id=run_id,
                     command=command,
                     cwd=cwd,
                     started_at=started_at,
                 )
-                run = self.run_manager.get_run(run_id) or {}
-                final_status = RunStatus(str(run.get("status") or RunStatus.FAILED.value))
-                error = (run.get("metadata") or {}).get("error")
                 return
             self._processes[run_id] = process
             await self.run_manager.append_event(
                 run_id,
-                canonical_run_event("command_started", {"pid": process.pid}),
+                canonical_run_event("command_started", {
+                    "pid": process.pid,
+                    "started_at": time(),
+                }),
             )
             if await self.run_manager.is_stop_requested(run_id):
                 await self._kill_process_tree(process)
@@ -650,9 +650,10 @@ class CommandExecutor:
             self._append_tail(run_id, channel, text)
             await self.run_manager.append_event(
                 run_id,
-                canonical_run_event("command_output", {
+                canonical_run_event("command_output_committed", {
                     "channel": channel,
-                    "text": text,
+                    "content": self.run_manager.stored_text(text),
+                    "created_at": time(),
                 }),
             )
 
@@ -663,7 +664,7 @@ class CommandExecutor:
         command: str,
         cwd: str,
         started_at: float,
-    ) -> None:
+    ) -> tuple[RunStatus, str | None]:
         argv = self.shell_profile.command_argv(command)
         # Popen and handle registration must be one non-cancellable handoff.
         process = subprocess.Popen(
@@ -678,7 +679,10 @@ class CommandExecutor:
         self._processes[run_id] = process
         await self.run_manager.append_event(
             run_id,
-            canonical_run_event("command_started", {"pid": process.pid}),
+            canonical_run_event("command_started", {
+                "pid": process.pid,
+                "started_at": time(),
+            }),
         )
         if await self.run_manager.is_stop_requested(run_id):
             await self._kill_process_tree(process)
@@ -711,7 +715,7 @@ class CommandExecutor:
             stderr_tail = self._tail_text(run_id, "stderr").strip()
             error = stderr_tail or f"command exited with code {exit_code}: {command}"
         await self._append_result(run_id, exit_code, started_at)
-        await self.run_manager.finish_run(run_id, final_status, error)
+        return final_status, error
     async def _read_blocking_stream(
         self,
         run_id: str,
@@ -728,9 +732,10 @@ class CommandExecutor:
             self._append_tail(run_id, channel, text)
             await self.run_manager.append_event(
                 run_id,
-                canonical_run_event("command_output", {
+                canonical_run_event("command_output_committed", {
                     "channel": channel,
-                    "text": text,
+                    "content": self.run_manager.stored_text(text),
+                    "created_at": time(),
                 }),
             )
 
@@ -743,6 +748,7 @@ class CommandExecutor:
         await self.run_manager.append_event(
             run_id,
             canonical_run_event("run_result", {
+                "created_at": time(),
                 "data": {
                     "exit_code": exit_code,
                     "duration_seconds": round(time() - started_at, 3),

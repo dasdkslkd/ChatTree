@@ -12,9 +12,6 @@ from .content import store_text_content
 from .database import SQLitePersistence
 
 
-TERMINAL_RUN_STATUSES = {"completed", "failed", "cancelled", "interrupted", "stopped"}
-
-
 class SQLiteTaskRepository:
     def __init__(self, persistence: SQLitePersistence) -> None:
         self.persistence = persistence
@@ -425,9 +422,8 @@ class SQLiteTaskRepository:
         data["steps"] = [self._step_from_row(conn, step) for step in step_rows]
         binding = conn.execute(
             """
-            SELECT binding.run_id, binding.step_position, run.status
+            SELECT binding.run_id, binding.step_position
             FROM task_run_bindings AS binding
-            JOIN runs AS run ON run.id = binding.run_id
             WHERE binding.conversation_id = ?
             LIMIT 1
             """,
@@ -435,13 +431,7 @@ class SQLiteTaskRepository:
         ).fetchone()
         data["active_run_id"] = binding["run_id"] if binding is not None else None
         data["active_step"] = int(binding["step_position"]) if binding is not None else None
-        run_status = str(binding["status"] or "") if binding is not None else ""
-        if run_status == "stopping":
-            data["execution_state"] = "stopping"
-        elif binding is not None and run_status not in TERMINAL_RUN_STATUSES:
-            data["execution_state"] = "running"
-        else:
-            data["execution_state"] = "idle"
+        data["execution_state"] = "running" if binding is not None else "idle"
         return data
 
     def _step_from_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:

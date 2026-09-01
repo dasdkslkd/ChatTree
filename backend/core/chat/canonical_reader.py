@@ -1,19 +1,14 @@
-"""Canonical 只读访问：从 SQLite 仓库读取消息/工具历史/compact 元数据等。
-
-所有函数都是无状态的模块级函数，接受 ``chat_repository`` 作为第一个参数。
-当 ``chat_repository`` 为 None 或 ``node_ids`` 为空时返回空容器。
-"""
+"""从 V3 run records 批量投影消息、工具历史与模型状态。"""
 from __future__ import annotations
 
 import json
-import uuid
-from time import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config.types import Message, Role
 from ..model.usage import add_usage, estimated_usage
 from ..persistence.blob_store import BlobStore
-from .tool_result_format import format_persisted_tool_result
+from ..runs.projector import load_node_run_records, resolve_text
+
 
 BLOCKING_PLAN_TOOLS = {"ask_user_question", "exit_plan_mode"}
 
@@ -34,8 +29,13 @@ def has_blocking_plan_participation_result(messages: List[Dict[str, Any]]) -> bo
     for message in messages:
         if str(message.get("name") or "") not in BLOCKING_PLAN_TOOLS:
             continue
-        payload = _tool_result_payload(message.get("raw_content") or message.get("content"))
-        if str(payload.get("status") or "") in {"awaiting_approval", "awaiting_question"}:
+        payload = _tool_result_payload(
+            message.get("raw_content") or message.get("content")
+        )
+        if str(payload.get("status") or "") in {
+            "awaiting_approval",
+            "awaiting_question",
+        }:
             return True
     return False
 
@@ -48,152 +48,167 @@ def usage_from_message(msg: Optional[Message]) -> Optional[Any]:
     if usage_info:
         return usage_info
     tokens = generation_info.get("tokens_used")
-    if tokens:
-        return estimated_usage(tokens)
-    return None
+    return estimated_usage(tokens) if tokens else None
+
+
+def _node_records(chat_repository: Any, conversation_id: str, node_ids: List[str]):
+    if chat_repository is None or not node_ids:
+        return {}
+    return load_node_run_records(
+        chat_repository.persistence,
+        conversation_id,
+        node_ids,
+    )
 
 
 def messages_by_node(
-    chat_repository,
+    chat_repository: Any,
     conversation_id: str,
     node_ids: List[str],
 ) -> Dict[str, List[Message]]:
-    if chat_repository is None or not node_ids:
+    records_by_node = _node_records(chat_repository, conversation_id, node_ids)
+    if not records_by_node:
         return {}
-    placeholders = ",".join("?" for _ in node_ids)
     blobs = BlobStore(chat_repository.persistence)
-    with chat_repository.persistence.connect() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT rowid AS _rowid, *
-            FROM messages
-            WHERE conversation_id = ?
-              AND node_id IN ({placeholders})
-            ORDER BY node_id, created_at, rowid
-            """,
-            (conversation_id, *node_ids),
-        ).fetchall()
     grouped: Dict[str, List[Message]] = {}
-    for row in rows:
-        content = row["content_inline"]
-        if content is None and row["content_blob_id"]:
-            content = blobs.get_text(str(row["content_blob_id"]))
-        metadata = _tool_result_payload(row["metadata_json"] or "")
-        message = Message({
-            "id": str(row["id"]),
-            "role": Role(str(row["role"])),
-            "content": content or "",
-            "timestamp": int(row["created_at"] or 0),
-            "node_id": row["node_id"],
-            "_rowid": int(row["_rowid"] or 0),
-        })
-        if row["subtype"]:
-            message["subtype"] = str(row["subtype"])
-        if row["hidden"]:
-            message["is_hidden_from_transcript"] = True
-        if row["transcript_only"]:
-            message["is_visible_in_transcript_only"] = True
-        if row["model_route_id"]:
-            message["model_route_id"] = str(row["model_route_id"])
-        if row["model_round_index"] is not None:
-            message["model_round_index"] = int(row["model_round_index"])
-        message.update({
-            key: value
-            for key, value in metadata.items()
-            if key not in {"id", "role", "content", "subtype", "timestamp", "node_id"}
-        })
-        grouped.setdefault(str(row["node_id"]), []).append(message)
+    for node_id, runs in records_by_node.items():
+        messages: List[Message] = []
+        for run_id, records in runs:
+            for record in records:
+                if record.get("record_type") != "message_committed":
+                    continue
+                role = Role(str(record["role"]))
+                audience = str(record["audience"])
+                message = Message({
+                    "id": str(record["message_id"]),
+                    "role": role,
+                    "content": resolve_text(record["content"], blobs),
+                    "timestamp": int(float(record["created_at"])),
+                    "node_id": node_id,
+                    "run_id": run_id,
+                    "audience": audience,
+                })
+                if audience in {"model", "internal"}:
+                    message["is_hidden_from_transcript"] = True
+                if audience == "transcript":
+                    message["is_visible_in_transcript_only"] = True
+                if record.get("subtype"):
+                    message["subtype"] = str(record["subtype"])
+                if isinstance(record.get("data"), dict):
+                    message.update(record["data"])
+                for field_name in (
+                    "import_files",
+                    "image_refs",
+                    "slash_command",
+                    "active_skill_names",
+                ):
+                    if field_name in record:
+                        message[field_name] = record[field_name]
+                if role == Role.ASSISTANT:
+                    if record.get("reasoning") is not None:
+                        message["reasoning"] = resolve_text(record["reasoning"], blobs)
+                    if record.get("round_index") is not None:
+                        message["model_round_index"] = int(record["round_index"])
+                    if record.get("model_route_id"):
+                        message["model_route_id"] = str(record["model_route_id"])
+                    if record.get("tool_calls"):
+                        message["tool_calls"] = [
+                            {
+                                "id": str(call["tool_call_id"]),
+                                "type": "function",
+                                "function": {
+                                    "name": str(call["name"]),
+                                    "arguments": resolve_text(call["arguments"], blobs),
+                                },
+                            }
+                            for call in record["tool_calls"]
+                        ]
+                    if record.get("usage"):
+                        usage = dict(record["usage"])
+                        message["generation_info"] = {
+                            "tokens_used": int(usage.get("total_tokens") or 0),
+                            "usage_info": usage,
+                            "status": "completed",
+                        }
+                messages.append(message)
+        if messages:
+            grouped[node_id] = messages
     return grouped
 
 
 def model_state_items_by_node(
-    chat_repository,
+    chat_repository: Any,
     conversation_id: str,
     node_ids: List[str],
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """读取不可重建的协议状态；路由和轮次来自所属助手消息。"""
-    if chat_repository is None or not node_ids:
-        return {}
-    placeholders = ",".join("?" for _ in node_ids)
-    blobs = BlobStore(chat_repository.persistence)
-    with chat_repository.persistence.connect() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT
-              state.assistant_message_id,
-              state.item_index,
-              state.kind,
-              state.payload_inline,
-              state.payload_blob_id,
-              message.node_id,
-              message.model_route_id,
-              message.model_round_index
-            FROM model_state_items AS state
-            JOIN messages AS message
-              ON message.conversation_id = state.conversation_id
-             AND message.id = state.assistant_message_id
-            WHERE state.conversation_id = ?
-              AND message.node_id IN ({placeholders})
-            ORDER BY message.node_id, message.model_round_index, state.item_index
-            """,
-            (conversation_id, *node_ids),
-        ).fetchall()
-
     grouped: Dict[str, List[Dict[str, Any]]] = {}
-    for row in rows:
-        payload_text = row["payload_inline"]
-        if payload_text is None and row["payload_blob_id"]:
-            payload_text = blobs.get_text(str(row["payload_blob_id"]))
-        payload = _tool_result_payload(payload_text or "")
-        grouped.setdefault(str(row["node_id"]), []).append({
-            "id": f"{row['assistant_message_id']}:{row['item_index']}",
-            "assistant_message_id": str(row["assistant_message_id"]),
-            "route_id": str(row["model_route_id"] or ""),
-            "index": int(row["item_index"]),
-            "round_index": int(row["model_round_index"] or 0),
-            "kind": str(row["kind"]),
-            "native_payload": payload,
-        })
+    for node_id, runs in _node_records(
+        chat_repository, conversation_id, node_ids
+    ).items():
+        items: List[Dict[str, Any]] = []
+        for _, records in runs:
+            for record in records:
+                if record.get("record_type") != "message_committed":
+                    continue
+                message_id = str(record["message_id"])
+                route_id = str(record.get("model_route_id") or "")
+                round_index = int(record.get("round_index") or 0)
+                for index, state in enumerate(record.get("model_state_items") or []):
+                    items.append({
+                        "id": f"{message_id}:{index}",
+                        "assistant_message_id": message_id,
+                        "route_id": route_id,
+                        "index": index,
+                        "round_index": round_index,
+                        "kind": str(state["kind"]),
+                        "native_payload": state["payload"],
+                    })
+        if items:
+            grouped[node_id] = items
     return grouped
 
 
 def compact_metadata_by_node(
-    chat_repository,
+    chat_repository: Any,
     conversation_id: str,
     node_ids: List[str],
 ) -> Dict[str, Dict[str, Any]]:
-    messages = messages_by_node(chat_repository, conversation_id, node_ids)
     compact: Dict[str, Dict[str, Any]] = {}
-    for node_id, node_messages in messages.items():
-        for message in node_messages:
-            if message.get("role") == Role.SYSTEM and message.get("subtype") == "compact_boundary":
-                compact[node_id] = {
-                    key: value
-                    for key, value in dict(message).items()
-                    if key not in {
-                        "id",
-                        "role",
-                        "content",
-                        "timestamp",
-                        "node_id",
-                        "subtype",
-                        "is_hidden_from_transcript",
-                        "is_visible_in_transcript_only",
-                    }
+    for node_id, messages in messages_by_node(
+        chat_repository, conversation_id, node_ids
+    ).items():
+        for message in messages:
+            if message.get("subtype") != "compact_boundary":
+                continue
+            compact[node_id] = {
+                key: value
+                for key, value in dict(message).items()
+                if key not in {
+                    "id",
+                    "role",
+                    "content",
+                    "timestamp",
+                    "node_id",
+                    "run_id",
+                    "audience",
+                    "subtype",
+                    "is_hidden_from_transcript",
                 }
-                break
+            }
+            break
     return compact
 
 
 def prune_summaries_by_node(
-    chat_repository,
+    chat_repository: Any,
     conversation_id: str,
     node_ids: List[str],
 ) -> Dict[str, List[Dict[str, Any]]]:
-    messages = messages_by_node(chat_repository, conversation_id, node_ids)
     grouped: Dict[str, List[Dict[str, Any]]] = {}
-    for node_id, node_messages in messages.items():
-        for message in node_messages:
+    for node_id, messages in messages_by_node(
+        chat_repository, conversation_id, node_ids
+    ).items():
+        for message in messages:
             if message.get("subtype") != "prune_summary":
                 continue
             record = {
@@ -203,147 +218,123 @@ def prune_summaries_by_node(
                     "role",
                     "timestamp",
                     "node_id",
+                    "run_id",
+                    "audience",
                     "is_hidden_from_transcript",
-                    "is_visible_in_transcript_only",
                 }
             }
-            record["id"] = str(message.get("id") or record.get("id") or "")
-            record["summary"] = str(message.get("content") or "")
-            record["created_at"] = int(message.get("timestamp") or 0)
-            record["type"] = "prune_summary"
-            record["status"] = "completed"
+            record.update({
+                "id": str(message.get("id") or ""),
+                "summary": str(message.get("content") or ""),
+                "created_at": int(message.get("timestamp") or 0),
+                "type": "prune_summary",
+                "status": "completed",
+            })
             grouped.setdefault(node_id, []).append(record)
     for summaries in grouped.values():
-        summaries.sort(
-            key=lambda item: (
-                int(item.get("created_at") or 0),
-                int(item.get("_rowid") or 0),
-            ),
-            reverse=True,
-        )
-        for summary in summaries:
-            summary.pop("_rowid", None)
+        summaries.sort(key=lambda item: int(item.get("created_at") or 0), reverse=True)
     return grouped
 
 
 def latest_assistant_answer(
-    chat_repository,
+    chat_repository: Any,
     conversation_id: str,
     node_id: str,
 ) -> Optional[Message]:
-    for message in reversed(messages_by_node(chat_repository, conversation_id, [node_id]).get(node_id, [])):
-        if (
-            message.get("role") == Role.ASSISTANT
-            and message.get("subtype") in {None, "", "assistant_answer"}
-        ):
+    for message in reversed(
+        messages_by_node(chat_repository, conversation_id, [node_id]).get(node_id, [])
+    ):
+        if message.get("role") == Role.ASSISTANT and not message.get("tool_calls"):
             return message
     return None
 
 
 def tool_history_by_node(
-    chat_repository,
+    chat_repository: Any,
     conversation_id: str,
     node_ids: List[str],
 ) -> Dict[str, List[Tuple[Message, Message]]]:
-    if chat_repository is None or not node_ids:
+    records_by_node = _node_records(chat_repository, conversation_id, node_ids)
+    if not records_by_node:
         return {}
-    placeholders = ",".join("?" for _ in node_ids)
     blobs = BlobStore(chat_repository.persistence)
-    with chat_repository.persistence.connect() as conn:
-        call_rows = conn.execute(
-            f"""
-            SELECT *
-            FROM tool_calls
-            WHERE conversation_id = ?
-              AND node_id IN ({placeholders})
-            ORDER BY node_id, call_index, created_at, id
-            """,
-            (conversation_id, *node_ids),
-        ).fetchall()
-        result_rows = conn.execute(
-            f"""
-            SELECT *
-            FROM tool_results
-            WHERE conversation_id = ?
-              AND node_id IN ({placeholders})
-            ORDER BY created_at, id
-            """,
-            (conversation_id, *node_ids),
-        ).fetchall()
-
-    result_by_call_id = {
-        str(row["tool_call_id"]): row
-        for row in result_rows
-        if row["tool_call_id"]
-    }
     grouped: Dict[str, List[Tuple[Message, Message]]] = {}
-    for row in call_rows:
-        node_id = str(row["node_id"] or "")
-        call_id = str(row["id"] or "")
-        if not node_id or not call_id:
-            continue
-        arguments = row["args_inline"]
-        if arguments is None and row["args_blob_id"]:
-            arguments = blobs.get_text(str(row["args_blob_id"]))
-        name = str(row["name"] or "")
-        tool_call_message = Message({
-            "id": str(row["assistant_message_id"] or f"tool-call:{call_id}"),
-            "role": Role.ASSISTANT,
-            "content": "",
-            "assistant_message_id": row["assistant_message_id"],
-            "tool_calls": [{
-                "id": call_id,
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": arguments or "",
-                },
-            }],
-        })
-        result = result_by_call_id.get(call_id)
-        if result is None:
-            content = f"Tool result missing for tool_call_id {call_id}."
-            result_id = None
-        else:
-            result_id = str(result["id"] or "")
-            raw_result = result["output_preview"]
-            if result["output_blob_id"]:
-                raw_result = blobs.get_text(str(result["output_blob_id"]))
-            content = format_persisted_tool_result(
-                raw_result=str(raw_result or ""),
-                tool_result_id=result_id,
-            )
-        grouped.setdefault(node_id, []).append((
-            tool_call_message,
-            Message({
-                "id": result_id or str(uuid.uuid4()),
-                "role": Role.TOOL,
-                "content": content,
-                "model_visible_content": content,
-                "name": name,
-                "tool_call_id": call_id,
-                "tool_result_id": result_id,
-                "timestamp": int(time()),
-            }),
-        ))
+    for node_id, runs in records_by_node.items():
+        pairs: List[Tuple[Message, Message]] = []
+        for run_id, records in runs:
+            calls: dict[int, tuple[str, dict[str, Any], float]] = {}
+            results: dict[int, dict[str, Any]] = {}
+            for record in records:
+                if record.get("record_type") == "message_committed":
+                    for call in record.get("tool_calls") or []:
+                        calls[int(call["ref"])] = (
+                            str(record["message_id"]),
+                            call,
+                            float(record["created_at"]),
+                        )
+                elif record.get("record_type") == "tool_result_committed":
+                    results[int(record["ref"])] = record
+            for ref, (assistant_id, call, created_at) in calls.items():
+                result = results.get(ref)
+                if result is None:
+                    continue
+                call_id = str(call["tool_call_id"])
+                name = str(call["name"])
+                output = str(result["output"])
+                pairs.append((
+                    Message({
+                        "id": assistant_id,
+                        "assistant_message_id": assistant_id,
+                        "run_id": run_id,
+                        "node_id": node_id,
+                        "role": Role.ASSISTANT,
+                        "content": "",
+                        "timestamp": int(created_at),
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": resolve_text(call["arguments"], blobs),
+                            },
+                        }],
+                    }),
+                    Message({
+                        "id": str(result["result_id"]),
+                        "role": Role.TOOL,
+                        "content": output,
+                        "model_visible_content": output,
+                        "name": name,
+                        "tool_call_id": call_id,
+                        "tool_result_id": str(result["result_id"]),
+                        "timestamp": int(float(result["created_at"])),
+                        "status": str(result["status"]),
+                        "data": result.get("data") or {},
+                    }),
+                ))
+        if pairs:
+            grouped[node_id] = pairs
     return grouped
 
 
 def tool_context_by_node(
-    chat_repository,
+    chat_repository: Any,
     conversation_id: str,
     node_ids: List[str],
 ) -> Dict[str, List[Dict[str, Any]]]:
     return {
-        node_id: [dict(result_message) for _, result_message in pairs]
-        for node_id, pairs in tool_history_by_node(chat_repository, conversation_id, node_ids).items()
+        node_id: [dict(result) for _, result in pairs]
+        for node_id, pairs in tool_history_by_node(
+            chat_repository, conversation_id, node_ids
+        ).items()
     }
 
 
-def turn_usage_for_node(chat_repository, conversation_id: str, node_id: str):
-    messages = messages_by_node(chat_repository, conversation_id, [node_id]).get(node_id, [])
+def turn_usage_for_node(chat_repository: Any, conversation_id: str, node_id: str):
     usage = None
-    for message in messages:
-        if message.get("role") == Role.ASSISTANT and message.get("subtype") in {None, "", "assistant_answer"}:
+    for message in messages_by_node(
+        chat_repository, conversation_id, [node_id]
+    ).get(node_id, []):
+        if message.get("role") == Role.ASSISTANT:
             usage = add_usage(usage, usage_from_message(message))
     return usage

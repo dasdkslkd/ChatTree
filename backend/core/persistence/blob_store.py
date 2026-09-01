@@ -26,89 +26,118 @@ class BlobStore:
     def put_text(
         self, text: str, mime_type: str = "text/plain; charset=utf-8"
     ) -> BlobRecord:
+        record = self.put_journal_text(text, mime_type=mime_type)
+        with self.persistence.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.register_in_connection(
+                conn,
+                self.reference(record, char_count=len(text or ""), mime_type=mime_type),
+            )
+        return record
+
+    def put_journal_text(
+        self,
+        text: str,
+        mime_type: str = "text/plain; charset=utf-8",
+    ) -> BlobRecord:
+        """文件先耐久落位；活动 journal 不依赖 SQL blob 行。"""
         value = text or ""
         data = value.encode("utf-8")
         blob_id = hashlib.sha256(data).hexdigest()
-        relative_path = f"blobs/{blob_id[:2]}/{blob_id}.gz"
         final_path = self.persistence.blobs_dir / blob_id[:2] / f"{blob_id}.gz"
         compressed = gzip.compress(data)
-
-        with self.persistence.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                """
-                SELECT path, byte_size, stored_size, compression
-                FROM blobs
-                WHERE id = ?
-                """,
-                (blob_id,),
-            ).fetchone()
-            if row:
-                conn.execute(
-                    """
-                    UPDATE blobs
-                    SET last_accessed_at = strftime('%s', 'now')
-                    WHERE id = ?
-                    """,
-                    (blob_id,),
-                )
-            else:
-                final_path.parent.mkdir(parents=True, exist_ok=True)
-                self.persistence.tmp_dir.mkdir(parents=True, exist_ok=True)
-                tmp_path = (
-                    self.persistence.tmp_dir
-                    / f"{blob_id}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-                )
-                tmp_path.write_bytes(compressed)
+        if not final_path.exists():
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            self.persistence.tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = (
+                self.persistence.tmp_dir
+                / f"{blob_id}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                with tmp_path.open("xb") as handle:
+                    handle.write(compressed)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 try:
-                    os.replace(tmp_path, final_path)
-                finally:
-                    if tmp_path.exists():
-                        tmp_path.unlink()
-                conn.execute(
-                    """
-                    INSERT INTO blobs (
-                      id,
-                      path,
-                      mime_type,
-                      compression,
-                      byte_size,
-                      stored_size,
-                      char_count,
-                      created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'))
-                    """,
-                    (
-                        blob_id,
-                        relative_path,
-                        mime_type,
-                        "gzip",
-                        len(data),
-                        len(compressed),
-                        len(value),
-                    ),
-                )
-                row = conn.execute(
-                    """
-                    SELECT path, byte_size, stored_size, compression
-                    FROM blobs
-                    WHERE id = ?
-                    """,
-                    (blob_id,),
-                ).fetchone()
-
+                    os.link(tmp_path, final_path)
+                except FileExistsError:
+                    pass
+                self._sync_directory(final_path.parent)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink()
         return BlobRecord(
             blob_id=blob_id,
-            path=self._resolve_stored_path(row["path"]),
-            byte_size=row["byte_size"],
-            stored_size=row["stored_size"],
-            compression=row["compression"],
+            path=final_path,
+            byte_size=len(data),
+            stored_size=len(compressed),
+            compression="gzip",
+        )
+
+    @staticmethod
+    def reference(
+        record: BlobRecord,
+        *,
+        char_count: int,
+        mime_type: str = "text/plain; charset=utf-8",
+    ) -> dict[str, object]:
+        return {
+            "blob_id": record.blob_id,
+            "byte_size": record.byte_size,
+            "char_count": int(char_count),
+            "mime_type": mime_type,
+            "compression": record.compression,
+        }
+
+    def register_in_connection(self, conn, reference: dict[str, object]) -> None:
+        blob_id = str(reference["blob_id"])
+        final_path = self.persistence.blobs_dir / blob_id[:2] / f"{blob_id}.gz"
+        if not final_path.exists():
+            raise KeyError(blob_id)
+        compressed = final_path.read_bytes()
+        try:
+            data = gzip.decompress(compressed)
+            text = data.decode("utf-8")
+        except (OSError, EOFError, UnicodeDecodeError) as exc:
+            raise ValueError(f"blob content is corrupt: {blob_id}") from exc
+        if (
+            hashlib.sha256(data).hexdigest() != blob_id
+            or len(data) != int(reference["byte_size"])
+            or len(text) != int(reference["char_count"])
+        ):
+            raise ValueError(f"blob reference does not match content: {blob_id}")
+        conn.execute(
+            """
+            INSERT INTO blobs (
+              id, path, mime_type, compression, byte_size, stored_size,
+              char_count, created_at, last_accessed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%s', 'now'), strftime('%s', 'now'))
+            ON CONFLICT(id) DO UPDATE SET
+              last_accessed_at = excluded.last_accessed_at
+            """,
+            (
+                blob_id,
+                f"blobs/{blob_id[:2]}/{blob_id}.gz",
+                str(reference["mime_type"]),
+                str(reference["compression"]),
+                int(reference["byte_size"]),
+                len(compressed),
+                int(reference["char_count"]),
+            ),
         )
 
     def get_text(self, blob_id: str) -> str:
         with self.persistence.connect() as conn:
             return self.get_text_in_connection(conn, blob_id)
+
+    def get_text_by_id(self, blob_id: str) -> str:
+        if not isinstance(blob_id, str) or len(blob_id) != 64:
+            raise KeyError(blob_id)
+        path = self.persistence.blobs_dir / blob_id[:2] / f"{blob_id}.gz"
+        if not path.exists():
+            raise KeyError(blob_id)
+        return gzip.decompress(path.read_bytes()).decode("utf-8")
 
     def get_text_in_connection(self, conn, blob_id: str) -> str:
         row = conn.execute(
@@ -146,3 +175,13 @@ class BlobStore:
                 f"Blob path is outside persistence home: {stored_path}"
             ) from exc
         return path
+
+    @staticmethod
+    def _sync_directory(path: Path) -> None:
+        if os.name == "nt":
+            return
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)

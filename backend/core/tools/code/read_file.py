@@ -4,7 +4,7 @@ import asyncio
 from typing import Any, Dict
 
 from . import common, patch
-from ...persistence.repository import ChatRepository
+from ...persistence.run_repository import SQLiteRunRepository
 
 
 class ReadFileTool(common._CodeTool):
@@ -127,9 +127,10 @@ class ReadFileTool(common._CodeTool):
         return common._json({"files": files})
 
     def _read_tool_result(self, kwargs: Dict[str, Any]) -> str:
-        repository = self._runtime_chat_repository(kwargs)
-        if repository is None:
+        source = self._runtime_run_repository(kwargs)
+        if source is None:
             return common._error("tool_result_unavailable", "canonical tool result repository is not configured")
+        repository, conversation_id = source
         tool_result_id = str(kwargs.get("tool_result_id") or "").strip()
         if not tool_result_id:
             return common._error("invalid_path", "tool_result_id is required")
@@ -137,7 +138,12 @@ class ReadFileTool(common._CodeTool):
         requested_limit = kwargs.get("limit") or kwargs.get("max_chars_per_file") or self.config.max_read_chars
         limit = max(1, min(int(requested_limit), self.config.max_read_chars))
         try:
-            result = repository.get_tool_result_slice(tool_result_id, offset=offset, limit=limit)
+            result = repository.get_tool_result_slice(
+                conversation_id,
+                tool_result_id,
+                offset=offset,
+                limit=limit,
+            )
         except KeyError:
             result = None
         if result is None:
@@ -158,14 +164,17 @@ class ReadFileTool(common._CodeTool):
             }
         return common._json(payload)
 
-    def _runtime_chat_repository(self, kwargs: Dict[str, Any]) -> ChatRepository | None:
+    def _runtime_run_repository(
+        self,
+        kwargs: Dict[str, Any],
+    ) -> tuple[SQLiteRunRepository, str] | None:
         context = kwargs.get("_runtime_context")
         if not isinstance(context, dict):
             return None
-        repository = context.get("chat_repository")
-        if isinstance(repository, ChatRepository):
-            return repository
+        conversation_id = str(context.get("conversation_id") or "")
+        if not conversation_id:
+            return None
         persistence = context.get("persistence")
         if persistence is not None and hasattr(persistence, "connect"):
-            return ChatRepository(persistence)
+            return SQLiteRunRepository(persistence), conversation_id
         return None

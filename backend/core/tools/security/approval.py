@@ -70,6 +70,7 @@ class ApprovalManager:
         self.timeout_seconds = timeout_seconds
         self._pending: Dict[str, ApprovalRequest] = {}
         self._futures: Dict[str, asyncio.Future[ApprovalDecision]] = {}
+        self._waiters: Dict[str, asyncio.Task[ApprovalDecision]] = {}
         self._session_allowed_tools: Dict[str, Set[str]] = {}
 
     def is_session_allowed(self, conversation_id: str, tool_name: str) -> bool:
@@ -95,6 +96,7 @@ class ApprovalManager:
         self._pending[request.id] = request
         self._futures[request.id] = asyncio.get_running_loop().create_future()
         task = asyncio.create_task(self._wait_for_decision(request.id))
+        self._waiters[request.id] = task
         task.add_done_callback(
             lambda completed, approval_id=request.id: self._cleanup_cancelled_before_start(
                 approval_id,
@@ -171,6 +173,7 @@ class ApprovalManager:
     ) -> bool:
         request = self._pending.get(approval_id)
         future = self._futures.get(approval_id)
+        waiter = self._waiters.get(approval_id)
         if (
             request is None
             or future is None
@@ -178,9 +181,17 @@ class ApprovalManager:
             or future.done()
         ):
             return False
+        applied = True
+        if (
+            decision.status != "cancelled"
+            and waiter is not None
+            and (waiter.cancelling() or waiter.cancelled())
+        ):
+            decision = ApprovalDecision("cancelled")
+            applied = False
         request.status = decision.status
         future.set_result(decision)
-        return True
+        return applied
 
     def _cleanup_cancelled_before_start(
         self,
@@ -195,3 +206,4 @@ class ApprovalManager:
     def _cleanup(self, approval_id: str) -> None:
         self._pending.pop(approval_id, None)
         self._futures.pop(approval_id, None)
+        self._waiters.pop(approval_id, None)

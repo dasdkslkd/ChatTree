@@ -176,6 +176,7 @@ class ToolOrchestrator:
                     "phase": "reused",
                     "scope": "session",
                     "reason": "Session approval grant reused.",
+                    "reused_at": time.time(),
                 }))
             )
 
@@ -247,6 +248,7 @@ class ToolOrchestrator:
                         if approval.status == "approved" and approval.scope is not None
                         else {}
                     ),
+                    "resolved_at": time.time(),
                 }))
             )
 
@@ -260,6 +262,14 @@ class ToolOrchestrator:
                         message="Tool approval was not granted.",
                     ),
                 )
+
+        if emit_event is not None and tool_ref is not None:
+            await _maybe_await(
+                emit_event(canonical_run_event("tool_execution_started", {
+                    "ref": tool_ref,
+                    "started_at": time.time(),
+                }))
+            )
 
         with profiler.span(
             "tool.sandbox_check",

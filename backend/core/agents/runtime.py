@@ -301,12 +301,17 @@ class AgentRuntime:
         if not event:
             return None
         compact: Dict[str, Any] = {}
-        for key in ("event_index", "event_type", "status"):
+        event_type = event.get("event_type") or event.get("record_type")
+        if event_type is not None:
+            compact["event_type"] = event_type
+        for key in ("stream_revision", "status"):
             if event.get(key) is not None:
                 compact[key] = event.get(key)
-        tool_name = event.get("name") if event.get("event_type") == "tool_call_declared" else None
-        if tool_name is None and isinstance(event.get("ref"), int):
-            tool_name = (tool_names_by_ref or {}).get(int(event["ref"]))
+        tool_name = (
+            (tool_names_by_ref or {}).get(int(event["ref"]))
+            if isinstance(event.get("ref"), int)
+            else None
+        )
         if tool_name:
             compact["tool_name"] = tool_name
         content = event.get("content")
@@ -323,12 +328,15 @@ class AgentRuntime:
             events = self.run_manager.read_events(run_id)
         except Exception:
             events = []
+        try:
+            records = self.run_manager.read_records(run_id)
+        except Exception:
+            records = []
         tool_names_by_ref = {
-            int(event["ref"]): str(event["name"])
-            for event in events
-            if event.get("event_type") == "tool_call_declared"
-            and isinstance(event.get("ref"), int)
-            and event.get("name")
+            int(call["ref"]): str(call["name"])
+            for record in records
+            if record.get("record_type") == "message_committed"
+            for call in record.get("tool_calls") or []
         }
         created_at = current.get("created_at")
         updated_at = current.get("updated_at")
@@ -338,13 +346,15 @@ class AgentRuntime:
             "status": current.get("status") or "missing",
             "agent_name": (current.get("metadata") or {}).get("agent_name"),
             "step": (current.get("metadata") or {}).get("task_step_position"),
-            "event_count": current.get("event_count") if current.get("event_count") is not None else len(events),
+            "stream_revision": current.get("stream_revision")
+            if current.get("stream_revision") is not None
+            else len(events),
             "created_at": created_at,
             "updated_at": updated_at,
             "elapsed_seconds": max(0.0, time.time() - float(created_at)) if created_at else None,
             "last_activity_at": updated_at,
             "last_event": self._compact_event_for_status(
-                events[-1] if events else None,
+                events[-1] if events else records[-1] if records else None,
                 tool_names_by_ref,
             ),
         }
@@ -425,7 +435,8 @@ class AgentRuntime:
             "task": str(delegated_task)[:500] if delegated_task is not None else None,
             "step": metadata.get("task_step_position"),
             "delivery": metadata.get("delivery_policy"),
-            "event_count": run.get("event_count"),
+            "stream_revision": run.get("stream_revision"),
+            "record_count": run.get("record_count"),
             "created_at": run.get("created_at"),
             "updated_at": run.get("updated_at"),
             "finished_at": run.get("finished_at"),

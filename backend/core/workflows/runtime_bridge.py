@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from time import time
 from typing import Any, Dict
 
 from backend.core.agents import AgentSource, SubagentExecutor
@@ -41,7 +42,10 @@ class WorkflowRuntimeBridge:
         raise ValueError(f"unsupported workflow host method: {method}")
 
     async def _log(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"message": str(params.get("message") or "")}
+        payload: Dict[str, Any] = {
+            "message": str(params.get("message") or ""),
+            "created_at": time(),
+        }
         if params.get("data") is not None:
             payload["data"] = params["data"]
         await self.run_manager.append_event(
@@ -54,6 +58,7 @@ class WorkflowRuntimeBridge:
         payload: Dict[str, Any] = {
             "state": "started" if event_type == "phase_start" else "finished",
             "name": str(params.get("name") or ""),
+            "created_at": time(),
         }
         if params.get("data") is not None:
             payload["data"] = params["data"]

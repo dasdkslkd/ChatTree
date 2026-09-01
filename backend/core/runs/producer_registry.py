@@ -202,10 +202,7 @@ class ProducerRegistry:
             run = self.run_manager.repository.get_run(run_id)
         except Exception:
             return False
-        return bool(
-            run is not None
-            and RunStatus(str(run.get("status"))) in FINISHED_RUN_STATUSES
-        )
+        return bool(run is not None and run.get("committed_at") is not None)
 
     def _background_done(self, task: asyncio.Task[Any]) -> None:
         self._background.discard(task)

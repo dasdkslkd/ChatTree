@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from time import time
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -18,10 +20,15 @@ from backend.api.dependencies import (
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.config.types import Message
 from backend.core.persistence.database import SQLitePersistence
-from backend.core.persistence.repository import ChatRepository
 from backend.core.plans import PlanLedger
 from backend.core.plans.ledger import PlanNotFoundError
-from backend.core.runs import RunKind, RunManager, RunRecord, RunStatus
+from backend.core.runs import (
+    RunKind,
+    RunManager,
+    RunRecord,
+    RunStatus,
+    canonical_run_record,
+)
 from backend.core.transcript import TranscriptAssembler
 from .messages import build_run_event_data
 
@@ -51,67 +58,52 @@ def _tool_call_for_plan(
     if not tool_call_id:
         raise KeyError("tool_call_id")
     with persistence.connect() as conn:
-        row = conn.execute(
+        rows = conn.execute(
             """
-            SELECT *
-            FROM tool_calls
-            WHERE conversation_id = ? AND id = ?
+            SELECT r.id AS run_id, nr.node_id, rr.payload_json,
+                   opened.payload_json AS opened_json
+            FROM runs AS r
+            JOIN run_records AS rr
+              ON rr.run_id = r.id AND rr.record_type = 'message_committed'
+            JOIN run_records AS opened
+              ON opened.run_id = r.id AND opened.record_index = 0
+            LEFT JOIN node_runs AS nr ON nr.run_id = r.id
+            WHERE r.conversation_id = ?
+            ORDER BY r.created_at, rr.record_index
             """,
-            (conversation_id, tool_call_id),
-        ).fetchone()
-    if row is None:
-        raise KeyError(tool_call_id)
-    return dict(row)
-
-
-def _existing_tool_result_id(
-    persistence: SQLitePersistence,
-    conversation_id: str,
-    tool_call_id: str,
-) -> str:
-    with persistence.connect() as conn:
-        row = conn.execute(
-            """
-            SELECT id
-            FROM tool_results
-            WHERE conversation_id = ? AND tool_call_id = ?
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-            """,
-            (conversation_id, tool_call_id),
-        ).fetchone()
-    return str(row["id"]) if row is not None else f"plan-result:{tool_call_id}"
+            (conversation_id,),
+        ).fetchall()
+    for row in rows:
+        payload = json.loads(str(row["payload_json"]))
+        opened = json.loads(str(row["opened_json"]))
+        for call in payload.get("tool_calls") or []:
+            if str(call.get("tool_call_id") or "") != tool_call_id:
+                continue
+            context = opened.get("context") or {}
+            return {
+                "id": tool_call_id,
+                "name": str(call.get("name") or ""),
+                "ref": int(call["ref"]),
+                "node_id": row["node_id"],
+                "run_id": str(row["run_id"]),
+                "provider_id": context.get("provider_id"),
+                "model_id": context.get("model_id"),
+            }
+    raise KeyError(tool_call_id)
 
 
 def _write_plan_action_result(
-    persistence: SQLitePersistence,
-    conversation_id: str,
     call: dict[str, Any],
     payload: dict[str, Any],
 ) -> Message:
-    repository = ChatRepository(persistence)
     tool_call_id = str(call["id"])
     output = json.dumps(payload, ensure_ascii=False)
-    result_id = _existing_tool_result_id(persistence, conversation_id, tool_call_id)
-    repository.add_tool_result(
-        conversation_id,
-        call.get("node_id"),
-        tool_result_id=result_id,
-        tool_call_id=tool_call_id,
-        output=output,
-        status="complete",
-        run_id=call.get("run_id"),
-        metadata={"source": "plan_action"},
-    )
     return Message({
-        "id": result_id,
-        "role": "tool",
-        "name": str(call.get("name") or ""),
+        "id": str(uuid4()),
+        "role": "user",
         "content": output,
-        "raw_content": output,
-        "model_visible_content": output,
-        "tool_call_id": tool_call_id,
-        "tool_result_id": result_id,
+        "timestamp": int(time()),
+        "is_hidden_from_transcript": True,
     })
 
 
@@ -136,21 +128,6 @@ def _patch_for_tool_call(
         "revision": assembler.next_revision(conversation_id, node_id),
         "operations": operations,
     }
-
-
-def _set_node_permission_mode(
-    chat_manager: ChatManager,
-    conversation_id: str,
-    node_id: str,
-    mode: str,
-) -> None:
-    conversation = chat_manager.get_conversation(conversation_id)
-    if conversation is None or node_id not in conversation.nodes:
-        return
-    conversation.nodes[node_id]["tool_permission_mode"] = mode
-    save = getattr(chat_manager, "_save", None)
-    if callable(save):
-        save(conversation)
 
 
 def _continuation_permission_mode(plan: Any, action: str) -> str:
@@ -195,7 +172,7 @@ async def _plan_action_stream(
             chunk_status = str(
                 getattr(chunk.get("status"), "value", chunk.get("status")) or ""
             )
-            payload = build_run_event_data(chunk)
+            payload = build_run_event_data(chunk, run_manager)
             if payload is not None:
                 persisted = await run_manager.append_event(run.run_id, payload)
                 if persisted is not None:
@@ -212,9 +189,11 @@ async def _plan_action_stream(
         final_error = None if final_status == RunStatus.CANCELLED else str(exc) or exc.__class__.__name__
         await run_manager.finish_run(run.run_id, final_status, final_error)
         raise
-    terminal_from_event = int((run_manager.get_run(run.run_id) or {}).get("event_count") or 0)
+    terminal_from_revision = int(
+        (run_manager.get_run(run.run_id) or {}).get("stream_revision") or 0
+    )
     await run_manager.finish_run(run.run_id, final_status, final_error)
-    for payload in run_manager.read_events(run.run_id, terminal_from_event):
+    for payload in run_manager.read_events(run.run_id, terminal_from_revision):
         patch = patch_session.feed(payload)
         if patch is not None:
             yield _format_sse_data(patch)
@@ -227,9 +206,11 @@ def _create_plan_action_run(
     conversation_id: str,
     node_id: str,
     action: str,
-    plan_id: str,
     source_run_id: str | None,
-    source_tool_call_id: str,
+    provider_id: str,
+    model_id: str,
+    permission_mode: str,
+    continuation_message: Message,
 ):
     return run_manager.create_run(
         conversation_id=conversation_id,
@@ -239,10 +220,18 @@ def _create_plan_action_run(
         created_by_run_id=source_run_id,
         summary=f"plan {action}",
         metadata={
-            "plan_action": action,
-            "plan_id": plan_id,
-            "source_tool_call_id": source_tool_call_id,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "permission_mode": permission_mode,
+            "task_context_mode": "attached",
         },
+        initial_records=[canonical_run_record("message_committed", {
+            "message_id": str(continuation_message["id"]),
+            "role": "user",
+            "content": run_manager.stored_text(str(continuation_message["content"])),
+            "audience": "model",
+            "created_at": time(),
+        })],
     )
 
 
@@ -264,15 +253,20 @@ async def _start_plan_action_response(
     if not node_id:
         raise KeyError("node_id")
     permission_mode = _continuation_permission_mode(plan, action)
-    _set_node_permission_mode(chat_manager, conversation_id, node_id, permission_mode)
+    provider_id = str(call.get("provider_id") or "")
+    model_id = str(call.get("model_id") or "")
+    if not provider_id or not model_id:
+        raise ValueError("plan source run is missing model route")
     run = await _create_plan_action_run(
         run_manager,
         conversation_id=conversation_id,
         node_id=node_id,
         action=action,
-        plan_id=plan_id,
         source_run_id=call.get("run_id") or plan.blocking_run_id,
-        source_tool_call_id=str(call["id"]),
+        provider_id=provider_id,
+        model_id=model_id,
+        permission_mode=permission_mode,
+        continuation_message=tool_message,
     )
     if action == "approve":
         await ledger.update_approved_run_id(
@@ -334,8 +328,6 @@ async def answer_plan_question(
             answers=body.answers,
         )
         tool_message = _write_plan_action_result(
-            persistence,
-            conversation_id,
             call,
             {
                 "plan_id": plan_id,
@@ -381,8 +373,6 @@ async def approve_plan(
         call = _tool_call_for_plan(persistence, conversation_id, plan.exit_tool_call_id)
         await ledger.approve_plan(conversation_id=conversation_id, plan_id=plan_id)
         tool_message = _write_plan_action_result(
-            persistence,
-            conversation_id,
             call,
             {
                 "plan_id": plan_id,
@@ -432,8 +422,6 @@ async def reject_plan(
             feedback=body.feedback,
         )
         tool_message = _write_plan_action_result(
-            persistence,
-            conversation_id,
             call,
             {
                 "plan_id": plan_id,

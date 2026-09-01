@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 
 SCHEMA_SQL = """
@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS blobs (
   id TEXT PRIMARY KEY,
   path TEXT NOT NULL,
   mime_type TEXT NOT NULL DEFAULT 'text/plain; charset=utf-8',
-  compression TEXT NOT NULL DEFAULT 'zstd',
+  compression TEXT NOT NULL DEFAULT 'gzip',
   byte_size INTEGER NOT NULL,
   stored_size INTEGER NOT NULL,
   char_count INTEGER,
@@ -46,15 +46,6 @@ CREATE TABLE IF NOT EXISTS nodes (
   parent_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
   child_order INTEGER NOT NULL DEFAULT 0,
   depth INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'complete',
-  model_id TEXT,
-  provider_id TEXT,
-  tool_permission_mode TEXT,
-  task_context_mode TEXT NOT NULL DEFAULT 'attached'
-    CHECK (task_context_mode IN ('attached', 'detached')),
-  turn_usage_json TEXT,
-  branch_usage_json TEXT,
-  active_context_usage_json TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE(conversation_id, id),
@@ -68,131 +59,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_single_root_per_conversation
   WHERE parent_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_nodes_conversation_depth
   ON nodes(conversation_id, depth);
-CREATE INDEX IF NOT EXISTS idx_nodes_conversation_updated
-  ON nodes(conversation_id, updated_at);
-
-CREATE TABLE IF NOT EXISTS messages (
-  id TEXT PRIMARY KEY,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  node_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
-  role TEXT NOT NULL,
-  subtype TEXT,
-  name TEXT,
-  content_inline TEXT,
-  content_blob_id TEXT REFERENCES blobs(id),
-  preview TEXT NOT NULL DEFAULT '',
-  hidden INTEGER NOT NULL DEFAULT 0,
-  transcript_only INTEGER NOT NULL DEFAULT 0,
-  model_route_id TEXT,
-  model_round_index INTEGER,
-  metadata_json TEXT,
-  usage_json TEXT,
-  created_at INTEGER NOT NULL,
-  UNIQUE(conversation_id, id),
-  FOREIGN KEY (conversation_id, node_id) REFERENCES nodes(conversation_id, id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_messages_node_role
-  ON messages(node_id, role, created_at);
-CREATE INDEX IF NOT EXISTS idx_messages_conversation_created
-  ON messages(conversation_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_messages_blob
-  ON messages(content_blob_id);
-CREATE INDEX IF NOT EXISTS idx_messages_model_round
-  ON messages(conversation_id, node_id, model_round_index);
-
-CREATE TABLE IF NOT EXISTS model_state_items (
-  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  assistant_message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-  item_index INTEGER NOT NULL,
-  kind TEXT NOT NULL,
-  payload_inline TEXT,
-  payload_blob_id TEXT REFERENCES blobs(id),
-  PRIMARY KEY (conversation_id, assistant_message_id, item_index),
-  FOREIGN KEY (conversation_id, assistant_message_id)
-    REFERENCES messages(conversation_id, id)
-    ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_model_state_items_payload_blob
-  ON model_state_items(payload_blob_id);
-
-CREATE TABLE IF NOT EXISTS tool_calls (
-  id TEXT NOT NULL,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  node_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
-  run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
-  assistant_message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
-  call_index INTEGER NOT NULL,
-  name TEXT NOT NULL,
-  args_inline TEXT,
-  args_blob_id TEXT REFERENCES blobs(id),
-  args_preview TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'running',
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (conversation_id, id),
-  FOREIGN KEY (conversation_id, node_id) REFERENCES nodes(conversation_id, id),
-  FOREIGN KEY (conversation_id, run_id) REFERENCES runs(conversation_id, id),
-  FOREIGN KEY (conversation_id, assistant_message_id)
-    REFERENCES messages(conversation_id, id)
-);
-
-CREATE TABLE IF NOT EXISTS tool_results (
-  id TEXT PRIMARY KEY,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  node_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
-  run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
-  tool_call_id TEXT,
-  status TEXT NOT NULL,
-  output_preview TEXT NOT NULL DEFAULT '',
-  output_blob_id TEXT REFERENCES blobs(id),
-  output_size INTEGER NOT NULL DEFAULT 0,
-  truncated INTEGER NOT NULL DEFAULT 0,
-  metadata_json TEXT,
-  created_at INTEGER NOT NULL,
-  UNIQUE(conversation_id, id),
-  UNIQUE(conversation_id, tool_call_id),
-  FOREIGN KEY (conversation_id, node_id) REFERENCES nodes(conversation_id, id),
-  FOREIGN KEY (conversation_id, run_id) REFERENCES runs(conversation_id, id),
-  FOREIGN KEY (conversation_id, tool_call_id)
-    REFERENCES tool_calls(conversation_id, id)
-    ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_tool_calls_node
-  ON tool_calls(node_id, call_index);
-CREATE INDEX IF NOT EXISTS idx_tool_results_call
-  ON tool_results(conversation_id, tool_call_id);
-CREATE INDEX IF NOT EXISTS idx_tool_results_blob
-  ON tool_results(output_blob_id);
 
 CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL,
-  status TEXT NOT NULL,
-  created_by_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
-  cancellation_parent_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
-  anchor_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
-  target_node_id TEXT REFERENCES nodes(id) ON DELETE SET NULL,
-  summary TEXT NOT NULL DEFAULT '',
-  metadata_json TEXT,
-  event_count INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  finished_at INTEGER,
+  journal_key TEXT NOT NULL,
   idempotency_key TEXT,
   request_fingerprint TEXT,
+  created_at REAL NOT NULL,
+  committed_at REAL,
   UNIQUE(conversation_id, id),
-  FOREIGN KEY (conversation_id, created_by_run_id)
-    REFERENCES runs(conversation_id, id),
-  FOREIGN KEY (conversation_id, cancellation_parent_run_id)
-    REFERENCES runs(conversation_id, id),
-  FOREIGN KEY (conversation_id, anchor_node_id)
-    REFERENCES nodes(conversation_id, id),
-  FOREIGN KEY (conversation_id, target_node_id)
-    REFERENCES nodes(conversation_id, id),
+  UNIQUE(journal_key),
   CHECK (
     (idempotency_key IS NULL AND request_fingerprint IS NULL)
     OR
@@ -200,51 +77,35 @@ CREATE TABLE IF NOT EXISTS runs (
   )
 );
 
-CREATE TABLE IF NOT EXISTS run_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  event_index INTEGER NOT NULL,
-  event_type TEXT NOT NULL,
-  payload_inline TEXT,
-  payload_blob_id TEXT REFERENCES blobs(id),
-  created_at INTEGER NOT NULL,
-  UNIQUE(run_id, event_index),
-  FOREIGN KEY (conversation_id, run_id) REFERENCES runs(conversation_id, id)
-);
-
-CREATE TABLE IF NOT EXISTS run_timeline_snapshots (
-  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
-  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-  revision INTEGER NOT NULL CHECK (revision > 0),
-  payload_inline TEXT,
-  payload_blob_id TEXT REFERENCES blobs(id),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  FOREIGN KEY (conversation_id, run_id) REFERENCES runs(conversation_id, id),
-  CHECK (
-    (payload_inline IS NOT NULL AND payload_blob_id IS NULL)
-    OR
-    (payload_inline IS NULL AND payload_blob_id IS NOT NULL)
-  )
-);
-
 CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency_key
   ON runs(idempotency_key)
   WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_runs_conversation_committed_created
+  ON runs(conversation_id, committed_at, created_at);
 
-CREATE INDEX IF NOT EXISTS idx_runs_conversation_status
-  ON runs(conversation_id, status, updated_at);
-CREATE INDEX IF NOT EXISTS idx_runs_target_node
-  ON runs(target_node_id);
-CREATE INDEX IF NOT EXISTS idx_runs_anchor_node
-  ON runs(anchor_node_id);
-CREATE INDEX IF NOT EXISTS idx_runs_created_by
-  ON runs(created_by_run_id);
-CREATE INDEX IF NOT EXISTS idx_runs_cancellation_parent
-  ON runs(cancellation_parent_run_id);
-CREATE INDEX IF NOT EXISTS idx_run_events_run_index
-  ON run_events(run_id, event_index);
+CREATE TABLE IF NOT EXISTS node_runs (
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+  PRIMARY KEY (conversation_id, node_id, ordinal),
+  FOREIGN KEY (conversation_id, node_id) REFERENCES nodes(conversation_id, id),
+  FOREIGN KEY (conversation_id, run_id) REFERENCES runs(conversation_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_node_runs_conversation_node_ordinal
+  ON node_runs(conversation_id, node_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS run_records (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  record_index INTEGER NOT NULL CHECK (record_index >= 0),
+  record_type TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  PRIMARY KEY (run_id, record_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_records_type_run_index
+  ON run_records(record_type, run_id, record_index);
 
 CREATE TABLE IF NOT EXISTS plans (
   id TEXT PRIMARY KEY,
@@ -371,5 +232,4 @@ CREATE TABLE IF NOT EXISTS usage_stats (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (model_id, day)
 );
-
 """

@@ -7,6 +7,8 @@ import asyncio
 import json
 import logging
 import re
+from time import time
+from uuid import uuid4
 from ...core.agents import SubagentExecutor
 from ...core.chat.chat_manager import ChatManager
 from ..dependencies import (
@@ -47,6 +49,7 @@ from ...core.runs import (
     TEXT_EVENT_TYPES,
     TOOL_EVENT_TYPES,
     canonical_run_event,
+    canonical_run_record,
     canonical_stream_text_event,
     canonical_usage_event,
 )
@@ -139,6 +142,7 @@ class SendMessageRequest(BaseModel):
 
 def build_run_event_data(
     chunk: StreamChunk,
+    run_manager: RunManager,
 ) -> Dict[str, Any] | None:
     """将内部模型/控制流事件投影为一个 run 事件。"""
     event_type = str(chunk.get("event_type") or "")
@@ -155,7 +159,51 @@ def build_run_event_data(
     if event_type == "permission_mode_changed":
         return canonical_run_event("permission_mode_changed", {
             "permission_mode": str(chunk.get("tool_permission_mode") or ""),
+            "changed_at": float(chunk.get("changed_at") or time()),
         })
+    if event_type == "message_committed":
+        payload = chunk.get("payload")
+        if not isinstance(payload, dict):
+            raise ValueError("message_committed stream event requires payload")
+        data = dict(payload)
+        data["content"] = run_manager.stored_text(str(data.get("content") or ""))
+        if data.get("reasoning") is not None:
+            data["reasoning"] = run_manager.stored_text(str(data["reasoning"]))
+        if isinstance(data.get("usage"), dict):
+            usage = canonical_usage_event(data["usage"])
+            data["usage"] = {
+                key: value
+                for key, value in usage.items()
+                if key != "event_type"
+            }
+        calls = []
+        for call in data.get("tool_calls") or []:
+            calls.append({
+                "ref": int(call["ref"]),
+                "tool_call_id": str(call["tool_call_id"]),
+                "name": str(call["name"]),
+                "arguments": run_manager.stored_text(str(call.get("arguments") or "{}")),
+            })
+        if calls:
+            data["tool_calls"] = calls
+        else:
+            data.pop("tool_calls", None)
+        return canonical_run_event("message_committed", data)
+    if event_type == "tool_result_committed":
+        payload = chunk.get("payload")
+        if not isinstance(payload, dict):
+            raise ValueError("tool_result_committed stream event requires payload")
+        data = dict(payload)
+        raw_output = data.pop("raw_output", None)
+        artifact_outputs = data.pop("artifact_outputs", None)
+        if raw_output is not None and str(raw_output) != str(data.get("output") or ""):
+            data["raw_ref"] = run_manager.blob_reference(str(raw_output))
+        if artifact_outputs:
+            data["artifacts"] = [
+                run_manager.blob_reference(str(value))
+                for value in artifact_outputs
+            ]
+        return canonical_run_event(event_type, data)
     if event_type in TOOL_EVENT_TYPES:
         payload = chunk.get("payload")
         if not isinstance(payload, dict):
@@ -224,14 +272,11 @@ def _parse_prune_summary_args(args: str, default_node_id: Optional[str]) -> tupl
 
 def _slash_command_metadata(slash_result: Any) -> Dict[str, Any]:
     return {
-        "command": slash_result.canonical_name,
-        "input_command": slash_result.command_name,
-        "kind": slash_result.kind.value,
+        "name": slash_result.canonical_name,
         "args": slash_result.args,
-        "original_input": slash_result.original_input,
         "tool_policy": slash_result.tool_policy.value,
         "persistence_policy": slash_result.persistence_policy.value,
-        "run_kind": slash_result.run_kind,
+        "run_kind": str(slash_result.run_kind or "chat"),
     }
 
 
@@ -255,59 +300,24 @@ async def _create_visible_slash_anchor_node(
         slash_metadata=_slash_command_metadata(slash_result),
     )
 
-def _message_run_metadata(request: SendMessageRequest, slash_result: Any) -> Dict[str, Any]:
-    return {
-        "slash_command": (
-            _slash_command_metadata(slash_result)
-            if not slash_result.is_passthrough
-            else None
-        ),
-        "model_id": request.model_id,
-        "provider_id": request.provider_id,
-        "reasoning_effort": request.reasoning_effort,
-        "thinking_enabled": request.thinking_enabled,
-        "tool_permission_mode": request.tool_permission_mode,
-        "task_context_mode": request.task_context_mode,
-    }
-
-
-def _persist_route_answer(
-    *,
+def _message_run_metadata(
+    request: SendMessageRequest,
     chat_manager: ChatManager,
     conversation_id: str,
-    node_id: Optional[str],
-    content: str,
-    run: RunRecord,
-    request: SendMessageRequest,
-    slash_result: Any,
-) -> None:
-    if not node_id or not content:
-        return
-    repository = getattr(chat_manager, "chat_repository", None)
-    if repository is None:
-        return
+    *,
+    tool_permission_mode: str,
+) -> Dict[str, Any]:
     conversation = chat_manager.get_conversation(conversation_id)
-    ensure_branch = getattr(chat_manager, "_sqlite_ensure_branch", None)
-    if conversation is not None and ensure_branch is not None:
-        ensure_branch(
-            conversation,
-            node_id,
-            provider_id=request.provider_id,
-            model_id=request.model_id,
-            focus_node_id=getattr(conversation, "current_node_id", None),
-        )
-    repository.add_message(
-        conversation_id,
-        node_id,
-        role="assistant",
-        content=content,
-        subtype="assistant_answer",
-        metadata={
-            "run_id": run.run_id,
-            "slash_command": _slash_command_metadata(slash_result),
-        },
-        message_id=f"{run.run_id}:assistant",
-    )
+    if conversation is None:
+        raise RunStartValidationError("对话不存在")
+    return {
+        "model_id": request.model_id or conversation.current_model,
+        "provider_id": request.provider_id or conversation.current_provider,
+        "reasoning_effort": request.reasoning_effort,
+        "thinking_enabled": request.thinking_enabled,
+        "tool_permission_mode": tool_permission_mode,
+        "task_context_mode": request.task_context_mode or "attached",
+    }
 
 
 async def _consume_chat_stream(
@@ -334,7 +344,7 @@ async def _consume_chat_stream(
                 await run_manager.bind_target_node(run.run_id, bound_node_id)
                 if await run_manager.is_stop_requested(run.run_id):
                     await chat_manager.stop_stream(bound_node_id)
-            chunk_data = build_run_event_data(chunk)
+            chunk_data = build_run_event_data(chunk, run_manager)
             if (
                 chunk_data is not None
                 and chunk_status not in _CHAT_TERMINAL_CHUNK_STATUSES
@@ -372,6 +382,7 @@ async def _produce_chat_run(
     run_manager: RunManager,
 ) -> None:
     profiler = get_profiler()
+    tool_permission_mode = str(run.metadata["permission_mode"])
     with profiler.span(
         "message.run.produce",
         conversation_id=conversation_id,
@@ -396,9 +407,10 @@ async def _produce_chat_run(
                 "thinking_enabled": request.thinking_enabled,
                 "import_files": request.import_files,
                 "image_refs": request.image_refs,
-                "tool_permission_mode": request.tool_permission_mode,
+                "tool_permission_mode": tool_permission_mode,
                 "task_context_mode": request.task_context_mode,
                 "run_id": run.run_id,
+                "reserved_node_id": run.target_node_id,
             },
         )
     await run_manager.finish_run(run.run_id, final_status, final_error)
@@ -415,8 +427,22 @@ async def _produce_chat_run(
                 conversation_id=conversation_id,
                 kind=RunKind.CHAT,
                 anchor_node_id=bound_node_id,
+                target_node_id=bound_node_id,
                 created_by_run_id=run.run_id,
                 summary="自动续写",
+                metadata=_message_run_metadata(
+                    request,
+                    chat_manager,
+                    conversation_id,
+                    tool_permission_mode=tool_permission_mode,
+                ),
+                initial_records=[canonical_run_record("message_committed", {
+                    "message_id": str(uuid4()),
+                    "role": "user",
+                    "content": run_manager.stored_text("Continue from where you left off."),
+                    "audience": "model",
+                    "created_at": time(),
+                })],
             )
             continue_status, continue_error, _retryable, _node_id = await _consume_chat_stream(
                 run=continue_run,
@@ -434,7 +460,7 @@ async def _produce_chat_run(
                     "thinking_enabled": request.thinking_enabled,
                     "import_files": request.import_files,
                     "image_refs": request.image_refs,
-                    "tool_permission_mode": request.tool_permission_mode,
+                    "tool_permission_mode": tool_permission_mode,
                     "task_context_mode": request.task_context_mode,
                     "hidden_user_message": True,
                     "suppress_user_message": True,
@@ -467,20 +493,16 @@ async def _produce_direct_response(
                 run_manager=run_manager,
             ),
         )
-        _persist_route_answer(
-            chat_manager=chat_manager,
-            conversation_id=conversation_id,
-            node_id=request.parent_node_id,
-            content=content,
-            run=run,
-            request=request,
-            slash_result=slash_result,
-        )
         await run_manager.append_events(
             run.run_id,
             [
-                canonical_run_event("assistant_message_bound", {
-                    "assistant_message_id": f"{run.run_id}:assistant",
+                canonical_run_event("message_committed", {
+                    "message_id": f"{run.run_id}:assistant",
+                    "role": "assistant",
+                    "content": run_manager.stored_text(content),
+                    "audience": "both",
+                    "created_at": time(),
+                    "round_index": 0,
                 }),
                 canonical_run_event("process_content_delta", {"text": content}),
             ],
@@ -515,6 +537,7 @@ async def _produce_prune_summary(
             custom_instructions=custom_instructions,
             model_id=request.model_id,
             provider_id=request.provider_id,
+            persist_records=False,
         )
         content = (
             "剪枝摘要已生成\n\n"
@@ -524,20 +547,31 @@ async def _produce_prune_summary(
             f"- 直接子分支: {result['covered_direct_child_count']}\n"
             f"\n摘要预览:\n{result.get('summary_preview') or ''}"
         )
-        _persist_route_answer(
-            chat_manager=chat_manager,
-            conversation_id=conversation_id,
-            node_id=target_node_id,
-            content=content,
-            run=run,
-            request=request,
-            slash_result=slash_result,
-        )
         await run_manager.append_events(
             run.run_id,
             [
-                canonical_run_event("assistant_message_bound", {
-                    "assistant_message_id": f"{run.run_id}:assistant",
+                canonical_run_event("message_committed", {
+                    "message_id": str(result["summary_id"]),
+                    "role": "user",
+                    "content": run_manager.stored_text(str(result.get("summary") or "")),
+                    "audience": "both",
+                    "created_at": time(),
+                    "subtype": "prune_summary",
+                    "data": {
+                        "covered_node_ids": result.get("covered_node_ids") or [],
+                        "covered_direct_child_ids": result.get("covered_direct_child_ids") or [],
+                        "compact_node_ids": result.get("compact_node_ids") or [],
+                        "truncated_node_ids": result.get("truncated_node_ids") or [],
+                        "coverage_notes": result.get("coverage_notes") or [],
+                    },
+                }),
+                canonical_run_event("message_committed", {
+                    "message_id": f"{run.run_id}:assistant",
+                    "role": "assistant",
+                    "content": run_manager.stored_text(content),
+                    "audience": "both",
+                    "created_at": time(),
+                    "round_index": 0,
                 }),
                 canonical_run_event("process_content_delta", {"text": content}),
             ],
@@ -634,24 +668,60 @@ async def start_message_run(
 
             run_kind = RunKind(str(slash_result.run_kind or RunKind.CHAT.value))
             anchor_node_id = body.parent_node_id
+            try:
+                tool_permission_mode = await chat_manager.resolve_message_tool_permission_mode(
+                    conversation_id,
+                    body.parent_node_id,
+                    body.tool_permission_mode,
+                )
+            except ValueError as exc:
+                raise RunStartValidationError(str(exc)) from exc
+            target_node_id: str | None = str(uuid4())
+            create_target_node = True
             if (
                 slash_result.kind == SlashDispatchKind.DIRECT_RESPONSE
                 and slash_result.canonical_name == "prune-summary"
             ):
-                target_node_id, _instructions = _parse_prune_summary_args(
+                prune_target_node_id, _instructions = _parse_prune_summary_args(
                     slash_result.args,
                     body.parent_node_id,
                 )
-                anchor_node_id = target_node_id or body.parent_node_id
+                anchor_node_id = prune_target_node_id or body.parent_node_id
+                target_node_id = anchor_node_id
+                create_target_node = False
 
             spec = RunStartSpec(
                 conversation_id=conversation_id,
                 kind=run_kind,
                 anchor_node_id=anchor_node_id,
+                target_node_id=target_node_id,
+                create_target_node=create_target_node,
+                focus_target_node=body.focus_new_node,
                 summary=body.content[:80],
-                metadata=_message_run_metadata(body, slash_result),
+                metadata=_message_run_metadata(
+                    body,
+                    chat_manager,
+                    conversation_id,
+                    tool_permission_mode=tool_permission_mode,
+                ),
                 idempotency=idempotency,
                 request_id=http_request.state.request_id,
+                initial_records=(
+                    canonical_run_record("message_committed", {
+                        "message_id": f"message:{idempotency.request_fingerprint}",
+                        "role": "user",
+                        "content": run_manager.stored_text(body.content),
+                        "audience": "both",
+                        "created_at": time(),
+                        **({"import_files": body.import_files} if body.import_files else {}),
+                        **({"image_refs": body.image_refs} if body.image_refs else {}),
+                        **(
+                            {"slash_command": _slash_command_metadata(slash_result)}
+                            if not slash_result.is_passthrough
+                            else {}
+                        ),
+                    }),
+                ),
             )
 
             async def bootstrap(run: RunRecord) -> asyncio.Task[Any]:

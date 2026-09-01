@@ -223,7 +223,7 @@ class StreamChunk(TypedDict, total=False):
     target_node_id: Optional[str]
     run_id: Optional[str]
     assistant_message_id: Optional[str]
-    event_index: Optional[int]
+    stream_revision: Optional[int]
     conversation_id: Optional[str]
     error: Optional[str]
     tokens_used: int  # 当前chunk的token数

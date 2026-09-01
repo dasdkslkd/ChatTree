@@ -14,9 +14,10 @@ from .events import (
     TOOL_EVENT_TYPES,
     ToolRefRegistry,
     canonical_journal_context,
-    canonical_journal_header,
     canonical_run_event,
+    canonical_run_record,
     canonical_stream_text_event,
+    canonical_user_stop_tool_result,
     canonical_usage_event,
 )
 from .run_manager import (
@@ -36,7 +37,7 @@ from .start_service import (
 )
 from .types import (
     FINISHED_RUN_STATUSES,
-    RunEvent,
+    RunStreamEvent,
     RunKind,
     RunRecord,
     RunStatus,
@@ -44,7 +45,7 @@ from .types import (
 )
 
 __all__ = [
-    "RunEvent",
+    "RunStreamEvent",
     "RunBootstrap",
     "RunIdempotency",
     "RunIdempotencyConflictError",
@@ -76,7 +77,8 @@ __all__ = [
     "fingerprint_run_request",
     "canonical_run_event",
     "canonical_journal_context",
-    "canonical_journal_header",
+    "canonical_run_record",
     "canonical_stream_text_event",
+    "canonical_user_stop_tool_result",
     "canonical_usage_event",
 ]

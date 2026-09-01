@@ -55,8 +55,7 @@ from .refer_context import (
 )
 from .tool_result_format import (
     apply_round_tool_result_budget,
-    build_model_visible_tool_result,
-    persist_model_visible_tool_result,
+    format_persisted_tool_result,
 )
 from ..config.types import (
     GenerationInfo,
@@ -74,7 +73,13 @@ from ..model.model_manager import ModelManager
 from ..model.model_metadata import ModelRouteError
 from ..model.usage import add_usage, cache_hit_rate, estimated_usage, usage_total
 from ..perf import get_profiler
-from ..runs.events import ToolRefRegistry, canonical_run_event
+from ..runs.events import (
+    ToolRefRegistry,
+    canonical_run_event,
+    canonical_run_record,
+    canonical_user_stop_tool_result,
+)
+from ..runs.types import RunKind, RunStatus
 from ..utils.logger import setup_logger
 from ..config.config import cfg
 from ..workspace import build_default_workspace, normalize_workspace
@@ -200,6 +205,7 @@ class ChatManager:
         plan_ledger=None,
         chat_repository=None,
         memory_store=None,
+        run_manager=None,
     ):
         self.model_manager = model_manager
         self.storage = storage
@@ -208,6 +214,7 @@ class ChatManager:
         self.task_service = task_service
         self.plan_ledger = plan_ledger
         self.memory_store = memory_store
+        self.run_manager = run_manager
         if chat_repository is None:
             from ..persistence.database import SQLitePersistence
             from ..persistence.repository import ChatRepository
@@ -338,14 +345,6 @@ class ChatManager:
             )
             conversation.add_node(new_node, parent_id=current_node_id)
             self.chat_repository.save(conversation)
-            self.chat_repository.persist_user_turn(
-                conversation=conversation,
-                node=new_node,
-                user_msg=user_msg,
-                provider_id=conversation.metadata.get("provider_id"),
-                model_id=model_id or conversation.current_model,
-                run_id=None,
-            )
             return str(new_node["id"])
 
     def create_conversation(
@@ -764,6 +763,7 @@ class ChatManager:
 
             tokens_used = 0
             answer_parts: list[str] = []
+            reasoning_parts: list[str] = []
             async for chunk in provider.generate_response_stream(
                 model=target_model,
                 messages=messages,
@@ -797,27 +797,41 @@ class ChatManager:
                 if chunk.get("event_type") == "content_delta":
                     answer_parts.append(str(chunk.get("text") or ""))
                     chunk["event_type"] = "process_content_delta"
+                elif chunk.get("event_type") == "reasoning_delta":
+                    reasoning_parts.append(str(chunk.get("text") or ""))
                 if chunk.get("status") == StreamStatus.COMPLETE:
                     if not chunk.get("tokens_used"):
                         chunk["tokens_used"] = tokens_used
-                    node = conversation.nodes.get(node_id)
-                    if node is not None and answer_parts:
-                        self.chat_repository.persist_assistant_turn(
-                            conversation=conversation,
-                            node=node,
-                            assistant_msg={
-                                "id": f"side_{run_id or uuid.uuid4().hex}",
-                                "role": Role.ASSISTANT.value,
-                                "content": "".join(answer_parts),
-                                "model_id": target_model,
-                            },
-                            provider_id=conversation.metadata.get("provider_id"),
-                            model_id=target_model,
-                            run_id=run_id,
-                            tool_messages=[],
-                            rounds=[{"round_index": 0}],
-                            model_route_id=model_route["route_id"],
-                        )
+                    yield StreamChunk(
+                        status=StreamStatus.CONTENT,
+                        content=None,
+                        node_id=node_id,
+                        target_node_id=node_id,
+                        conversation_id=conversation.metadata["id"],
+                        run_id=run_id,
+                        tokens_used=0,
+                        event_type="message_committed",
+                        payload={
+                            "message_id": f"side_{run_id or uuid.uuid4().hex}",
+                            "role": "assistant",
+                            "content": "".join(answer_parts),
+                            **(
+                                {"reasoning": "".join(reasoning_parts)}
+                                if reasoning_parts
+                                else {}
+                            ),
+                            "audience": "both",
+                            "created_at": time(),
+                            "round_index": 0,
+                            "model_route_id": model_route["route_id"],
+                            **(
+                                {"usage": chunk["usage_info"]}
+                                if isinstance(chunk.get("usage_info"), dict)
+                                and chunk["usage_info"]
+                                else {}
+                            ),
+                        },
+                    )
                 yield chunk
         finally:
             self._active_controllers.pop(controller_key, None)
@@ -971,6 +985,7 @@ class ChatManager:
                     target_model=target_model,
                     target_provider=target_provider,
                     context_window=context_window,
+                    created_by_run_id=run_id,
                 )
             if auto_result.get("was_compacted"):
                 compact_node_id = str((auto_result.get("result") or {}).get("node_id") or "")
@@ -1017,6 +1032,50 @@ class ChatManager:
             "eff_thinking": eff_thinking,
         }, None
 
+    @staticmethod
+    def _resolve_effective_tool_permission_mode(
+        conversation: Conversation,
+        parent_node_id: str,
+        requested_tool_permission_mode: Optional[str],
+        active_plan_permission_mode: Optional[str],
+    ) -> PermissionMode:
+        parent_tool_permission_mode = conversation.nodes[parent_node_id].get(
+            "tool_permission_mode"
+        )
+        if (
+            parent_tool_permission_mode == "plan"
+            and active_plan_permission_mode != "plan"
+        ):
+            parent_tool_permission_mode = None
+        return normalize_permission_mode(
+            requested_tool_permission_mode
+            if requested_tool_permission_mode not in (None, "")
+            else active_plan_permission_mode
+            or parent_tool_permission_mode
+            or _configured_default_tool_permission_mode()
+        )
+
+    async def resolve_message_tool_permission_mode(
+        self,
+        conversation_id: str,
+        parent_node_id: str,
+        requested_tool_permission_mode: Optional[str],
+    ) -> PermissionMode:
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError("对话不存在")
+        if parent_node_id not in conversation.nodes:
+            raise ValueError("父节点不存在")
+        active_plan_permission_mode = await self._active_plan_permission_mode(
+            conversation_id
+        )
+        return self._resolve_effective_tool_permission_mode(
+            conversation,
+            parent_node_id,
+            requested_tool_permission_mode,
+            active_plan_permission_mode,
+        )
+
     async def _create_turn_node(
         self,
         *,
@@ -1028,6 +1087,7 @@ class ChatManager:
         user_msg: Optional[Message],
         focus_new_node: bool,
         append_to_existing_node: bool,
+        reserved_node_id: Optional[str],
         requested_tool_permission_mode: Optional[str],
         active_plan_permission_mode: Optional[str],
         task_context_mode: Optional[str],
@@ -1035,9 +1095,8 @@ class ChatManager:
         suppress_user_message: bool,
         run_id: Optional[str],
     ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """临界区 1（锁内）：重新加载最新快照 + 建节点 + 立即保存 user 消息。
+        """临界区 1（锁内）：重新加载最新快照并取得本轮节点。
         锁内重载确保看到其他并发流刚提交的兄弟节点，add_node 不会丢失 root 引用。
-        立即落盘是为了让前端的 userMsgLanded 判定能尽快看到真实 user 消息。
         返回 (turn_state, None) 成功，或 (None, error_message) 失败。
         """
         profiler = get_profiler()
@@ -1049,25 +1108,17 @@ class ChatManager:
                 if requested_parent_node_id not in conversation.nodes:
                     return None, "父节点不存在"
                 current_node_id = requested_parent_node_id
-                parent_tool_permission_mode = None
                 parent_task_context_mode = TaskContextMode.ATTACHED.value
                 if current_node_id and current_node_id in conversation.nodes:
-                    parent_tool_permission_mode = conversation.nodes[current_node_id].get("tool_permission_mode")
                     parent_task_context_mode = str(
                         conversation.nodes[current_node_id].get("task_context_mode")
                         or TaskContextMode.ATTACHED.value
                     )
-                if (
-                    parent_tool_permission_mode == "plan"
-                    and active_plan_permission_mode != "plan"
-                ):
-                    parent_tool_permission_mode = None
-                eff_tool_permission_mode = normalize_permission_mode(
-                    requested_tool_permission_mode
-                    if requested_tool_permission_mode
-                    else active_plan_permission_mode
-                    or parent_tool_permission_mode
-                    or _configured_default_tool_permission_mode()
+                eff_tool_permission_mode = self._resolve_effective_tool_permission_mode(
+                    conversation,
+                    current_node_id,
+                    requested_tool_permission_mode,
+                    active_plan_permission_mode,
                 )
                 try:
                     eff_task_context_mode = normalize_context_mode(
@@ -1088,7 +1139,14 @@ class ChatManager:
                     )
                     if skill_names and user_msg is not None:
                         user_msg["active_skill_names"] = skill_names
-                if append_to_existing_node:
+                if reserved_node_id is not None:
+                    if reserved_node_id not in conversation.nodes:
+                        return None, "预留节点不存在"
+                    new_node = conversation.nodes[reserved_node_id]
+                    new_node["model_id"] = target_model
+                    new_node["tool_permission_mode"] = eff_tool_permission_mode
+                    new_node["task_context_mode"] = eff_task_context_mode
+                elif append_to_existing_node:
                     new_node = conversation.nodes[current_node_id]
                     new_node["model_id"] = target_model
                     new_node["tool_permission_mode"] = eff_tool_permission_mode
@@ -1109,15 +1167,6 @@ class ChatManager:
                 )
                 self._update_branch_usage_for_node(conversation, new_node["id"])
                 self.chat_repository.save(conversation)
-                if user_msg is not None:
-                    self.chat_repository.persist_user_turn(
-                        conversation=conversation,
-                        node=new_node,
-                        user_msg=user_msg,
-                        provider_id=target_provider,
-                        model_id=target_model,
-                        run_id=run_id,
-                    )
                 return {
                     "conversation": conversation,
                     "new_node": new_node,
@@ -1150,86 +1199,32 @@ class ChatManager:
         all_approval_events: List[Dict[str, Any]],
         append_to_existing_node: bool,
     ) -> None:
-        """临界区 2（锁内）+ 转写持久化：重新加载最新快照、挂助手消息、累加 token、保存。
-        必须锁内重载：流式期间其他并发流可能已提交兄弟节点，直接保存临界区 1 的
-        旧 conversation 会覆盖掉它们对 root.children_ids 的修改。
-        必须在路由发送 [DONE] 之前完成（save-before-[DONE] 不变量）。
-        """
-        # 计算用时
-        duration_ms = int((time() - start_time) * 1000)
+        """只提交对话结构；消息、模型状态和用量由 V3 journal 负责。"""
+        del (
+            run_id,
+            assistant_message_id,
+            start_time,
+            generation_status,
+            error_message,
+            finish_reason,
+            final_content,
+            persisted_final_content,
+            all_tool_messages,
+            completed_rounds,
+            model_route,
+            all_approval_events,
+            append_to_existing_node,
+        )
         if usage_info is None or usage_total(usage_info) == 0:
             tokens_used = _estimate_stream_tokens(total_content)
             usage_info = estimated_usage(tokens_used)
         tokens_used = usage_total(usage_info, tokens_used)
-        self.chat_repository.record_model_usage(
-            model_id=str(model_route.get("model_id") or target_model),
-            usage_info=usage_info,
-            total_tokens=tokens_used,
-            created_at=int(time()),
-        )
         completion_timestamp = int(time())
-        # 创建生成信息（tokens_used 来自流中捕获的最终值）
-        generation_info: GenerationInfo = {
-            "duration_ms": duration_ms,
-            "status": generation_status,
-            "error_message": error_message,
-            "finish_reason": finish_reason,
-            "tokens_used": tokens_used,
-            "usage_info": usage_info
-        }
-        has_tool_rounds = any(round_data.get("tool_calls") for round_data in completed_rounds)
-        # 助手消息（包含生成信息）
-        assistant_msg = Message({
-            "id": assistant_message_id,
-            "role": Role.ASSISTANT,
-            "content": persisted_final_content if persisted_final_content is not None else (final_content if has_tool_rounds else total_content),
-            "name": None,
-            "tool_call_id": None,
-            "timestamp": completion_timestamp,
-            "generation_info": generation_info
-        })
-
-        assistant_msg_for_transcript = assistant_msg
-        persisted_rounds = deepcopy(completed_rounds)
-        continued_message_id: Optional[str] = None
-        if append_to_existing_node:
-            existing_messages = _canonical_messages_by_node(
-                self.chat_repository,
-                conversation_id,
-                [new_node["id"]],
-            ).get(new_node["id"], [])
-            existing_route_ids = {
-                str(message.get("model_route_id") or "")
-                for message in existing_messages
-                if message.get("model_route_id")
-            }
-            if existing_route_ids:
-                if existing_route_ids != {model_route["route_id"]}:
-                    raise RuntimeError(
-                        "continuation_invalid: 追加生成路由与已封存模型状态不一致"
-                    )
-                next_round = max(
-                    int(message.get("model_round_index") or 0)
-                    for message in existing_messages
-                    if message.get("model_round_index") is not None
-                ) + 1
-                for round_data in persisted_rounds:
-                    round_data["round_index"] = (
-                        int(round_data.get("round_index") or 0) + next_round
-                    )
-            existing_answer = latest_assistant_answer(self.chat_repository, conversation_id, new_node["id"])
-            if (
-                existing_answer is not None
-                and persisted_rounds
-                and assistant_msg.get("content")
-            ):
-                continued_message_id = str(existing_answer.get("id") or "")
         async with self._lock_for(conversation_id):
             latest = self.get_conversation(conversation_id)
             if latest is not None and new_node["id"] in latest.nodes:
                 latest_node = latest.nodes[new_node["id"]]
                 latest_node["tool_permission_mode"] = new_node.get("tool_permission_mode")
-                persisted_tool_messages = all_tool_messages
                 self._set_conversation_model_metadata(
                     latest,
                     provider_id=target_provider,
@@ -1243,8 +1238,6 @@ class ChatManager:
                 )
                 self.chat_repository.save(latest)
             else:
-                # 极端情况：节点已被并发删除——退回到只保存本节点，避免丢消息
-                persisted_tool_messages = all_tool_messages
                 new_node["total_tokens"] = usage_total(usage_info, tokens_used)
                 new_node["branch_usage_info"] = usage_info
                 new_node["usage"] = self._node_usage_snapshot(
@@ -1261,36 +1254,7 @@ class ChatManager:
                     completion_timestamp,
                 )
                 self.chat_repository.save(conversation)
-
-        try:
-            latest_for_transcript = self.get_conversation(conversation_id)
-            if latest_for_transcript is not None:
-                self.chat_repository.persist_assistant_turn(
-                    conversation=latest_for_transcript,
-                    node=latest_for_transcript.nodes.get(new_node["id"], new_node),
-                    assistant_msg=assistant_msg_for_transcript,
-                    provider_id=target_provider,
-                    model_id=target_model,
-                    run_id=run_id,
-                    tool_messages=persisted_tool_messages,
-                    rounds=persisted_rounds,
-                    model_route_id=model_route["route_id"],
-                    approval_events=all_approval_events,
-                    plan_participation_only=has_blocking_plan_participation_result(persisted_tool_messages),
-                )
-                if continued_message_id:
-                    self.chat_repository.mark_assistant_answer_continued(
-                        conversation_id,
-                        continued_message_id,
-                    )
-                async with self._lock_for(conversation_id):
-                    latest_with_messages = self.get_conversation(conversation_id)
-                    if latest_with_messages is not None and new_node["id"] in latest_with_messages.nodes:
-                        self._update_branch_usage_for_node(latest_with_messages, new_node["id"])
-                        self.chat_repository.save(latest_with_messages)
-        finally:
-            if new_node["id"] in self._active_controllers:
-                del self._active_controllers[new_node["id"]]
+        self._active_controllers.pop(new_node["id"], None)
 
     async def send_message_stream(
         self,
@@ -1311,6 +1275,7 @@ class ChatManager:
         continuation_messages: Optional[List[Message]] = None,
         suppress_user_message: bool = False,
         append_to_existing_node: bool = False,
+        reserved_node_id: Optional[str] = None,
     ) -> AsyncIterator[StreamChunk]:
         """
         异步流式发送消息
@@ -1355,12 +1320,14 @@ class ChatManager:
         eff_thinking = preload["eff_thinking"]
 
         if slash_result.kind == SlashDispatchKind.SIDE_QUESTION:
-            side_node_id = await self.create_visible_user_anchor_node(
-                conversation_id=conversation_id,
-                content=model_content,
-                parent_node_id=requested_parent_node_id,
-                model_id=target_model,
-            )
+            side_node_id = reserved_node_id
+            if side_node_id is None:
+                side_node_id = await self.create_visible_user_anchor_node(
+                    conversation_id=conversation_id,
+                    content=model_content,
+                    parent_node_id=requested_parent_node_id,
+                    model_id=target_model,
+                )
             side_run_context = self.get_conversation(conversation_id)
             if side_run_context is None:
                 raise ValueError("对话不存在")
@@ -1423,7 +1390,7 @@ class ChatManager:
             )
             return
 
-        # ── 临界区 1（锁内）：重新加载最新快照 + 建节点 + 立即保存 user 消息 ──
+        # ── 临界区 1（锁内）：重新加载最新快照并取得本轮节点 ──
         # 锁内重载确保看到其他并发流刚提交的兄弟节点，add_node 不会丢失 root 引用。
         # 立即落盘是为了让前端的 userMsgLanded 判定能尽快看到真实 user 消息。
         turn_state, error = await self._create_turn_node(
@@ -1435,6 +1402,7 @@ class ChatManager:
             user_msg=user_msg,
             focus_new_node=focus_new_node,
             append_to_existing_node=append_to_existing_node,
+            reserved_node_id=reserved_node_id,
             requested_tool_permission_mode=requested_tool_permission_mode,
             active_plan_permission_mode=active_plan_permission_mode,
             task_context_mode=task_context_mode,
@@ -1906,6 +1874,24 @@ class ChatManager:
 
                 if round_status != "completed":
                     final_content = round_content
+                    if round_status == "stopped" and (
+                        round_content or round_reasoning or round_output_items
+                    ):
+                        yield self._assistant_record_stream_chunk(
+                            message_id=assistant_message_id,
+                            round_index=int(round_record["round_index"]),
+                            content=round_content,
+                            reasoning=round_reasoning,
+                            tool_calls=[],
+                            tool_refs={},
+                            model_state_items=round_output_items,
+                            usage=round_usage_info,
+                            model_route_id=model_route["route_id"],
+                            audience="both",
+                            node_id=new_node["id"],
+                            conversation_id=conversation_id,
+                            run_id=run_id,
+                        )
                     if complete_chunk:
                         complete_chunk["conversation_id"] = conversation_id
                         complete_chunk["run_id"] = run_id
@@ -1920,6 +1906,21 @@ class ChatManager:
                     )
                     if needs_plan_nudge and tools and plan_guard_nudge_count < max_plan_guard_nudges:
                         plan_guard_nudge_count += 1
+                        yield self._assistant_record_stream_chunk(
+                            message_id=f"{assistant_message_id}:round:{round_record['round_index']}",
+                            round_index=int(round_record["round_index"]),
+                            content=round_content,
+                            reasoning=round_reasoning,
+                            tool_calls=[],
+                            tool_refs={},
+                            model_state_items=round_output_items,
+                            usage=round_usage_info,
+                            model_route_id=model_route["route_id"],
+                            audience="model",
+                            node_id=new_node["id"],
+                            conversation_id=conversation_id,
+                            run_id=run_id,
+                        )
                         messages.append({
                             "role": "assistant",
                             "content": round_content,
@@ -1934,6 +1935,22 @@ class ChatManager:
                         continue
                     if needs_plan_nudge:
                         guard_message = self._plan_guard_blocked_message()
+                        if round_content or round_reasoning or round_output_items:
+                            yield self._assistant_record_stream_chunk(
+                                message_id=f"{assistant_message_id}:round:{round_record['round_index']}",
+                                round_index=int(round_record["round_index"]),
+                                content=round_content,
+                                reasoning=round_reasoning,
+                                tool_calls=[],
+                                tool_refs={},
+                                model_state_items=round_output_items,
+                                usage=round_usage_info,
+                                model_route_id=model_route["route_id"],
+                                audience="model",
+                                node_id=new_node["id"],
+                                conversation_id=conversation_id,
+                                run_id=run_id,
+                            )
                         final_content = guard_message
                         persisted_final_content = guard_message
                         total_content = guard_message
@@ -1948,6 +1965,21 @@ class ChatManager:
                             tokens_used=0,
                             event_type="process_content_delta",
                             text=guard_message,
+                        )
+                        yield self._assistant_record_stream_chunk(
+                            message_id=assistant_message_id,
+                            round_index=int(round_record["round_index"]) + 1,
+                            content=guard_message,
+                            reasoning="",
+                            tool_calls=[],
+                            tool_refs={},
+                            model_state_items=[],
+                            usage=None,
+                            model_route_id=model_route["route_id"],
+                            audience="both",
+                            node_id=new_node["id"],
+                            conversation_id=conversation_id,
+                            run_id=run_id,
                         )
                         if complete_chunk:
                             complete_chunk["conversation_id"] = conversation_id
@@ -1965,6 +1997,21 @@ class ChatManager:
                         yield content_chunk
                     final_content = round_content
                     persisted_final_content = round_content
+                    yield self._assistant_record_stream_chunk(
+                        message_id=assistant_message_id,
+                        round_index=int(round_record["round_index"]),
+                        content=round_content,
+                        reasoning=round_reasoning,
+                        tool_calls=[],
+                        tool_refs={},
+                        model_state_items=round_output_items,
+                        usage=round_usage_info,
+                        model_route_id=model_route["route_id"],
+                        audience="both",
+                        node_id=new_node["id"],
+                        conversation_id=conversation_id,
+                        run_id=run_id,
+                    )
                     if complete_chunk:
                         complete_chunk["conversation_id"] = conversation_id
                         complete_chunk["run_id"] = run_id
@@ -1974,6 +2021,8 @@ class ChatManager:
 
                 if not self.tool_manager:
                     logger.warning("Model requested tools but no ToolManager is configured")
+                    generation_status = "error"
+                    error_message = "Tool manager is not configured"
                     for content_chunk in guarded_content_chunks:
                         yield content_chunk
                     final_content = round_content
@@ -2039,18 +2088,6 @@ class ChatManager:
                 for call in round_tool_calls:
                     call["call_index"] = process_order
                     process_order += 1
-                    function = call.get("function") if isinstance(call.get("function"), dict) else {}
-                    if call.get("id"):
-                        self.chat_repository.add_tool_call(
-                            conversation_id,
-                            new_node["id"],
-                            tool_call_id=str(call["id"]),
-                            name=str(function.get("name") or ""),
-                            arguments=function.get("arguments"),
-                            call_index=int(call["call_index"]),
-                            status="running",
-                            run_id=run_id,
-                        )
                 public_tool_calls = [
                     call
                     for call in round_tool_calls
@@ -2062,6 +2099,21 @@ class ChatManager:
                     for call in public_tool_calls
                 }
                 round_record["tool_refs"] = dict(tool_ref_by_call_id)
+                yield self._assistant_record_stream_chunk(
+                    message_id=f"{assistant_message_id}:round:{round_record['round_index']}",
+                    round_index=int(round_record["round_index"]),
+                    content=round_content,
+                    reasoning=round_reasoning,
+                    tool_calls=public_tool_calls,
+                    tool_refs=tool_ref_by_call_id,
+                    model_state_items=round_output_items,
+                    usage=round_usage_info,
+                    model_route_id=model_route["route_id"],
+                    audience="both",
+                    node_id=new_node["id"],
+                    conversation_id=conversation_id,
+                    run_id=run_id,
+                )
                 for tool_event in tool_events:
                     yield self._run_event_stream_chunk(
                         tool_event,
@@ -2069,11 +2121,22 @@ class ChatManager:
                         conversation_id=conversation_id,
                         run_id=run_id,
                     )
-                approval_events: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+                approval_events: asyncio.Queue[
+                    tuple[Dict[str, Any], asyncio.Future[None] | None]
+                ] = asyncio.Queue()
                 round_run_context = dict(tool_run_context)
 
                 async def emit_tool_event(event: Dict[str, Any]):
-                    await approval_events.put(event)
+                    ack = (
+                        asyncio.get_running_loop().create_future()
+                        if event.get("event_type") in {
+                            "tool_approval",
+                            "tool_execution_started",
+                            "tool_result_committed",
+                        }
+                        else None
+                    )
+                    await approval_events.put((event, ack))
                     if (
                         event.get("event_type") == "tool_approval"
                         and event.get("phase") == "requested"
@@ -2086,6 +2149,8 @@ class ChatManager:
                         )
                         if approval_manager is not None:
                             approval_manager.cancel_for_node(new_node["id"])
+                    if ack is not None:
+                        await ack
 
                 async def execute_tool_calls_with_perf():
                     with profiler.span(
@@ -2112,6 +2177,32 @@ class ChatManager:
                     execute_tool_calls_with_perf()
                 )
                 event_get_task = asyncio.create_task(approval_events.get())
+                declared_tool_refs = {
+                    int(ref) for ref in tool_ref_by_call_id.values() if ref is not None
+                }
+                started_tool_refs: set[int] = set()
+                result_tool_refs: set[int] = set()
+                stopping_tool_round = False
+
+                def observe_tool_event(event: Dict[str, Any]) -> Dict[str, Any]:
+                    event_type = str(event.get("event_type") or "")
+                    ref = int(event["ref"]) if event.get("ref") is not None else None
+                    if event_type == "tool_execution_started" and ref is not None:
+                        started_tool_refs.add(ref)
+                    elif event_type == "tool_result_committed" and ref is not None:
+                        if stopping_tool_round and (
+                            ref not in started_tool_refs
+                            or event.get("status") == "cancelled"
+                        ):
+                            event = canonical_user_stop_tool_result(
+                                ref,
+                                started=ref in started_tool_refs,
+                                result_id=str(event["result_id"]),
+                                created_at=float(event["created_at"]),
+                            )
+                        result_tool_refs.add(ref)
+                    return event
+
                 async def wait_controller_stop():
                     while not await controller.is_stopped():
                         await asyncio.sleep(0.05)
@@ -2119,51 +2210,28 @@ class ChatManager:
                 stop_task = asyncio.create_task(wait_controller_stop())
                 try:
                     while True:
+                        wait_tasks = {execute_task, event_get_task}
+                        if not stopping_tool_round:
+                            wait_tasks.add(stop_task)
                         done, _ = await asyncio.wait(
-                            {execute_task, event_get_task, stop_task},
+                            wait_tasks,
                             return_when=asyncio.FIRST_COMPLETED,
                         )
-                        if stop_task in done and stop_task.result():
+                        if (
+                            not stopping_tool_round
+                            and (
+                                (stop_task in done and stop_task.result())
+                                or await controller.is_stopped()
+                            )
+                        ):
+                            stopping_tool_round = True
                             generation_status = "stopped"
                             round_status = "stopped"
-                            await asyncio.sleep(0)
-                            if event_get_task.done():
-                                event = event_get_task.result()
-                                if event.get("event_type") == "tool_approval":
-                                    all_approval_events.append(deepcopy(event))
-                                yield self._run_event_stream_chunk(
-                                    event,
-                                    node_id=new_node["id"],
-                                    conversation_id=conversation_id,
-                                    run_id=run_id,
-                                )
-                            while not approval_events.empty():
-                                event = approval_events.get_nowait()
-                                if event.get("event_type") == "tool_approval":
-                                    all_approval_events.append(deepcopy(event))
-                                yield self._run_event_stream_chunk(
-                                    event,
-                                    node_id=new_node["id"],
-                                    conversation_id=conversation_id,
-                                    run_id=run_id,
-                                )
                             if not execute_task.done():
                                 execute_task.cancel()
-                                with suppress(asyncio.CancelledError):
-                                    await execute_task
-                            pending_terminal_chunks.append(StreamChunk(
-                                status=StreamStatus.STOPPED,
-                                content="",
-                                node_id=new_node["id"],
-                                target_node_id=new_node["id"],
-                                conversation_id=conversation_id,
-                                run_id=run_id,
-                                error=None,
-                                tokens_used=tokens_used,
-                            ))
-                            break
                         if event_get_task in done:
-                            event = event_get_task.result()
+                            event, ack = event_get_task.result()
+                            event = observe_tool_event(event)
                             if event.get("event_type") == "tool_approval":
                                 all_approval_events.append(deepcopy(event))
                             yield self._run_event_stream_chunk(
@@ -2172,29 +2240,41 @@ class ChatManager:
                                 conversation_id=conversation_id,
                                 run_id=run_id,
                             )
+                            if ack is not None and not ack.done():
+                                ack.set_result(None)
                             event_get_task = asyncio.create_task(approval_events.get())
                         if execute_task in done:
-                            if event_get_task.done():
-                                event = event_get_task.result()
-                                if event.get("event_type") == "tool_approval":
-                                    all_approval_events.append(deepcopy(event))
-                                yield self._run_event_stream_chunk(
-                                    event,
+                            await asyncio.sleep(0)
+                            if event_get_task.done() or not approval_events.empty():
+                                continue
+                            if stopping_tool_round:
+                                if not execute_task.cancelled():
+                                    execute_task.exception()
+                                for ref in sorted(declared_tool_refs - result_tool_refs):
+                                    event = canonical_user_stop_tool_result(
+                                        ref,
+                                        started=ref in started_tool_refs,
+                                        result_id=str(uuid.uuid4()),
+                                        created_at=time(),
+                                    )
+                                    result_tool_refs.add(ref)
+                                    yield self._run_event_stream_chunk(
+                                        event,
+                                        node_id=new_node["id"],
+                                        conversation_id=conversation_id,
+                                        run_id=run_id,
+                                    )
+                                pending_terminal_chunks.append(StreamChunk(
+                                    status=StreamStatus.STOPPED,
+                                    content="",
                                     node_id=new_node["id"],
+                                    target_node_id=new_node["id"],
                                     conversation_id=conversation_id,
                                     run_id=run_id,
-                                )
-                                event_get_task = asyncio.create_task(approval_events.get())
-                            while not approval_events.empty():
-                                event = approval_events.get_nowait()
-                                if event.get("event_type") == "tool_approval":
-                                    all_approval_events.append(deepcopy(event))
-                                yield self._run_event_stream_chunk(
-                                    event,
-                                    node_id=new_node["id"],
-                                    conversation_id=conversation_id,
-                                    run_id=run_id,
-                                )
+                                    error=None,
+                                    tokens_used=tokens_used,
+                                ))
+                                break
                             tool_messages = await execute_task
                             next_permission_mode = self._permission_mode_after_plan_tools(
                                 tool_messages,
@@ -2202,14 +2282,6 @@ class ChatManager:
                             )
                             if next_permission_mode != new_node.get("tool_permission_mode"):
                                 new_node["tool_permission_mode"] = next_permission_mode
-                                if self.chat_repository is not None:
-                                    self.chat_repository.ensure_node(
-                                        conversation_id,
-                                        new_node["id"],
-                                        parent_id=new_node.get("parent_id") or "",
-                                        tool_permission_mode=next_permission_mode,
-                                        focus=False,
-                                    )
                                 yield StreamChunk(
                                     status=StreamStatus.CONTENT,
                                     content=None,
@@ -2255,6 +2327,21 @@ class ChatManager:
                 if has_blocking_plan_participation_result(tool_messages):
                     final_content = ""
                     persisted_final_content = ""
+                    yield self._assistant_record_stream_chunk(
+                        message_id=assistant_message_id,
+                        round_index=model_round_index,
+                        content="计划等待审批。",
+                        reasoning="",
+                        tool_calls=[],
+                        tool_refs={},
+                        model_state_items=[],
+                        usage=None,
+                        model_route_id=model_route["route_id"],
+                        audience="internal",
+                        node_id=new_node["id"],
+                        conversation_id=conversation_id,
+                        run_id=run_id,
+                    )
                     if complete_chunk:
                         complete_chunk["conversation_id"] = conversation_id
                         complete_chunk["run_id"] = run_id
@@ -2940,6 +3027,7 @@ class ChatManager:
         target_model: str,
         target_provider: str,
         context_window: Optional[int],
+        created_by_run_id: Optional[str],
     ) -> Dict[str, Any]:
         if not context_window:
             return {"was_compacted": False}
@@ -2968,6 +3056,7 @@ class ChatManager:
             trigger="auto",
             parent_node_id=parent_node_id,
             focus_new_node=False,
+            created_by_run_id=created_by_run_id,
         )
         return {
             "was_compacted": True,
@@ -2987,6 +3076,117 @@ class ChatManager:
         messages_to_keep: int = 1,
         parent_node_id: Optional[str] = None,
         focus_new_node: bool = True,
+        created_by_run_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if self.run_manager is None:
+            raise RuntimeError("run manager is not configured")
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError("对话不存在")
+        anchor_node_id = parent_node_id or conversation.current_node_id
+        if not anchor_node_id or anchor_node_id not in conversation.nodes:
+            raise ValueError("父节点不存在")
+        target_model, target_provider = self._resolve_model_for_conversation(
+            conversation,
+            model_id=model_id,
+            provider_id=provider_id,
+        )
+        if not target_model:
+            raise ValueError("未指定模型ID")
+        if not target_provider:
+            raise ValueError(f"无法找到模型 {target_model} 对应的提供商")
+        compact_node_id = str(uuid.uuid4())
+        run = await self.run_manager.create_run(
+            conversation_id=conversation_id,
+            kind=RunKind.DIRECT_RESPONSE,
+            anchor_node_id=anchor_node_id,
+            target_node_id=compact_node_id,
+            create_target_node=True,
+            focus_target_node=focus_new_node,
+            created_by_run_id=created_by_run_id,
+            summary="压缩对话上下文",
+            metadata={
+                "provider_id": target_provider,
+                "model_id": target_model,
+                "permission_mode": "default",
+                "task_context_mode": "attached",
+            },
+            initial_records=[canonical_run_record("message_committed", {
+                "message_id": str(uuid.uuid4()),
+                "role": "user",
+                "content": self.run_manager.stored_text(
+                    custom_instructions or "压缩当前对话上下文"
+                ),
+                "audience": "internal",
+                "created_at": time(),
+            })],
+        )
+        try:
+            result = await self._compact_conversation_impl(
+                conversation_id,
+                custom_instructions=custom_instructions,
+                model_id=target_model,
+                provider_id=target_provider,
+                trigger=trigger,
+                suppress_follow_up_questions=suppress_follow_up_questions,
+                messages_to_keep=messages_to_keep,
+                parent_node_id=anchor_node_id,
+                reserved_node_id=compact_node_id,
+            )
+            boundary_id = str(result.pop("boundary_message_id"))
+            summary_id = str(result.pop("summary_message_id"))
+            summary = str(result.pop("summary"))
+            compact_data = dict(result.pop("compact_data"))
+            await self.run_manager.append_events(run.run_id, [
+                canonical_run_event("message_committed", {
+                    "message_id": boundary_id,
+                    "role": "system",
+                    "content": self.run_manager.stored_text("Conversation compacted"),
+                    "audience": "internal",
+                    "created_at": time(),
+                    "subtype": "compact_boundary",
+                    "data": compact_data,
+                }),
+                canonical_run_event("message_committed", {
+                    "message_id": summary_id,
+                    "role": "user",
+                    "content": self.run_manager.stored_text(summary),
+                    "audience": "both",
+                    "created_at": time(),
+                    "subtype": "compact_summary",
+                    "data": {"boundary_message_id": boundary_id},
+                }),
+                canonical_run_event("message_committed", {
+                    "message_id": f"{run.run_id}:assistant",
+                    "role": "assistant",
+                    "content": self.run_manager.stored_text("上下文压缩已完成。"),
+                    "audience": "internal",
+                    "created_at": time(),
+                    "round_index": 0,
+                }),
+            ])
+            await self.run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
+            return result
+        except BaseException as exc:
+            status = RunStatus.CANCELLED if isinstance(exc, asyncio.CancelledError) else RunStatus.FAILED
+            await self.run_manager.finish_run(
+                run.run_id,
+                status,
+                None if status == RunStatus.CANCELLED else str(exc) or exc.__class__.__name__,
+            )
+            raise
+
+    async def _compact_conversation_impl(
+        self,
+        conversation_id: str,
+        custom_instructions: Optional[str] = None,
+        model_id: Optional[str] = None,
+        provider_id: Optional[str] = None,
+        trigger: str = "manual",
+        suppress_follow_up_questions: bool = True,
+        messages_to_keep: int = 1,
+        parent_node_id: Optional[str] = None,
+        reserved_node_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """手动执行 Claude Code 风格上下文压缩，并把结果追加为当前分支节点。"""
         conversation = self.get_conversation(conversation_id)
@@ -3063,11 +3263,11 @@ class ChatManager:
                 (latest.nodes.get(parent_id or "") or {}).get("task_context_mode")
                 or TaskContextMode.ATTACHED.value
             )
-            compact_node = NodeManager.create_compact_node(
-                parent_id=parent_id,
-                model_id=target_model,
-                task_context_mode=parent_task_context_mode,
-            )
+            if reserved_node_id is None or reserved_node_id not in latest.nodes:
+                raise ValueError("预留压缩节点不存在")
+            compact_node = latest.nodes[reserved_node_id]
+            compact_node["model_id"] = target_model
+            compact_node["task_context_mode"] = parent_task_context_mode
             compact_metadata: Dict[str, Any] = {
                 "trigger": "auto" if trigger == "auto" else "manual",
                 "pre_tokens": int(pre_tokens or 0),
@@ -3083,7 +3283,6 @@ class ChatManager:
                 branch_usage=estimated_usage(0),
                 active_context_usage=estimated_usage(0),
             )
-            latest.add_node(compact_node, parent_id=parent_id, focus=focus_new_node)
             latest.metadata["updated_at"] = max(
                 int(latest.metadata.get("updated_at") or 0),
                 int(time()),
@@ -3097,27 +3296,6 @@ class ChatManager:
                     model_id=target_model,
                     focus_node_id=latest.current_node_id,
                 )
-                self.chat_repository.add_message(
-                    conversation_id,
-                    compact_node["id"],
-                    role=Role.SYSTEM.value,
-                    content="Conversation compacted",
-                    subtype="compact_boundary",
-                    hidden=True,
-                    metadata=compact_metadata,
-                    message_id=boundary_message_id,
-                )
-                self.chat_repository.add_message(
-                    conversation_id,
-                    compact_node["id"],
-                    role=Role.ASSISTANT.value,
-                    content=str(summary or ""),
-                    subtype="compact_summary",
-                    hidden=True,
-                    transcript_only=True,
-                    metadata=compact_metadata,
-                    message_id=summary_message_id,
-                )
 
         return {
             "conversation_id": conversation_id,
@@ -3125,9 +3303,116 @@ class ChatManager:
             "pre_tokens": pre_tokens,
             "tokens_used": tokens_used,
             "trigger": compact_metadata["trigger"],
+            "boundary_message_id": boundary_message_id,
+            "summary_message_id": summary_message_id,
+            "summary": str(summary or ""),
+            "compact_data": compact_metadata,
         }
 
     async def prune_summary(
+        self,
+        conversation_id: str,
+        parent_node_id: str,
+        custom_instructions: Optional[str] = None,
+        model_id: Optional[str] = None,
+        provider_id: Optional[str] = None,
+        *,
+        persist_records: bool = True,
+    ) -> Dict[str, Any]:
+        if not persist_records:
+            return await self._prune_summary_impl(
+                conversation_id,
+                parent_node_id,
+                custom_instructions=custom_instructions,
+                model_id=model_id,
+                provider_id=provider_id,
+            )
+        if self.run_manager is None:
+            raise RuntimeError("run manager is not configured")
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError("对话不存在")
+        if not parent_node_id or parent_node_id not in conversation.nodes:
+            raise ValueError("父节点不存在")
+        target_model, target_provider = self._resolve_model_for_conversation(
+            conversation,
+            model_id=model_id,
+            provider_id=provider_id,
+        )
+        if not target_model:
+            raise ValueError("未指定模型ID")
+        if not target_provider:
+            raise ValueError(f"无法找到模型 {target_model} 对应的提供商")
+        run = await self.run_manager.create_run(
+            conversation_id=conversation_id,
+            kind=RunKind.DIRECT_RESPONSE,
+            anchor_node_id=parent_node_id,
+            target_node_id=parent_node_id,
+            summary="生成剪枝摘要",
+            metadata={
+                "provider_id": target_provider,
+                "model_id": target_model,
+                "permission_mode": "default",
+                "task_context_mode": "attached",
+            },
+            initial_records=[canonical_run_record("message_committed", {
+                "message_id": str(uuid.uuid4()),
+                "role": "user",
+                "content": self.run_manager.stored_text(
+                    custom_instructions or "总结该节点的子分支"
+                ),
+                "audience": "internal",
+                "created_at": time(),
+            })],
+        )
+        try:
+            result = await self._prune_summary_impl(
+                conversation_id,
+                parent_node_id,
+                custom_instructions=custom_instructions,
+                model_id=target_model,
+                provider_id=target_provider,
+            )
+            data = {
+                "covered_node_ids": result.get("covered_node_ids") or [],
+                "covered_direct_child_ids": result.get("covered_direct_child_ids") or [],
+                "compact_node_ids": result.get("compact_node_ids") or [],
+                "truncated_node_ids": result.get("truncated_node_ids") or [],
+                "coverage_notes": result.get("coverage_notes") or [],
+            }
+            if custom_instructions:
+                data["user_instructions"] = custom_instructions
+            await self.run_manager.append_events(run.run_id, [
+                canonical_run_event("message_committed", {
+                    "message_id": str(result["summary_id"]),
+                    "role": "user",
+                    "content": self.run_manager.stored_text(str(result.get("summary") or "")),
+                    "audience": "both",
+                    "created_at": time(),
+                    "subtype": "prune_summary",
+                    "data": data,
+                }),
+                canonical_run_event("message_committed", {
+                    "message_id": f"{run.run_id}:assistant",
+                    "role": "assistant",
+                    "content": self.run_manager.stored_text("剪枝摘要已生成。"),
+                    "audience": "internal",
+                    "created_at": time(),
+                    "round_index": 0,
+                }),
+            ])
+            await self.run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
+            return result
+        except BaseException as exc:
+            status = RunStatus.CANCELLED if isinstance(exc, asyncio.CancelledError) else RunStatus.FAILED
+            await self.run_manager.finish_run(
+                run.run_id,
+                status,
+                None if status == RunStatus.CANCELLED else str(exc) or exc.__class__.__name__,
+            )
+            raise
+
+    async def _prune_summary_impl(
         self,
         conversation_id: str,
         parent_node_id: str,
@@ -3180,23 +3465,6 @@ class ChatManager:
                 int(time()),
             )
             self.chat_repository.save(latest)
-            if self.chat_repository is not None:
-                metadata = {
-                    key: value
-                    for key, value in summary_record.items()
-                    if key not in {"id", "summary", "type", "status", "created_at"}
-                }
-                self.chat_repository.add_message(
-                    conversation_id,
-                    parent_node_id,
-                    role=Role.SYSTEM.value,
-                    content=str(summary_record.get("summary") or ""),
-                    subtype="prune_summary",
-                    hidden=True,
-                    transcript_only=True,
-                    metadata=metadata,
-                    message_id=str(summary_record["id"]),
-                )
 
         preview = str(summary_record.get("summary") or "").strip()
         if len(preview) > 800:
@@ -3416,7 +3684,7 @@ class ChatManager:
                     continue
                 if subtype == "prune_summary":
                     continue
-                if message.get("is_hidden_from_transcript") and not message.get("is_visible_in_transcript_only"):
+                if str(message.get("audience") or "") not in {"both", "model"}:
                     continue
                 if role == Role.USER.value:
                     append_message(message)
@@ -3524,7 +3792,8 @@ class ChatManager:
             for key, value in event.items()
             if key != "event_type"
         }
-        canonical_run_event(event_type, payload)
+        if event_type != "tool_result_committed":
+            canonical_run_event(event_type, payload)
         return StreamChunk(
             status=StreamStatus.CONTENT,
             content=None,
@@ -3534,6 +3803,83 @@ class ChatManager:
             error=None,
             tokens_used=0,
             event_type=event_type,
+            payload=payload,
+        )
+
+    def _assistant_record_stream_chunk(
+        self,
+        *,
+        message_id: str,
+        round_index: int,
+        content: str,
+        reasoning: str,
+        tool_calls: List[Dict[str, Any]],
+        tool_refs: Mapping[str, int],
+        model_state_items: List[Dict[str, Any]],
+        usage: Optional[Dict[str, Any]],
+        model_route_id: str,
+        audience: str,
+        node_id: str,
+        conversation_id: str,
+        run_id: Optional[str],
+    ) -> StreamChunk:
+        calls: list[dict[str, Any]] = []
+        for call in tool_calls:
+            function = call.get("function") or {}
+            call_id = str(call.get("id") or "")
+            arguments = function.get("arguments")
+            if isinstance(arguments, Mapping):
+                arguments = json.dumps(
+                    arguments,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            calls.append({
+                "ref": int(tool_refs[call_id]),
+                "tool_call_id": call_id,
+                "name": str(function.get("name") or ""),
+                "arguments": str(arguments or "{}"),
+            })
+        states = [
+            {
+                "kind": str(item.get("kind") or item.get("type") or "provider_state"),
+                "payload": deepcopy(
+                    item.get("native_payload")
+                    if item.get("native_payload") is not None
+                    else item.get("payload")
+                    if item.get("payload") is not None
+                    else item
+                ),
+            }
+            for item in model_state_items
+        ]
+        payload: dict[str, Any] = {
+            "message_id": message_id,
+            "role": "assistant",
+            "content": content,
+            "audience": audience,
+            "created_at": time(),
+            "round_index": round_index,
+            "model_route_id": model_route_id,
+        }
+        if reasoning:
+            payload["reasoning"] = reasoning
+        if calls:
+            payload["tool_calls"] = calls
+        if states:
+            payload["model_state_items"] = states
+        if usage:
+            payload["usage"] = dict(usage)
+        return StreamChunk(
+            status=StreamStatus.CONTENT,
+            content=None,
+            node_id=node_id,
+            target_node_id=node_id,
+            conversation_id=conversation_id,
+            run_id=run_id,
+            error=None,
+            tokens_used=0,
+            event_type="message_committed",
             payload=payload,
         )
 
@@ -3549,28 +3895,16 @@ class ChatManager:
     ) -> Message:
         result = str(message.get("content") or "")
         raw_result = result
-        tool_result_id = None
-        if conversation_id:
-            run_kind = str((run_context or {}).get("run_kind") or "")
-            run_id = str((run_context or {}).get("run_id") or "") or None
-            persistence_node_id = None if run_kind == "subagent" else node_id
-            persisted = persist_model_visible_tool_result(
-                self.chat_repository,
-                raw_result=result,
-                name=name,
-                conversation_id=conversation_id,
-                node_id=persistence_node_id,
-                tool_call_id=tool_call_id,
-                run_id=run_id,
-            )
-            result = str(persisted["content"] or "")
-            tool_result_id = persisted.get("tool_result_id")
+        tool_result_id = str(uuid.uuid4())
+        result = format_persisted_tool_result(
+            raw_result=raw_result,
+            tool_result_id=tool_result_id,
+        )
         out = Message(dict(message))
         out["content"] = result
         out["raw_content"] = raw_result
         out["model_visible_content"] = result
-        if tool_result_id:
-            out["tool_result_id"] = tool_result_id
+        out["tool_result_id"] = tool_result_id
         out["name"] = out.get("name") or name
         out["tool_call_id"] = out.get("tool_call_id") or tool_call_id
         out["node_id"] = node_id
@@ -3696,19 +4030,6 @@ class ChatManager:
             call_run_context["persistence"] = chat_repository.persistence
         run_kind = str(call_run_context.get("run_kind") or "")
         run_id = str(call_run_context.get("run_id") or "") or None
-        if conversation_id and chat_repository is not None and run_kind == "subagent":
-            provider_call_id = str(tool_call.get("id") or "")
-            if provider_call_id:
-                chat_repository.add_tool_call(
-                    conversation_id,
-                    None,
-                    tool_call_id=provider_call_id,
-                    name=name,
-                    arguments=fn.get("arguments"),
-                    call_index=int(tool_call.get("call_index") or 0),
-                    status="running",
-                    run_id=run_id,
-                )
         loop = asyncio.get_running_loop()
         pending_observation_futures: list[Any] = []
         last_progress_event: Dict[str, Any] | None = None
@@ -3767,12 +4088,6 @@ class ChatManager:
         call_run_context["tool_event_sink"] = schedule_tool_observation
 
         if emit_event is not None and tool_ref is not None and not is_housekeeping_tool(name):
-            started_event = emit_event(canonical_run_event(
-                "tool_execution_started",
-                {"ref": tool_ref},
-            ))
-            if isawaitable(started_event):
-                await started_event
             agent_action = str(arguments.get("action") or "") if name == "agent" else ""
             if name == "wait_agent" or agent_action == "wait":
                 child_run_ids = [
@@ -3826,6 +4141,17 @@ class ChatManager:
                 if not self.tool_manager:
                     raw_result = json.dumps({"error": "Tool manager is not configured"}, ensure_ascii=False)
                 else:
+                    if (
+                        emit_event is not None
+                        and tool_ref is not None
+                        and not is_housekeeping_tool(name)
+                    ):
+                        started_event = emit_event(canonical_run_event(
+                            "tool_execution_started",
+                            {"ref": tool_ref, "started_at": time()},
+                        ))
+                        if isawaitable(started_event):
+                            await started_event
                     raw_result = await self.tool_manager.execute_tool(
                         name,
                         arguments,
@@ -3852,11 +4178,13 @@ class ChatManager:
         except asyncio.CancelledError:
             await flush_tool_observations()
             if emit_event is not None and tool_ref is not None and not is_housekeeping_tool(name):
-                cancelled_event = emit_event(canonical_run_event("tool_result", {
+                cancelled_event = emit_event({"event_type": "tool_result_committed", **{
                     "ref": tool_ref,
+                    "result_id": str(uuid.uuid4()),
                     "status": "cancelled",
                     "output": "",
-                }))
+                    "created_at": time(),
+                }})
                 if isawaitable(cancelled_event):
                     await cancelled_event
             raise
@@ -3869,12 +4197,14 @@ class ChatManager:
             })
             await flush_tool_observations()
             if emit_event is not None and tool_ref is not None and not is_housekeeping_tool(name):
-                failed_event = emit_event(canonical_run_event("tool_result", {
+                failed_event = emit_event({"event_type": "tool_result_committed", **{
                     "ref": tool_ref,
+                    "result_id": str(uuid.uuid4()),
                     "status": "failed",
                     "output": "",
                     "error": str(exc) or exc.__class__.__name__,
-                }))
+                    "created_at": time(),
+                }})
                 if isawaitable(failed_event):
                     await failed_event
             raise
@@ -3893,20 +4223,30 @@ class ChatManager:
             error = parsed_result.get("error") if isinstance(parsed_result, dict) else None
             result_payload: Dict[str, Any] = {
                 "ref": tool_ref,
+                "result_id": str(model_message.get("tool_result_id") or uuid.uuid4()),
                 "status": "failed" if error else "completed",
                 "output": output,
+                "created_at": time(),
             }
             if raw_output != output:
                 result_payload["raw_output"] = raw_output
-            if model_message.get("tool_result_id"):
-                result_payload["result_id"] = str(model_message["tool_result_id"])
+            diff_before = (
+                parsed_result.get("diff_before")
+                if isinstance(parsed_result, dict)
+                else None
+            )
+            if isinstance(diff_before, dict) and diff_before:
+                result_payload["artifact_outputs"] = [
+                    json.dumps(diff_before, ensure_ascii=False, separators=(",", ":"))
+                ]
+                result_payload["data"] = {"diff_artifact_index": 0}
             if error:
                 result_payload["error"] = (
                     str(error.get("message") or error.get("type") or error)
                     if isinstance(error, dict)
                     else str(error)
                 )
-            completed_event = emit_event(canonical_run_event("tool_result", result_payload))
+            completed_event = emit_event({"event_type": "tool_result_committed", **result_payload})
             if isawaitable(completed_event):
                 await completed_event
         return model_message

@@ -2,7 +2,7 @@
 import uuid
 from time import time
 from typing import List, Optional, Dict, Any
-from ..config.types import ConversationTreeNode, ConversationMetadata, Message, ModelProvider, SCHEMA_VERSION
+from ..config.types import ConversationTreeNode, ConversationMetadata, ModelProvider, SCHEMA_VERSION
 from ..model.usage import estimated_usage, usage_total
 from ..utils.logger import setup_logger
 
@@ -125,10 +125,6 @@ class Conversation:
     def get_current_node_chain(self) -> List[ConversationTreeNode]:
         """获取当前分支的节点链"""
         return self.get_node_chain(self.current_node_id)
-    
-    def get_message_chain_from_node(self, node_id: Optional[str] = None) -> List[Message]:
-        """旧 JSON 消息链已删除；调用方必须读取 canonical SQLite messages。"""
-        return []
     
     def get_node_tree(self, node_id: Optional[str] = None, level: int = 0) -> List[Dict[str, Any]]:
         """获取节点树形结构用于显示"""

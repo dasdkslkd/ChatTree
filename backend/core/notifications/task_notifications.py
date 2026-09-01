@@ -7,7 +7,8 @@ from typing import Any
 
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.run_repository import SQLiteRunRepository
-from backend.core.runs.timeline import terminal_run_result
+from backend.core.runs.projector import terminal_result
+from backend.core.persistence.blob_store import BlobStore
 
 
 TASK_NOTIFICATION_DELIVERY_RUN_KINDS = {"subagent", "workflow", "workflow_step"}
@@ -113,13 +114,8 @@ class TaskNotificationService:
                 """
                 SELECT
                   task_notifications.*,
-                  runs.anchor_node_id,
-                  runs.target_node_id,
-                  COALESCE(NULLIF(task_notifications.source_run_kind, ''), runs.kind, '') AS resolved_source_run_kind
+                  task_notifications.source_run_kind AS resolved_source_run_kind
                 FROM task_notifications
-                LEFT JOIN runs
-                  ON runs.conversation_id = task_notifications.conversation_id
-                 AND runs.id = task_notifications.source_run_id
                 WHERE task_notifications.conversation_id = ?
                 ORDER BY task_notifications.created_at, task_notifications.id
                 """,
@@ -133,13 +129,8 @@ class TaskNotificationService:
                 """
                 SELECT
                   task_notifications.*,
-                  runs.anchor_node_id,
-                  runs.target_node_id,
-                  COALESCE(NULLIF(task_notifications.source_run_kind, ''), runs.kind, '') AS resolved_source_run_kind
+                  task_notifications.source_run_kind AS resolved_source_run_kind
                 FROM task_notifications
-                LEFT JOIN runs
-                  ON runs.conversation_id = task_notifications.conversation_id
-                 AND runs.id = task_notifications.source_run_id
                 WHERE task_notifications.conversation_id = ? AND task_notifications.id = ?
                 """,
                 (conversation_id, notification_id),
@@ -278,10 +269,12 @@ class TaskNotificationService:
     def _terminal_payload(self, run_id: str) -> dict[str, Any]:
         repository = SQLiteRunRepository(self.persistence)
         run = repository.get_run(run_id)
-        snapshot = repository.get_timeline_snapshot(run_id)
-        if not isinstance(run, dict) or not isinstance(snapshot, dict):
+        if not isinstance(run, dict) or run.get("committed_at") is None:
             return {}
-        return terminal_run_result(run, snapshot)
+        return terminal_result(
+            repository.read_records(run_id, 0),
+            BlobStore(self.persistence),
+        )
 
     @staticmethod
     def _notification_content(payload: dict[str, Any]) -> str:

@@ -98,14 +98,16 @@ class ActiveTaskService:
     async def get_active_task(self, conversation_id: str) -> Optional[ActiveTask]:
         if self.repository is not None:
             row = self.repository.get_active_task(conversation_id)
-            return self._from_row(row) if row is not None else None
+            task = self._from_row(row) if row is not None else None
+            return self._with_current_run_state(task)
         async with self._lock:
             return self._with_current_run_state(self._tasks.get(conversation_id))
 
     def get_active_task_snapshot(self, conversation_id: str) -> Optional[ActiveTask]:
         if self.repository is not None:
             row = self.repository.get_active_task(conversation_id)
-            return self._from_row(row) if row is not None else None
+            task = self._from_row(row) if row is not None else None
+            return self._with_current_run_state(task)
         return self._with_current_run_state(self._tasks.get(conversation_id))
 
     async def set_step_result(
