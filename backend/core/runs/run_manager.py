@@ -630,6 +630,7 @@ class RunManager:
             self._subscribers.setdefault(run_id, set()).add(signal)
         try:
             while True:
+                signal.clear()
                 events = self.read_events(run_id, cursor)
                 for event in events:
                     cursor = int(event["stream_revision"]) + 1
@@ -641,7 +642,6 @@ class RunManager:
                     if self.read_events(run_id, cursor):
                         continue
                     return
-                signal.clear()
                 await signal.wait()
         finally:
             async with self._lock:

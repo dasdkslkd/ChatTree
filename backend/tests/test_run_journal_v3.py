@@ -234,6 +234,52 @@ async def _terminal_cache_waits_for_existing_subscriber_then_uses_sql_projection
     ] == "run_finished"
 
 
+def test_subscribe_delivers_event_appended_while_previous_event_is_yielded(tmp_path):
+    asyncio.run(_subscribe_delivers_event_appended_while_previous_event_is_yielded(tmp_path))
+
+
+async def _subscribe_delivers_event_appended_while_previous_event_is_yielded(tmp_path):
+    _persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = await _active_tool_run(manager, conversation_id, node_id)
+    subscription = manager.subscribe(run.run_id)
+    records = [
+        canonical_run_record("tool_approval", {
+            "ref": 0,
+            "phase": "requested",
+            "approval_id": "approval-live",
+            "risk_level": "high",
+            "reason": "写入标记",
+            "suggested_actions": ["批准一次"],
+            "created_at": 2.0,
+        }),
+        canonical_run_record("tool_approval", {
+            "ref": 0,
+            "phase": "resolved",
+            "approval_id": "approval-live",
+            "decision": "approved",
+            "scope": "once",
+            "resolved_at": 3.0,
+        }),
+        canonical_run_record(
+            "tool_execution_started", {"ref": 0, "started_at": 4.0}
+        ),
+    ]
+    expected = [
+        ("tool_approval", "requested"),
+        ("tool_approval", "resolved"),
+        ("tool_execution_started", None),
+    ]
+
+    try:
+        assert (await anext(subscription))["event_type"] == "message_committed"
+        for record, state in zip(records, expected):
+            await manager.append_event(run.run_id, record)
+            event = await asyncio.wait_for(anext(subscription), timeout=1)
+            assert (event["event_type"], event.get("phase")) == state
+    finally:
+        await subscription.aclose()
+
+
 def test_tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
     asyncio.run(_tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path))
 
