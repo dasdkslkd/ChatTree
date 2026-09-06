@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 import httpx
 
+from backend.core.persistence.schema import CURRENT_SCHEMA_VERSION
 from backend.core.server import ServerHomeLock
 
 
@@ -360,7 +361,7 @@ def test_real_process_protocol_idempotency_restart_and_stop(tmp_path: Path) -> N
             patches: list[dict[str, Any]] = []
             with client.stream(
                 "GET",
-                f"/p/local/api/v1/runs/{first_run['run_id']}/events?from_event=0",
+                f"/p/local/api/v1/runs/{first_run['run_id']}/events?from_revision=0",
                 headers=lease_headers_1,
             ) as events:
                 events.raise_for_status()
@@ -510,7 +511,7 @@ def test_real_process_protocol_idempotency_restart_and_stop(tmp_path: Path) -> N
         assert not list((client_home / "logs").glob("*.spawn.pid"))
 
         with closing(sqlite3.connect(server_home / "chattree.sqlite")) as connection:
-            assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert connection.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
             assert connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:

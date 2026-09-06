@@ -714,12 +714,13 @@ async def get_conversation_tree(
                     if message.get("role") == "user"
                     and not message.get("is_hidden_from_transcript")
                     and not message.get("is_visible_in_transcript_only")
-                    and message.get("subtype") not in {"compact_summary", "prune_summary"}
+                    and message.get("subtype") != "prune_summary"
                 ),
                 {},
             )
             user_subtype = user_message.get("subtype") or None
-            user_content = str(user_message.get("content") or "")
+            # 压缩类型用于树标签，摘要不能作为重试或编辑分叉的用户输入。
+            user_content = "" if user_subtype == "compact_summary" else str(user_message.get("content") or "")
             assistant_message = next(
                 (
                     message for message in reversed(node_messages)

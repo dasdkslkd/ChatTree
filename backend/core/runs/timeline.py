@@ -67,6 +67,7 @@ class RunTimelineReducer:
         self.workflow_phases: list[dict[str, Any]] = []
         self.workflow_logs: list[dict[str, Any]] = []
         self.run_result: dict[str, Any] | None = None
+        self.prune_summary: dict[str, Any] | None = None
         self.result_overrides_by_call_id: dict[str, dict[str, Any]] = {}
         self.result_call_ids_seen: set[str] = set()
         self.blobs = blobs
@@ -162,6 +163,7 @@ class RunTimelineReducer:
             "workflow_phases": deepcopy(self.workflow_phases),
             "workflow_logs": deepcopy(self.workflow_logs),
             "run_result": deepcopy(self.run_result),
+            "prune_summary": deepcopy(self.prune_summary),
         }
 
     def export(self, revision: int) -> dict[str, Any]:
@@ -207,12 +209,22 @@ class RunTimelineReducer:
         reducer.workflow_phases = deepcopy(state.get("workflow_phases") or [])
         reducer.workflow_logs = deepcopy(state.get("workflow_logs") or [])
         reducer.run_result = deepcopy(state.get("run_result"))
+        reducer.prune_summary = deepcopy(state.get("prune_summary"))
         reducer.result_overrides_by_call_id = deepcopy(state.get("result_overrides_by_call_id") or {})
         reducer.result_call_ids_seen = set(snapshot.get("result_call_ids_seen") or [])
         return reducer
 
     def _apply_message(self, payload: Mapping[str, Any]) -> None:
-        if payload["role"] != "assistant":
+        if payload.get("subtype") == "prune_summary":
+            self.prune_summary = {
+                "id": payload["message_id"],
+                "node_id": self.node_id,
+                "content": self._text(payload["content"]),
+                "created_at": payload["created_at"],
+                "metadata": {"run_id": self.run_id, **deepcopy(payload["data"])},
+            }
+            return
+        if payload["role"] != "assistant" or self.prune_summary is not None:
             return
         has_streamed_text = self._active_block_type is not None
         self.assistant_message_id = str(payload["message_id"])

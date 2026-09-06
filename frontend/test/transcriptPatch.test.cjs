@@ -109,7 +109,7 @@ function testPlanStateRefreshPathIsGone() {
   assert.match(mainPage, /shouldPatchRunIntoMainConversation\(sourceRun\)/);
   assert.match(mainPage, /operation\.item\.parent_node_id === visible\.tipNodeId/);
   assert.match(mainPage, /if \(!targetLandedFromVisibleNode\) return/);
-  assert.match(mainPage, /transcriptState\.nodeId !== selectedBranchTipId[\s\S]{0,80}return new Set<string>\(\)/);
+  assert.match(mainPage, /getBranchNodeIds\(treeData\?\.nodes \?\? \[\], selectedBranchTipId\)/);
   assert.match(mainPage, /setCurrentNodeIdLocal\(patch\.node_id\)/);
   assert.match(mainPage, /loadTranscriptSnapshot\(patch\.conversation_id, patch\.node_id\)/);
   assert.match(
@@ -139,7 +139,7 @@ function testEqualIndexUpsertsKeepOperationOrder() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
-    items: [{ id: 'message:root', type: 'user_message', content: 'root' }],
+    items: [{ id: 'message:root', type: 'user_message', node_id: 'node-1', content: 'root' }],
   });
 
   const result = applyTranscriptPatch(state, {
@@ -148,8 +148,8 @@ function testEqualIndexUpsertsKeepOperationOrder() {
     node_id: 'node-1',
     revision: 2,
     operations: [
-      { op: 'upsert', item: { id: 'message:continue', type: 'user_message', content: 'continue' }, index: 1 },
-      { op: 'upsert', item: { id: 'process:node-1:0', type: 'assistant_process', blocks: [] }, index: 1 },
+      { op: 'upsert', item: { id: 'message:continue', type: 'user_message', node_id: 'node-1', content: 'continue' }, index: 1 },
+      { op: 'upsert', item: { id: 'process:node-1:0', type: 'assistant_process', node_id: 'node-1', blocks: [] }, index: 1 },
     ],
   });
 
@@ -160,10 +160,79 @@ function testEqualIndexUpsertsKeepOperationOrder() {
   );
 }
 
+function testReparentedNodeNeedsAncestorSnapshot() {
+  const state = stateFromTranscriptSnapshot({
+    conversation_id: 'conv-1',
+    node_id: 'node-new',
+    revision: 1,
+    items: [{ id: 'user', type: 'user_message', node_id: 'node-new', parent_node_id: 'node-old', content: '继续' }],
+  });
+  const result = applyTranscriptPatch(state, {
+    type: 'transcript_patch',
+    conversation_id: 'conv-1',
+    node_id: 'node-new',
+    revision: 2,
+    operations: [{
+      op: 'upsert', index: 2,
+      item: { ...state.items[0], parent_node_id: 'node-compact' },
+    }],
+  });
+  assert.equal(result.status, 'snapshot_needed', '重挂节点的增量不包含新增的压缩祖先，必须校准完整分支');
+  assert.equal(result.state, state);
+}
+
+function testAncestorPatchKeepsIndependentRevisionAndDescendantItems() {
+  const state = stateFromTranscriptSnapshot({
+    conversation_id: 'conv-1', node_id: 'leaf', revision: 50,
+    items: [{ id: 'answer', type: 'assistant_answer', node_id: 'leaf', content: '保留输出' }],
+  });
+  const patch = {
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'root', revision: 3,
+    operations: [{ op: 'upsert', index: 0, item: { id: 'summary', type: 'prune_summary', node_id: 'root' } }],
+  };
+  const branch = new Set(['leaf', 'root']);
+  const first = applyTranscriptPatch(state, patch, branch);
+  assert.equal(first.status, 'applied');
+  assert.equal(first.state.revision, 50);
+  assert.equal(first.state.nodeRevisions.root, 3);
+  assert.deepEqual(first.state.items.map((item) => item.id), ['summary', 'answer']);
+  assert.equal(applyTranscriptPatch(first.state, patch, branch).status, 'ignored');
+  assert.equal(applyTranscriptPatch(first.state, { ...patch, revision: 5 }, branch).status, 'snapshot_needed');
+  assert.equal(applyTranscriptPatch(first.state, { ...patch, node_id: 'sibling' }, branch).status, 'snapshot_needed');
+}
+
+function testAncestorSummaryAndLeafStreamCanUpdateIndependently() {
+  const ancestor = { id: 'parent-answer', type: 'assistant_answer', node_id: 'parent', content: '原回答' };
+  const question = { id: 'question', type: 'user_message', node_id: 'leaf', content: '当前问题' };
+  const answer = { id: 'answer', type: 'assistant_process', node_id: 'leaf', blocks: [] };
+  const branch = new Set(['leaf', 'empty', 'parent']);
+  let state = stateFromTranscriptSnapshot({
+    conversation_id: 'conv-1', node_id: 'leaf', revision: 10, items: [ancestor, question, answer],
+  });
+  const summary = { id: 'summary', type: 'prune_summary', node_id: 'empty', content: '祖先摘要' };
+  state = applyTranscriptPatch(state, {
+    conversation_id: 'conv-1', node_id: 'empty', revision: 1,
+    operations: [{ op: 'upsert', item: summary, index: 0 }],
+  }, branch).state;
+  assert.deepEqual(state.items.map(item => item.id), ['parent-answer', 'summary', 'question', 'answer']);
+  state = applyTranscriptPatch(state, {
+    conversation_id: 'conv-1', node_id: 'leaf', revision: 11,
+    operations: [{ op: 'upsert', item: { ...answer, blocks: [{ type: 'content', content: '继续输出' }] }, index: 1 }],
+  }, branch).state;
+  assert.deepEqual(state.items.map(item => item.id), ['parent-answer', 'summary', 'question', 'answer']);
+  assert.equal(state.items[0], ancestor);
+  assert.equal(state.items[1], summary);
+  assert.equal(state.items[2], question);
+  assert.equal(state.items[3].blocks[0].content, '继续输出');
+}
+
+testAncestorSummaryAndLeafStreamCanUpdateIndependently();
+testAncestorPatchKeepsIndependentRevisionAndDescendantItems();
 testTargetMismatchNeedsSnapshot();
 testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot();
 testTargetMismatchDiscardsPatchAndNeedsSnapshot();
 testEqualIndexUpsertsKeepOperationOrder();
+testReparentedNodeNeedsAncestorSnapshot();
 testAppendDeltaIsNotPartOfContract();
 testPlanStateRefreshPathIsGone();
 console.log('transcriptPatch tests passed');

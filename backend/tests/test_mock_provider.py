@@ -15,6 +15,7 @@ sys.path.insert(0, ".")
 
 from mock_provider.scripts import (
     Reasoning,
+    VerifyContext,
     VerifyToolResult,
     parse_command,
     resolve_scenario,
@@ -32,6 +33,7 @@ from backend.core.agents.types import AgentSource
 from backend.core.capabilities.registry import CapabilityRegistry
 from backend.core.capabilities.types import AgentDefinition
 from backend.core.chat.chat_manager import ChatManager
+from backend.tests.run_journal_support import stream_run
 from backend.core.command_runtime import CommandExecutor
 from backend.core.config.config import DEFAULT_MODEL_TRANSPORT, cfg
 from backend.core.config.types import Message, ModelRoute, Role, StreamStatus
@@ -376,7 +378,7 @@ def asgi_client():
 def test_models_endpoint(asgi_client):
     response = asgi_client.get("/v1/models")
     assert response.status_code == 200
-    assert response.json()["data"][0]["id"] == "mock-model"
+    assert [model["id"] for model in response.json()["data"]] == ["mock-model", "kimi-k2.6"]
 
 
 def test_control_endpoints(asgi_client):
@@ -408,6 +410,68 @@ def test_chat_completions_non_stream(asgi_client):
     payload = response.json()
     assert payload["choices"][0]["message"]["content"] == "这是 test1 的固定回答。"
     assert payload["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("command,expected", [
+    ("test_auto_compact", {"prompt_tokens": 179_999, "completion_tokens": 1, "total_tokens": 180_000}),
+    ("test9 prompt_tokens=123 completion_tokens=17", {"prompt_tokens": 123, "completion_tokens": 17, "total_tokens": 140}),
+])
+def test_mock_usage_matches_wire_protocol(asgi_client, stream, command, expected):
+    response = asgi_client.post("/v1/chat/completions", json={
+        "model": "mock-model", "stream": stream,
+        "messages": [{"role": "user", "content": command}],
+    })
+    assert response.status_code == 200
+    if stream:
+        lines = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
+        assert lines[-1] == "[DONE]"
+        events = [json.loads(line) for line in lines[:-1]]
+        assert events[-1] == {"choices": [], "usage": expected}
+        reason = events[-2]["choices"][0]["finish_reason"]
+    else:
+        assert response.json()["usage"] == expected
+        reason = response.json()["choices"][0]["finish_reason"]
+    assert reason == ("length" if command.startswith("test9") else "stop")
+
+
+def test_mock_abrupt_eof_has_no_terminal_or_fabricated_usage(asgi_client):
+    response = asgi_client.post("/v1/chat/completions", json={
+        "model": "mock-model", "stream": True,
+        "messages": [{"role": "user", "content": "test10"}],
+    })
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    assert "".join(event["choices"][0]["delta"]["content"] for event in events) == "test10 部分输出。"
+    assert all(event["choices"][0]["finish_reason"] is None for event in events)
+    assert all("usage" not in event for event in events)
+    assert "[DONE]" not in response.text
+
+
+@pytest.mark.parametrize("scenario,history,missing", [
+    ("test_after_compact", [], "MOCK_COMPACT_MEMORY"),
+    ("test_stream_resume_tail", [], "test8 前半段"),
+    ("test_compact_summary", [], "detailed summary"),
+    ("test_skill_context", [], "MOCK_SKILL_BODY"),
+    ("test_skill_isolation", [{"role": "system", "content": "MOCK_SKILL_BODY"}], "unexpected"),
+    ("test_reasoning_replay", [{"role": "assistant", "content": "MOCK_REASONING_STEP_1 MOCK_REASONING_STEP_2"}], "reasoning_content"),
+    ("test_review_context", [], "Review target:"),
+    ("test_refer_context", [], "Explicit /refer context"),
+    ("test_prune_summary", [], "structured ChatTree branch packets"),
+])
+def test_mock_context_validation_rejects_missing_or_misplaced_data(asgi_client, scenario, history, missing):
+    response = asgi_client.post("/v1/chat/completions", json={
+        "model": "mock-model", "stream": True,
+        "messages": [*history, {"role": "user", "content": scenario}],
+    })
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "mock_verify_failed"
+    assert missing in response.json()["error"]["message"]
+
+
+def test_context_validation_cannot_be_satisfied_by_user_echo():
+    check = VerifyContext("system", "MOCK_SKILL_BODY")
+    assert verify_segments([check], [{"role": "user", "content": "MOCK_SKILL_BODY"}])
+    assert verify_segments([check], [{"role": "system", "content": "MOCK_SKILL_BODY"}]) is None
 
 
 def test_chat_completions_stream_sse_format(asgi_client):
@@ -764,71 +828,6 @@ def _make_chat_manager(
     if shell_enabled:
         tool_manager.command_executor = CommandExecutor(run_manager)
 
-    original_send = manager.send_message_stream
-
-    async def send_message_stream_v3(
-        conversation_id: str,
-        content: str,
-        **kwargs,
-    ):
-        if kwargs.get("run_id"):
-            async for chunk in original_send(conversation_id, content, **kwargs):
-                yield chunk
-            return
-        conversation = manager.get_conversation(conversation_id)
-        parent_node_id = kwargs.get("parent_node_id")
-        target_node_id = (
-            parent_node_id
-            if kwargs.get("append_to_existing_node")
-            else str(uuid4())
-        )
-        model_id = kwargs.get("model_id") or conversation.current_model
-        provider_id = kwargs.get("provider_id") or conversation.current_provider
-        initial_records = []
-        if not kwargs.get("suppress_user_message"):
-            initial_records.append(canonical_run_record("message_committed", {
-                "message_id": str(uuid4()),
-                "role": "user",
-                "content": run_manager.stored_text(content),
-                "audience": "model" if kwargs.get("hidden_user_message") else "both",
-                "created_at": time.time(),
-            }))
-        run = await run_manager.create_run(
-            conversation_id=conversation_id,
-            kind=RunKind.CHAT,
-            anchor_node_id=parent_node_id,
-            target_node_id=target_node_id,
-            create_target_node=not kwargs.get("append_to_existing_node"),
-            metadata={
-                "provider_id": provider_id,
-                "model_id": model_id,
-                "permission_mode": kwargs.get("tool_permission_mode") or "default",
-                "task_context_mode": kwargs.get("task_context_mode") or "attached",
-            },
-            initial_records=initial_records,
-        )
-        final_status = RunStatus.COMPLETED
-        final_error = None
-        async for chunk in original_send(
-            conversation_id,
-            content,
-            **kwargs,
-            run_id=run.run_id,
-            reserved_node_id=target_node_id,
-        ):
-            status = str(getattr(chunk.get("status"), "value", chunk.get("status")) or "")
-            record = messages_route.build_run_event_data(chunk, run_manager)
-            if record is not None and status not in {"complete", "error", "stopped"}:
-                await run_manager.append_event(run.run_id, record)
-            if status == "error":
-                final_status = RunStatus.FAILED
-                final_error = chunk.get("error") or "unknown error"
-            elif status == "stopped":
-                final_status = RunStatus.CANCELLED
-            yield chunk
-        await run_manager.finish_run(run.run_id, final_status, final_error)
-
-    manager.send_message_stream = send_message_stream_v3
     return manager
 
 
@@ -885,7 +884,7 @@ def test_chat_manager_tool_execution_round_trip(tmp_path, mock_config):
     manager = _make_chat_manager(tmp_path)
     conversation = _create_conversation(manager, tmp_path, "mock e2e tool")
 
-    chunks = asyncio.run(_collect(manager.send_message_stream(
+    chunks = asyncio.run(_collect(stream_run(manager,
         conversation.metadata["id"],
         "test3",
         model_id="mock-model",
@@ -904,7 +903,7 @@ def test_chat_manager_parallel_tool_calls_round_trip(tmp_path, mock_config):
     manager = _make_chat_manager(tmp_path)
     conversation = _create_conversation(manager, tmp_path, "mock e2e parallel tools")
 
-    chunks = asyncio.run(_collect(manager.send_message_stream(
+    chunks = asyncio.run(_collect(stream_run(manager,
         conversation.metadata["id"],
         "test_parallel_tool_calls",
         model_id="mock-model",
@@ -939,7 +938,7 @@ def test_parallel_tool_calls_do_not_require_workspace_fixture_files(tmp_path, mo
     conversation = _create_conversation(manager, tmp_path, "mock e2e parallel tools without fixtures")
 
     started = time.perf_counter()
-    chunks = asyncio.run(_collect(manager.send_message_stream(
+    chunks = asyncio.run(_collect(stream_run(manager,
         conversation.metadata["id"],
         "test_parallel_tool_calls pause=5",
         model_id="mock-model",
@@ -969,7 +968,7 @@ def test_chat_manager_tool_result_verified(tmp_path, mock_config):
     manager = _make_chat_manager(tmp_path)
     conversation = _create_conversation(manager, tmp_path, "mock e2e verify")
 
-    chunks = asyncio.run(_collect(manager.send_message_stream(
+    chunks = asyncio.run(_collect(stream_run(manager,
         conversation.metadata["id"],
         "test4 verify=MOCK_FILE_SENTINEL_HELLO",
         model_id="mock-model",
@@ -1005,7 +1004,7 @@ def test_mock_provider_command_preserves_v3_result_projection(
     )
     try:
         conversation = _create_conversation(manager, tmp_path, scenario)
-        chunks = asyncio.run(_collect(manager.send_message_stream(
+        chunks = asyncio.run(_collect(stream_run(manager,
             conversation.metadata["id"],
             scenario,
             model_id="mock-model",
@@ -1088,7 +1087,7 @@ def test_mock_provider_command_wait_10_runs_to_terminal_result(tmp_path, mock_co
     try:
         conversation = _create_conversation(manager, tmp_path, "mock command wait 10")
         started = time.perf_counter()
-        chunks = asyncio.run(_collect(manager.send_message_stream(
+        chunks = asyncio.run(_collect(stream_run(manager,
             conversation.metadata["id"],
             "test_command_wait_10",
             model_id="mock-model",
@@ -1154,7 +1153,7 @@ def test_mock_provider_workflow_keyword_uses_chat_tool_entrypoint(
     )
 
     async def run_keyword():
-        chunks = await _collect(manager.send_message_stream(
+        chunks = await _collect(stream_run(manager,
             conversation.metadata["id"],
             request_keyword,
             model_id="mock-model",
@@ -1381,7 +1380,7 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     manager = _make_chat_manager(tmp_path)
     conversation = _create_conversation(manager, tmp_path, "mock child timeline")
     conversation_id = conversation.metadata["id"]
-    asyncio.run(_collect(manager.send_message_stream(
+    asyncio.run(_collect(stream_run(manager,
         conversation_id,
         "echo:parent transcript sentinel",
         model_id="mock-model",
@@ -1622,7 +1621,7 @@ def test_chat_manager_tool_verify_default_without_file(tmp_path, mock_config):
     manager = _make_chat_manager(tmp_path, create_files=False)
     conversation = _create_conversation(manager, tmp_path, "mock e2e verify no file")
 
-    chunks = asyncio.run(_collect(manager.send_message_stream(
+    chunks = asyncio.run(_collect(stream_run(manager,
         conversation.metadata["id"],
         "test4",
         model_id="mock-model",
@@ -1714,7 +1713,7 @@ def test_chat_manager_shell_long_running_background(tmp_path, mock_config):
     manager = _make_chat_manager(tmp_path, shell_enabled=True)
     try:
         conversation = _create_conversation(manager, tmp_path, "mock e2e shell")
-        chunks = asyncio.run(_collect(manager.send_message_stream(
+        chunks = asyncio.run(_collect(stream_run(manager,
             conversation.metadata["id"],
             "test_shell",
             model_id="mock-model",
@@ -1744,7 +1743,7 @@ def test_command_background_time_follows_config(tmp_path, mock_config):
     try:
         conversation = _create_conversation(manager, tmp_path, "mock e2e shell time")
         started = time.perf_counter()
-        chunks = asyncio.run(_collect(manager.send_message_stream(
+        chunks = asyncio.run(_collect(stream_run(manager,
             conversation.metadata["id"],
             "test_shell",
             model_id="mock-model",

@@ -288,6 +288,28 @@ class ChatRepository:
             focus=focus,
         )
 
+    def reparent_node(self, conversation_id: str, node_id: str, parent_id: str) -> None:
+        """将预留节点接到压缩节点下，并同步整棵子树的深度。"""
+        with self.persistence.connect() as conn:
+            conn.execute(
+                """
+                WITH RECURSIVE subtree(id, depth) AS (
+                  SELECT ?, depth + 1 FROM nodes
+                  WHERE conversation_id = ? AND id = ?
+                  UNION ALL
+                  SELECT n.id, s.depth + 1 FROM nodes AS n
+                  JOIN subtree AS s ON n.parent_id = s.id
+                  WHERE n.conversation_id = ?
+                )
+                UPDATE nodes
+                SET parent_id = CASE WHEN id = ? THEN ? ELSE parent_id END,
+                    depth = (SELECT depth FROM subtree WHERE subtree.id = nodes.id)
+                WHERE conversation_id = ? AND id IN (SELECT id FROM subtree)
+                """,
+                (node_id, conversation_id, parent_id, conversation_id,
+                 node_id, parent_id, conversation_id),
+            )
+
     def list_nodes(self, conversation_id: str) -> list[dict[str, Any]]:
         with self.persistence.connect() as conn:
             rows = conn.execute(

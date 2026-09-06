@@ -10,6 +10,7 @@
 - Abort       -> 流中段（不发 [DONE]）
 - Malformed   -> 注入畸形 SSE 行（测解析容错）
 - VerifyToolResult -> 断言上一轮 tool 消息内容包含指定子串
+- VerifyContext -> 校验实际上送的上下文或原生推理字段，缺失时返回 400
 """
 
 from __future__ import annotations
@@ -45,8 +46,18 @@ class VerifyToolResult:
 
 
 @dataclass
+class VerifyContext:
+    role: str
+    contains: str
+    field: str = "content"
+    present: bool = True
+
+
+@dataclass
 class Finish:
     reason: str = "stop"
+    prompt_tokens: int = 10
+    completion_tokens: int = 5
 
 
 @dataclass
@@ -346,6 +357,80 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
     "test_echo_context": {
         0: [Content(""), Finish("stop")],
     },
+    # 用供应商的 usage 触发真实自动压缩，不直接操作 ChatTree 节点或用量。
+    "test_auto_compact": {
+        0: [Content("MOCK_COMPACT_ORIGINAL：需要在压缩后保留的任务结论。"),
+            Finish(prompt_tokens=179_999, completion_tokens=1)],
+    },
+    # 压缩和斜杠命令的提示词不是关键词；用现有 config.script 选择校验场景。
+    "test_compact_summary": {
+        0: [
+            VerifyContext("user", "Your task is to create a detailed summary of the conversation so far"),
+            VerifyContext("assistant", "MOCK_COMPACT_ORIGINAL"),
+            Content("<analysis>仅用于生成摘要的草稿。</analysis>\n"
+                    "<summary>MOCK_COMPACT_MEMORY：压缩后仍须保留的任务结论。</summary>"),
+            Finish(prompt_tokens=32, completion_tokens=10),
+        ],
+    },
+    "test_after_compact": {
+        0: [VerifyContext("user", "MOCK_COMPACT_MEMORY"),
+            Content("已从实际请求中读取压缩摘要。"), Finish()],
+    },
+    "test_stream_resume_tail": {
+        0: [VerifyContext("assistant", "test8 前半段。"),
+            VerifyContext("user", "Continue from where you left off."),
+            Content("自动续写的后半段。"), Finish()],
+    },
+    # 使用内置的 Kimi 推理历史协议；工具续接与重启后的新一轮均检查原生字段。
+    "test_reasoning_history": {
+        0: [Reasoning("MOCK_REASONING_STEP_1"),
+            ToolCall("read", '{"path": "hello.txt"}'), Finish("tool_calls")],
+        1: [VerifyContext("assistant", "MOCK_REASONING_STEP_1", "reasoning_content"),
+            VerifyToolResult("MOCK_FILE_SENTINEL_HELLO"),
+            Reasoning("MOCK_REASONING_STEP_2"),
+            Content("推理与工具结果已成功续接。"), Finish()],
+    },
+    "test_reasoning_replay": {
+        0: [VerifyContext("assistant", "MOCK_REASONING_STEP_1", "reasoning_content"),
+            VerifyContext("assistant", "MOCK_REASONING_STEP_2", "reasoning_content"),
+            Content("已从实际请求中读取两轮持久化推理。"), Finish()],
+    },
+    "test_skill_context": {
+        0: [VerifyContext("system", "MOCK_SKILL_BODY"),
+            Content("已从系统上下文中读取技能正文。"), Finish()],
+    },
+    "test_skill_isolation": {
+        0: [VerifyContext("system", "MOCK_SKILL_BODY", present=False),
+            Content("当前分支未携带其他分支的技能正文。"), Finish()],
+    },
+    "test_review_context": {
+        0: [VerifyContext("user", "Review target: MOCK_REVIEW_TARGET"),
+            VerifyContext("user", "/review ", present=False),
+            Content("已读取展开后的审查指令。"), Finish()],
+    },
+    "test_refer_context": {
+        0: [VerifyContext("system", "Explicit /refer context requested by the user."),
+            VerifyContext("system", "MOCK_REFER_SOURCE"),
+            VerifyContext("user", "MOCK_REFER_QUESTION"),
+            VerifyContext("user", "/refer node:", present=False),
+            Content("已读取引用上下文和本轮问题。"), Finish()],
+    },
+    "test_prune_summary": {
+        0: [VerifyContext("system", "structured ChatTree branch packets"),
+            VerifyContext("user", "Packet bundle:"),
+            Content("<summary>MOCK_PRUNE_SUMMARY：已根据各分支摘要合成结论。</summary>"),
+            Finish(prompt_tokens=32, completion_tokens=10)],
+    },
+    "test_after_prune_summary": {
+        0: [VerifyContext("user", "MOCK_PRUNE_SUMMARY"),
+            VerifyContext("user", "/prune-summary", present=False),
+            VerifyContext("assistant", "剪枝摘要已生成", present=False),
+            Content("已使用剪枝摘要和原始分支上下文。"), Finish()],
+    },
+    "test_without_prune_summary": {
+        0: [VerifyContext("user", "MOCK_PRUNE_SUMMARY", present=False),
+            Content("当前分支未引入该摘要。"), Finish()],
+    },
 }
 
 DEFAULT_SCENARIO = "test1"
@@ -462,7 +547,8 @@ def resolve_scenario(
 ) -> Tuple[str, Dict[str, Any], List[Any]]:
     """从消息列表解析 (关键字, 合并参数, 当前轮次输出段)。"""
     last_user = _last_user_message(messages)
-    keyword, params = parse_command(last_user.get("content") if last_user else None)
+    content = last_user.get("content") if last_user else None
+    keyword, params = parse_command(content)
     params = {**defaults, **params}
     if keyword == "echo":
         return "echo", params, [Content(str(params.get("text") or "")), Finish("stop")]
@@ -471,6 +557,17 @@ def resolve_scenario(
     round_index = tool_round_count(messages)
     rounds = SCENARIOS.get(keyword, SCENARIOS[DEFAULT_SCENARIO])
     segments = rounds.get(round_index) or rounds.get(0) or []
+    if keyword == "test_prune_summary" and str(content).startswith(
+        "Summarize this single ChatTree child branch packet"
+    ):
+        # 摘要绑定实际请求中的分支 ID；不同分支不能得到同一个固定摘要。
+        packet_text = content.split("\nBranch packet:\n", 1)[1].split("\nReturn only", 1)[0]
+        packet = json.loads(packet_text)
+        segments = [
+            VerifyContext("system", "structured ChatTree branch packets"),
+            Content(f"MOCK_BRANCH_DIGEST {packet['direct_child_node_id']}"),
+            Finish(prompt_tokens=24, completion_tokens=8),
+        ]
     return keyword, params, _materialize_segments(segments, params, messages)
 
 
@@ -479,9 +576,9 @@ def verify_segments(
     messages: List[Dict[str, Any]],
     params: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """校验段：最近一条 tool 消息内容必须包含目标子串，失败返回错误信息。
+    """校验实际上送的工具结果、提示词和原生字段，失败返回错误信息。
 
-    目标子串默认取段内 contains，可被参数 `verify=<子串>` 覆盖。
+    工具结果的目标子串可被参数 `verify=<子串>` 覆盖；上下文校验不可覆盖。
     """
     params = params or {}
     tool_contents = [
@@ -490,6 +587,15 @@ def verify_segments(
         if isinstance(message, dict) and str(message.get("role") or "") == "tool"
     ]
     for segment in segments:
+        if isinstance(segment, VerifyContext):
+            found = any(
+                segment.contains in str(message.get(segment.field) or "")
+                for message in messages
+                if message.get("role") == segment.role
+            )
+            if found != segment.present:
+                expectation = "missing" if segment.present else "unexpected"
+                return f"mock verify failed: {segment.role}.{segment.field} {expectation} {segment.contains!r}"
         if isinstance(segment, VerifyToolResult):
             contains = str(params.get("verify") or segment.contains)
             if not tool_contents or not any(

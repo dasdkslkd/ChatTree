@@ -4,11 +4,13 @@ from uuid import uuid4
 
 import pytest
 
+from backend.api.routes.messages import RunEventBatcher
 from backend.core.chat.canonical_reader import messages_by_node
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.runs import RunJournal, RunManager, RunStatus, canonical_run_record
+from backend.core.tools.code import CodeToolConfig, ReadFileTool
 
 
 def _runtime(tmp_path):
@@ -34,6 +36,38 @@ def _message(manager, *, message_id, role, content, audience="both", **extra):
         "created_at": 1.0,
         **extra,
     })
+
+
+@pytest.mark.parametrize("kind", ["chat", "subagent", "workflow_step", "command", "workflow", "direct_response"])
+def test_child_discovery_accepts_current_run_kinds(kind):
+    record = canonical_run_record("child_run_started", {
+        "child_run_id": "child", "kind": kind, "summary": "续写或旁路任务", "created_at": 1.0,
+    })
+    assert record["kind"] == kind
+
+
+def test_child_discovery_rejects_unknown_kind():
+    with pytest.raises(ValueError, match="unsupported kind"):
+        canonical_run_record("child_run_started", {
+            "child_run_id": "child", "kind": "unknown", "summary": "", "created_at": 1.0,
+        })
+
+
+def test_compact_reparent_preserves_subtree_depth_and_focus(tmp_path):
+    persistence, chat, _journal, _manager, conversation_id, root = _runtime(tmp_path)
+    target = chat.create_node(conversation_id, root)
+    descendant = chat.create_node(conversation_id, target)
+    compact = chat.create_node(conversation_id, root, focus=False)
+    chat.reparent_node(conversation_id, target, compact)
+    nodes = {node["id"]: node for node in chat.list_nodes(conversation_id)}
+    assert nodes[root]["children_ids"] == [compact]
+    assert nodes[compact]["children_ids"] == [target]
+    assert nodes[target]["children_ids"] == [descendant]
+    assert [nodes[node]["depth"] for node in (root, compact, target, descendant)] == [0, 1, 2, 3]
+    with persistence.connect() as connection:
+        assert connection.execute(
+            "SELECT current_node_id FROM conversations WHERE id = ?", (conversation_id,),
+        ).fetchone()[0] == descendant
 
 
 def _restart_recover(persistence):
@@ -355,6 +389,27 @@ async def _tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
         "another-conversation", "result-1", offset=0, limit=12
     ) is None
 
+    tool = ReadFileTool(CodeToolConfig.from_dict({"workspace_roots": [str(tmp_path)]}))
+    payload = json.loads(await tool.execute(
+        tool_result_id="result-1",
+        offset=1,
+        limit=3,
+        _runtime_context={
+            "persistence": persistence,
+            "conversation_id": conversation_id,
+        },
+    ))
+    assert payload["content"] == raw[1:4]
+    assert payload["next_offset"] == 4
+    assert payload["read_more"] == {
+        "tool_result_id": "result-1",
+        "offset": 4,
+        "limit": 3,
+    }
+
+    error = json.loads(await tool.execute(tool_result_id="result-1"))
+    assert error["error"]["type"] == "tool_result_unavailable"
+
 
 def test_schema_contains_only_v3_conversation_history_tables(tmp_path):
     persistence = SQLitePersistence(tmp_path)
@@ -566,6 +621,66 @@ async def _transient_deltas_never_touch_active_journal(tmp_path):
     assert path.read_bytes() == before
     assert manager.get_run(run.run_id)["stream_revision"] == 100
     assert len(journal.read_rows(conversation_id, run.run_id)) == 2
+
+
+def test_immediate_message_commit_waits_for_inflight_delayed_batch(tmp_path, monkeypatch):
+    asyncio.run(_immediate_message_commit_waits_for_inflight_delayed_batch(tmp_path, monkeypatch))
+
+
+async def _immediate_message_commit_waits_for_inflight_delayed_batch(tmp_path, monkeypatch):
+    persistence, chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = await manager.create_run(
+        conversation_id=conversation_id,
+        kind="chat",
+        target_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+        initial_records=[
+            _message(manager, message_id="user-batch", role="user", content="问题")
+        ],
+    )
+    started = asyncio.Event()
+    release = asyncio.Event()
+    append_events = manager.append_events
+
+    async def blocked_append_events(run_id, payloads):
+        started.set()
+        await release.wait()
+        return await append_events(run_id, payloads)
+
+    monkeypatch.setattr(manager, "append_events", blocked_append_events)
+    batcher = RunEventBatcher(manager, run.run_id)
+    delayed = {"event_type": "process_content_delta", "text": "回答"}
+    committed = _message(
+        manager, message_id="assistant-batch", role="assistant", content="回答", round_index=0,
+    )
+    committed["event_type"] = committed.pop("record_type")
+
+    await batcher.append(delayed)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    immediate = asyncio.create_task(batcher.append(committed))
+    await asyncio.sleep(0)
+    assert not immediate.done()
+    assert manager.read_events(run.run_id) == []
+
+    release.set()
+    await asyncio.wait_for(immediate, timeout=1)
+    events = manager.read_events(run.run_id)
+    assert [event["event_type"] for event in events] == [
+        "process_content_delta", "message_committed",
+    ]
+    assert [event["stream_revision"] for event in events] == [0, 1]
+    assert events[0]["text"] == "回答"
+    await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+    assert SQLiteRunRepository(persistence).read_records(run.run_id)[-1]["record_type"] == "run_finished"
+    assert [
+        (message["role"], message["content"])
+        for message in messages_by_node(chat, conversation_id, [node_id])[node_id]
+    ] == [("user", "问题"), ("assistant", "回答")]
 
 
 def test_terminal_sql_failure_keeps_sealed_journal_for_restart_commit(tmp_path):
@@ -824,3 +939,65 @@ def test_journal_identifiers_cannot_escape_root(tmp_path, conversation_id, run_i
 
     with pytest.raises(ValueError, match="path separators"):
         journal.path_for(conversation_id, run_id)
+
+
+def test_prune_summary_is_a_durable_terminal_result_without_assistant(tmp_path):
+    persistence, chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    summary_text = "完整剪枝摘要" * 20_000
+    summary_data = {
+        "covered_node_ids": [], "covered_direct_child_ids": [], "compact_node_ids": [],
+        "truncated_node_ids": [], "coverage_notes": [],
+    }
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="direct_response",
+            anchor_node_id=node_id, target_node_id=node_id,
+            metadata={"permission_mode": "default", "task_context_mode": "attached"},
+            initial_records=[_message(manager, message_id="prune-input", role="user", content="/prune-summary", audience="internal")],
+        )
+        with pytest.raises(ValueError, match="final assistant"):
+            await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+        with pytest.raises(ValueError, match="non-empty"):
+            _message(manager, message_id="empty", role="user", content="", subtype="prune_summary", data=summary_data)
+        await manager.append_event(run.run_id, _message(
+            manager, message_id="summary", role="user", content=summary_text,
+            subtype="prune_summary", data=summary_data,
+        ))
+        with pytest.raises(ValueError, match="single summary"):
+            await manager.append_event(run.run_id, _message(
+                manager, message_id="second-summary", role="user", content="第二份",
+                subtype="prune_summary", data=summary_data,
+            ))
+        assert messages_by_node(chat, conversation_id, [node_id]).get(node_id, []) == []
+        await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+        result = await manager.wait_for_terminal_result(run.run_id)
+        assert result["content"] == summary_text
+        assert not journal.path_for(conversation_id, run.run_id).exists()
+        return run.run_id
+
+    run_id = asyncio.run(scenario())
+    repository = SQLiteRunRepository(persistence)
+    records = repository.read_records(run_id)
+    assert [record.get("role") for record in records if record["record_type"] == "message_committed"] == ["user", "user"]
+    assert messages_by_node(ChatRepository(persistence), conversation_id, [node_id])[node_id][0]["content"] == summary_text
+    from backend.core.transcript import TranscriptAssembler
+    snapshot = TranscriptAssembler(persistence).run_snapshot(repository.get_run(run_id), records)
+    assert [(item["type"], item["content"]) for item in snapshot["items"]] == [("prune_summary", summary_text)]
+
+
+def test_prune_summary_cannot_replace_a_chat_answer(tmp_path):
+    _persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+
+    async def scenario():
+        run = await _active_tool_run(manager, conversation_id, node_id)
+        with pytest.raises(ValueError, match="direct_response"):
+            await manager.append_event(run.run_id, _message(
+                manager, message_id="summary", role="user", content="摘要",
+                subtype="prune_summary", data={
+                    "covered_node_ids": [], "covered_direct_child_ids": [], "compact_node_ids": [],
+                    "truncated_node_ids": [], "coverage_notes": [],
+                },
+            ))
+
+    asyncio.run(scenario())

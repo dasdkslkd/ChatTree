@@ -7,6 +7,24 @@ export interface BranchRunLike {
   targetNodeId: string | null;
   createdByRunId?: string | null;
   cancellationParentRunId?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export function isPruneSummaryRun(run: BranchRunLike): boolean {
+  const command = run.metadata?.slash_command as { name?: string } | undefined;
+  return run.kind === 'direct_response' && command?.name === 'prune-summary';
+}
+
+export function getBranchNodeIds(nodes: ReadonlyArray<{ id: string; parent_id: string | null }>, tipNodeId: string | null): Set<string> {
+  // 按叶节点到根节点排序，供可见性判断和节点增量拼接共同使用。
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const ids = new Set<string>();
+  let node = tipNodeId ? byId.get(tipNodeId) : undefined;
+  while (node) {
+    ids.add(node.id);
+    node = node.parent_id ? byId.get(node.parent_id) : undefined;
+  }
+  return ids;
 }
 
 function getRunTargetNodeId(run: BranchRunLike): string | null {
@@ -39,12 +57,13 @@ export function isDetachedRunView(
   selectedBranchTipId: string | null,
   currentBranchNodeIds: Set<string>,
 ): boolean {
+  if (isPruneSummaryRun(run)) return false;
   if (!['side_question', 'subagent', 'command', 'workflow', 'workflow_step', 'direct_response'].includes(run.kind)) return false;
   return isRunAnchorVisibleOnSelectedBranch(run.anchorNodeId, selectedBranchTipId, currentBranchNodeIds);
 }
 
 export function shouldPatchRunIntoMainConversation(run: BranchRunLike): boolean {
-  return run.kind === 'chat';
+  return run.kind === 'chat' || isPruneSummaryRun(run);
 }
 
 export function isRunBlockingSelectedBranch(
@@ -63,7 +82,8 @@ export function isRunStoppableFromSelectedBranch(
   currentBranchNodeIds: Set<string>,
 ): boolean {
   if (run.status !== 'streaming' && run.status !== 'waiting_approval' && run.status !== 'stopping') return false;
-  return isRunBlockingSelectedBranch(run, selectedBranchTipId, currentBranchNodeIds);
+  return isRunBlockingSelectedBranch(run, selectedBranchTipId, currentBranchNodeIds)
+    || (isPruneSummaryRun(run) && isRunVisibleInSelectedTranscript(run, selectedBranchTipId, currentBranchNodeIds));
 }
 
 export function getStoppableRunIdsForSelectedBranch<T extends BranchRunLike & { runId: string }>(

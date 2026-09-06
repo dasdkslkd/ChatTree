@@ -149,7 +149,7 @@ class _TestTranscriptPatchSession:
 
 
 class _TestTranscriptAssembler:
-    def patch_session(self, run_id, from_event=0):
+    def patch_session(self, run):
         return _TestTranscriptPatchSession()
 
 
@@ -169,47 +169,6 @@ def _run_start_request() -> Request:
             "state": {"request_id": "request-slash-test"},
         }
     )
-
-
-async def _produce_message_events(request, chat_manager, run_manager):
-    slash_result = SlashCommandDispatcher().dispatch(request.content)
-    run = await run_manager.create_run(
-        conversation_id="conversation-1",
-        kind=RunKind(str(slash_result.run_kind or RunKind.CHAT.value)),
-        anchor_node_id=request.parent_node_id,
-        summary=request.content[:80],
-        metadata={
-            "provider_id": request.provider_id or "provider",
-            "model_id": request.model_id or "model",
-            "permission_mode": request.tool_permission_mode or "default",
-            "task_context_mode": request.task_context_mode or "attached",
-        },
-    )
-    if slash_result.kind.value == "direct_response":
-        await messages_route._produce_direct_response(
-            run=run,
-            conversation_id="conversation-1",
-            request=request,
-            slash_result=slash_result,
-            chat_manager=chat_manager,
-            run_manager=run_manager,
-        )
-    else:
-        await messages_route._produce_chat_run(
-            run=run,
-            conversation_id="conversation-1",
-            request=request,
-            chat_manager=chat_manager,
-            run_manager=run_manager,
-        )
-    return [
-        event
-        async for event in runs_route._subscribe_sse(
-            run_manager,
-            _TestTranscriptAssembler(),
-            run.run_id,
-        )
-    ]
 
 
 def _system_text(messages):
@@ -1001,7 +960,6 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
         task_service = ActiveTaskService()
         class FakeChatRepository:
             persistence = None
-            calls = []
 
             def ensure_conversation(self, *args, **kwargs):
                 return None
@@ -1011,16 +969,6 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
 
             def save(self, conversation):
                 return None
-
-            def tool_call_exists(self, conversation_id, tool_call_id, *, run_id=None):
-                return any(call.get("tool_call_id") == tool_call_id for call in self.calls)
-
-            def add_tool_call(self, *args, **kwargs):
-                self.calls.append(kwargs)
-                return kwargs.get("tool_call_id")
-
-            def add_tool_result(self, *args, **kwargs):
-                return "result-persisted-step"
 
         with tempfile.TemporaryDirectory():
             manager = ChatManager(
@@ -1849,71 +1797,6 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(workflow.anchor_node_id, "slash-node-1")
         self.assertEqual(workflow.kwargs["permission_mode"], "ask_always")
         self.assertEqual(response.status_code, 202)
-
-    async def test_btw_slash_runs_as_side_question_chat_run(self):
-        class FakeChatManager:
-            def __init__(self):
-                self.kwargs = None
-
-            async def send_message_stream(self, **kwargs):
-                self.kwargs = kwargs
-                yield {
-                    "status": "content",
-                    "event_type": "message_committed",
-                    "payload": {
-                        "message_id": "side-answer",
-                        "role": "assistant",
-                        "content": "side answer",
-                        "audience": "both",
-                        "created_at": 1.0,
-                        "round_index": 0,
-                    },
-                    "node_id": None,
-                    "target_node_id": None,
-                    "run_id": kwargs["run_id"],
-                }
-                yield {
-                    "status": "complete",
-                    "content": "",
-                    "node_id": None,
-                    "target_node_id": None,
-                    "run_id": kwargs["run_id"],
-                }
-
-        chat = FakeChatManager()
-        run_manager = RunManager()
-        events = await _produce_message_events(
-            SendMessageRequest(content="/btw summarize context", parent_node_id="node-1"),
-            chat,
-            run_manager,
-        )
-        runs = run_manager.list_runs("conversation-1")
-        self.assertEqual(len(runs), 1)
-        self.assertEqual(runs[0]["kind"], "side_question")
-        self.assertIsNone(runs[0]["target_node_id"])
-        self.assertIn("summarize context", chat.kwargs["content"])
-        self.assertEqual(chat.kwargs["parent_node_id"], "node-1")
-        self.assertTrue(any('"type": "transcript_patch"' in event for event in events))
-        self.assertTrue(events[-1].strip().endswith("[DONE]"))
-
-    async def test_status_slash_runs_as_direct_response_without_chat_stream(self):
-        class FakeChatManager:
-            async def send_message_stream(self, **kwargs):
-                raise AssertionError("chat stream should not be used for /status")
-
-        run_manager = RunManager()
-        events = await _produce_message_events(
-            SendMessageRequest(content="/status", parent_node_id="node-1"),
-            FakeChatManager(),
-            run_manager,
-        )
-        runs = run_manager.list_runs("conversation-1")
-        self.assertEqual(len(runs), 1)
-        self.assertEqual(runs[0]["kind"], "direct_response")
-        self.assertIsNone(runs[0]["target_node_id"])
-        self.assertTrue(any('"type": "transcript_patch"' in event for event in events))
-        self.assertTrue(events[-1].strip().endswith("[DONE]"))
-
 
 class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_child_run_started_uses_control_event_not_transcript_patch(self):

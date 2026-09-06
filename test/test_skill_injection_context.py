@@ -12,6 +12,9 @@ from backend.core.config.types import StreamChunk, StreamController, StreamStatu
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from model_route_support import fake_model_route
+from backend.core.persistence import SQLiteRunRepository
+from backend.core.runs import RunManager
+from backend.tests.run_journal_support import stream_run
 
 
 class CapturingProvider:
@@ -36,7 +39,8 @@ class CapturingProvider:
         )
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="ok",
+            event_type="content_delta",
+            text="ok",
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,
@@ -44,6 +48,7 @@ class CapturingProvider:
         )
         yield StreamChunk(
             status=StreamStatus.COMPLETE,
+            metadata={"finish_reason": "stop"},
             content=None,
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
@@ -86,6 +91,7 @@ def make_manager(tmp_path: Path) -> ChatManager:
         ChatStorage(str(tmp_path / "conversations")),
         PromptStorage(str(tmp_path / "prompts.json")),
     )
+    manager.run_manager = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
     manager.capability_registry = make_registry(tmp_path)
     return manager
 
@@ -93,7 +99,7 @@ def make_manager(tmp_path: Path) -> ChatManager:
 def make_registry(tmp_path: Path) -> CapabilityRegistry:
     root = tmp_path / "skills"
     skill_path = root / "kimi-webbridge" / "SKILL.md"
-    skill_path.parent.mkdir(parents=True)
+    skill_path.parent.mkdir(parents=True, exist_ok=True)
     skill_path.write_text(
         """---
 name: kimi-webbridge
@@ -138,7 +144,7 @@ def test_skill_injection_uses_turn_intent_and_inherits_active_skill(tmp_path):
 
     asyncio.run(
         drain(
-            manager.send_message_stream(
+            stream_run(manager,
                 conversation_id,
                 "打开 bilibili",
                 model_id="deepseek-v4-pro",
@@ -153,9 +159,10 @@ def test_skill_injection_uses_turn_intent_and_inherits_active_skill(tmp_path):
     assert user_active_skill_names(manager, conversation_id, first_node["id"]) == ["kimi-webbridge"]
     assert messages_contain_skill(manager.model_manager.provider.message_calls[-1])
 
+    manager = make_manager(tmp_path)
     asyncio.run(
         drain(
-            manager.send_message_stream(
+            stream_run(manager,
                 conversation_id,
                 "截图一下",
                 model_id="deepseek-v4-pro",
@@ -169,3 +176,6 @@ def test_skill_injection_uses_turn_intent_and_inherits_active_skill(tmp_path):
     second_node = reloaded.nodes[reloaded.current_node_id]
     assert user_active_skill_names(manager, conversation_id, second_node["id"]) == ["kimi-webbridge"]
     assert messages_contain_skill(manager.model_manager.provider.message_calls[-1])
+    assert manager.resolve_message_skill_names(
+        conversation_id, conversation.root_node_id, "继续",
+    ) == []

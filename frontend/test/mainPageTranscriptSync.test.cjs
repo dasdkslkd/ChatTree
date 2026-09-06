@@ -1,0 +1,236 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ts = require('typescript');
+const { test } = require('node:test');
+
+require.extensions['.ts'] = function loadTs(module, filename) {
+  module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    fileName: filename,
+  }).outputText, filename);
+};
+const { applyTranscriptPatch, stateFromTranscriptSnapshot } = require('../src/utils/transcriptItems.ts');
+const { shouldPatchRunIntoMainConversation, isPruneSummaryRun, getBranchNodeIds } = require('../src/utils/runVisibility.ts');
+const source = ts.createSourceFile('MainPage.tsx', fs.readFileSync(
+  path.join(__dirname, '../src/pages/MainPage.tsx'), 'utf8',
+), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+// 执行页面真实的回调与订阅副作用，仅替换界面与网络边界，不复制生产分支逻辑。
+function loadHook(hook, marker, bindings) {
+  const callbacks = [];
+  function visit(node) {
+    if (ts.isCallExpression(node) && node.expression.getText(source) === hook
+      && node.arguments[0].getText(source).includes(marker)) callbacks.push(node.arguments[0]);
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  assert.equal(callbacks.length, 1);
+  const compiled = ts.transpileModule(`const callback = ${callbacks[0].getText(source)};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return new Function(...Object.keys(bindings), `${compiled}; return callback;`)(...Object.values(bindings));
+}
+
+function harness(run, tip = 'node-old') {
+  let patchListener;
+  let finishListener;
+  let frame;
+  let acceptStart;
+  let endStart;
+  const accepted = new Promise((resolve) => { acceptStart = resolve; });
+  const ended = new Promise((resolve) => { endStart = resolve; });
+  const requests = [];
+  const snapshots = [];
+  const store = {
+    currentConversation: { id: 'conv-1' }, currentNodeId: tip, treeData: null,
+    setCurrentNodeIdLocal(nodeId) { this.currentNodeId = nodeId; },
+    async loadTree() {},
+  };
+  const transcriptStateRef = { current: stateFromTranscriptSnapshot({
+    conversation_id: 'conv-1', node_id: tip, revision: 0, items: [],
+  }) };
+  const bindings = {
+    streamManager: {
+      async startStream(_convId, _request, _pending, _requestNodeId, _anchorNodeId, onStarted) {
+        const response = await accepted;
+        onStarted?.(response);
+        await ended;
+        return response;
+      },
+      onTranscriptPatch(listener) { patchListener = listener; return () => {}; },
+      onFinish(listener) { finishListener = listener; return () => {}; },
+      getConversationStates: () => [run], cleanupIfController() {},
+    },
+    getCurrentVisibleTranscriptTip: () => ({ conversationId: store.currentConversation.id, tipNodeId: store.currentNodeId }),
+    useConversationStore: { getState: () => store, setState: (update) => Object.assign(store, update) },
+    currentConversationIdRef: { current: 'conv-1' },
+    transcriptStateRef, shouldPatchRunIntoMainConversation, isPruneSummaryRun, getBranchNodeIds, applyTranscriptPatch,
+    shouldRenderRunDraft: () => false,
+    setTranscriptItems(items) { transcriptStateRef.current.items = items; },
+    requestAnimationFrame(callback) { frame = callback; return 1; },
+    cancelAnimationFrame() { frame = null; },
+    async loadTranscriptSnapshot(conversationId, nodeId) {
+      snapshots.push(nodeId);
+      transcriptStateRef.current = stateFromTranscriptSnapshot({
+        conversation_id: conversationId, node_id: nodeId, revision: 1,
+        items: [{ id: 'compact', type: 'compact', node_id: 'node-compact' }],
+      });
+    },
+    async scheduleConversationSync(conversationId, request) {
+      requests.push({ conversationId, ...request });
+      if (request.include.includes('transcript')) await bindings.loadTranscriptSnapshot(conversationId, store.currentNodeId);
+    },
+    async refreshTaskNotifications() {}, async sendNextQueuedMessage() {},
+  };
+  bindings.scheduleConversationSyncRef = { current: bindings.scheduleConversationSync };
+  loadHook('useEffect', 'streamManager.onTranscriptPatch(', bindings)();
+  loadHook('useEffect', "reason: 'stream-finished-task-state'", bindings)();
+  const startStreaming = loadHook('useCallback', 'streamManager.startStream(', bindings);
+  return {
+    store, requests, snapshots, transcriptStateRef,
+    acceptStart, endStart,
+    start: (request) => startStreaming('conv-1', request, request.content, undefined, tip),
+    patch: (patch) => patchListener(patch, run),
+    flush: async () => { await new Promise(setImmediate); frame?.(); await new Promise(setImmediate); },
+    finish: (overrides = {}) => finishListener({
+      conversationId: 'conv-1', runId: run.runId, drained: true,
+      nodeId: run.nodeId, targetNodeId: run.targetNodeId, controller: null, ...overrides,
+    }),
+  };
+}
+
+function landedPatch(parentNodeId) {
+  return {
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-new', revision: 1,
+    operations: [{ op: 'upsert', index: 1, item: {
+      id: 'new-user', type: 'user_message', node_id: 'node-new', parent_node_id: parentNodeId, content: '继续',
+    } }],
+  };
+}
+
+test('压缩重挂后，仍跟随从当前节点发起的消息并读取完整祖先链', async () => {
+  const app = harness({ runId: 'chat', kind: 'chat', anchorNodeId: 'node-old', targetNodeId: 'node-new' });
+  app.patch(landedPatch('node-compact'));
+  await app.flush();
+  assert.equal(app.store.currentNodeId, 'node-new');
+  assert.deepEqual(app.snapshots, ['node-new']);
+  assert.equal(app.transcriptStateRef.current.items[0].id, 'compact');
+});
+
+test('用户已切到其他分支时，压缩完成不能抢回焦点', async () => {
+  const app = harness({ runId: 'chat', kind: 'chat', anchorNodeId: 'node-old', targetNodeId: 'node-new' }, 'node-other');
+  app.patch(landedPatch('node-compact'));
+  await app.flush();
+  assert.equal(app.store.currentNodeId, 'node-other');
+  assert.deepEqual(app.snapshots, []);
+});
+
+test('祖先摘要通过节点增量更新，不重载历史、不抢回焦点', async () => {
+  const app = harness({
+    runId: 'prune', kind: 'direct_response', anchorNodeId: 'root', targetNodeId: 'root', nodeId: 'root',
+    metadata: { slash_command: { name: 'prune-summary' } },
+  }, 'leaf');
+  app.store.treeData = { nodes: [{ id: 'root', parent_id: null }, { id: 'leaf', parent_id: 'root' }] };
+  app.transcriptStateRef.current.items = [{ id: 'leaf-answer', type: 'assistant_answer', node_id: 'leaf' }];
+  app.patch({
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'root', revision: 17,
+    operations: [{ op: 'upsert', index: 0, item: { id: 'summary', type: 'prune_summary', node_id: 'root', run_id: 'prune' } }],
+  });
+  await app.flush();
+  await app.finish();
+  assert.deepEqual(app.snapshots, []);
+  assert.deepEqual(app.transcriptStateRef.current.items.map((item) => item.id), ['summary', 'leaf-answer']);
+  assert.equal(app.store.currentNodeId, 'leaf');
+});
+
+test('普通流正常结束、不写节点的命令和旁路子代理不触发主对话快照', async () => {
+  for (const [kind, targetNodeId] of [['chat', 'leaf'], ['direct_response', null], ['subagent', 'side-node']]) {
+    const app = harness({ runId: 'run', kind, targetNodeId, nodeId: targetNodeId }, 'leaf');
+    await app.finish();
+    assert.deepEqual(app.snapshots, [], kind);
+  }
+});
+
+test('其他对话的摘要完成不重载当前对话', async () => {
+  const app = harness({ runId: 'prune', kind: 'direct_response', targetNodeId: 'root', nodeId: 'root' }, 'leaf');
+  await app.finish({ conversationId: 'conv-other' });
+  assert.deepEqual(app.snapshots, []);
+});
+
+test('摘要快照中的原用户消息不是新节点，不能把焦点从祖先或兄弟拉回', async () => {
+  for (const tip of ['root', 'sibling']) {
+    const app = harness({
+      runId: 'prune', kind: 'direct_response', anchorNodeId: 'node-new', targetNodeId: 'node-new',
+      metadata: { slash_command: { name: 'prune-summary' } },
+    }, tip);
+    app.store.treeData = { nodes: [
+      { id: 'root', parent_id: null },
+      { id: 'node-new', parent_id: 'root' },
+      { id: 'sibling', parent_id: 'root' },
+    ] };
+    app.patch(landedPatch('root'));
+    await app.flush();
+    assert.equal(app.store.currentNodeId, tip);
+    assert.deepEqual(app.snapshots, []);
+    assert.deepEqual(app.transcriptStateRef.current.items, []);
+  }
+});
+
+for (const [status, label] of [['completed', '成功'], ['error', '失败'], ['stopped', '停止']]) {
+  test(`消息入口的摘要${label}后不覆盖用户的新选择，也不重载历史`, async () => {
+    const app = harness({
+      runId: 'prune', kind: 'direct_response', nodeId: 'source', targetNodeId: 'source',
+      metadata: { slash_command: { name: 'prune-summary' } },
+    }, 'leaf');
+    const streaming = app.start({ content: '/prune-summary node:source', focus_new_node: true });
+    app.acceptStart({
+      run_id: 'prune', kind: 'direct_response', status: 'running',
+      anchor_node_id: 'source', target_node_id: 'source',
+    });
+    await app.flush();
+    assert.equal(app.store.currentNodeId, 'leaf', '摘要只更新已有节点，创建确认也不跳转');
+    app.store.currentNodeId = 'root';
+    await app.finish({ status });
+    app.endStart();
+    await streaming;
+    assert.equal(app.store.currentNodeId, 'root');
+    assert.deepEqual(app.snapshots, []);
+  });
+}
+
+for (const [kind, label] of [['subagent', '后台分叉'], ['workflow', '工作流']]) {
+  test(`${label}的新锚点在创建确认时跟随，运行结束不再次定位`, async () => {
+    const app = harness({ runId: 'side', kind, targetNodeId: null }, 'parent');
+    const streaming = app.start({ content: '/fork 任务', focus_new_node: true });
+    app.acceptStart({
+      run_id: 'side', kind, status: 'running', anchor_node_id: 'new-anchor', target_node_id: null,
+    });
+    await app.flush();
+    assert.equal(app.store.currentNodeId, 'new-anchor');
+    assert.ok(app.requests.some((request) => request.include.includes('tree')));
+    app.store.currentNodeId = 'other';
+    app.endStart();
+    await streaming;
+    assert.equal(app.store.currentNodeId, 'other');
+    assert.deepEqual(app.snapshots, [], '节点变更复用现有历史加载副作用，不额外请求快照');
+  });
+}
+
+test('创建确认较晚或明确不聚焦时，不覆盖节点或对话选择', async () => {
+  for (const mode of ['other-node', 'other-conversation', 'no-focus']) {
+    const app = harness({ runId: 'fork', kind: 'subagent', targetNodeId: null }, 'parent');
+    const streaming = app.start({ content: '/fork 任务', focus_new_node: mode !== 'no-focus' });
+    if (mode === 'other-node') app.store.currentNodeId = 'other';
+    if (mode === 'other-conversation') app.store.currentConversation = { id: 'conv-other' };
+    const selected = app.store.currentNodeId;
+    app.acceptStart({
+      run_id: 'fork', kind: 'subagent', status: 'running', anchor_node_id: 'new-anchor', target_node_id: null,
+    });
+    await app.flush();
+    app.endStart();
+    await streaming;
+    assert.equal(app.store.currentNodeId, selected, mode);
+    assert.deepEqual(app.snapshots, [], mode);
+  }
+});

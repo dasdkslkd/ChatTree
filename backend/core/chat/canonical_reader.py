@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..config.types import Message, Role
 from ..model.usage import add_usage, estimated_usage
 from ..persistence.blob_store import BlobStore
-from ..runs.projector import load_node_run_records, resolve_text
+from ..runs.projector import is_prune_summary_run, load_node_run_records, resolve_text
 
 
 BLOCKING_PLAN_TOOLS = {"ask_user_question", "exit_plan_mode"}
@@ -74,8 +74,13 @@ def messages_by_node(
     for node_id, runs in records_by_node.items():
         messages: List[Message] = []
         for run_id, records in runs:
+            prune_run = is_prune_summary_run(records)
+            completed = bool(records and records[-1].get("record_type") == "run_finished"
+                             and records[-1]["status"] == "completed")
             for record in records:
                 if record.get("record_type") != "message_committed":
+                    continue
+                if prune_run and (not completed or record.get("subtype") != "prune_summary"):
                     continue
                 role = Role(str(record["role"]))
                 audience = str(record["audience"])
@@ -83,7 +88,7 @@ def messages_by_node(
                     "id": str(record["message_id"]),
                     "role": role,
                     "content": resolve_text(record["content"], blobs),
-                    "timestamp": int(float(record["created_at"])),
+                    "timestamp": float(record["created_at"]),
                     "node_id": node_id,
                     "run_id": run_id,
                     "audience": audience,
@@ -226,13 +231,13 @@ def prune_summaries_by_node(
             record.update({
                 "id": str(message.get("id") or ""),
                 "summary": str(message.get("content") or ""),
-                "created_at": int(message.get("timestamp") or 0),
+                "created_at": message["timestamp"],
                 "type": "prune_summary",
                 "status": "completed",
             })
             grouped.setdefault(node_id, []).append(record)
     for summaries in grouped.values():
-        summaries.sort(key=lambda item: int(item.get("created_at") or 0), reverse=True)
+        summaries.reverse()
     return grouped
 
 

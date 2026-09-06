@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import threading
@@ -16,8 +17,9 @@ from backend.api.errors import RequestBoundaryMiddleware, install_error_handlers
 from backend.api.router import api_v1_router
 from backend.core.agents import AgentMailbox, SubagentExecutor
 from backend.core.capabilities.registry import CapabilityRegistry
-from backend.core.capabilities.types import AgentDefinition
-from backend.core.chat.canonical_reader import tool_history_by_node
+from backend.core.capabilities.skill_loader import load_skill_file
+from backend.core.capabilities.types import AgentDefinition, CapabilitySource
+from backend.core.chat.canonical_reader import prune_summaries_by_node, tool_history_by_node
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.command_runtime import CommandExecutor
 from backend.core.config.config import Config, DEFAULT_MODEL_TRANSPORT, cfg
@@ -56,6 +58,12 @@ TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
 
 @pytest.fixture()
 def http_v3_runtime(tmp_path: Path, mock_server):
+    with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
+        yield runtime
+
+
+@contextmanager
+def _open_http_v3_runtime(tmp_path: Path, mock_server):
     base_url, mock_state = mock_server
     previous_config = cfg.data
     runtime_config = {
@@ -64,7 +72,7 @@ def http_v3_runtime(tmp_path: Path, mock_server):
                 "name": "Mock",
                 "base_url": base_url,
                 "api_key": "mock",
-                "models": ["mock-model"],
+                "models": ["mock-model", "kimi-k2.6"],
                 "enabled": True,
             },
         },
@@ -234,12 +242,16 @@ def _start_run(
     *,
     parent_node_id: str | None = None,
     permission_mode: str | None = "default",
+    model_id: str = "mock-model",
+    focus_new_node: bool = True,
+    expected_created: bool = True,
 ) -> dict:
     payload = {
         "content": content,
         "parent_node_id": parent_node_id or conversation["current_node_id"],
         "provider_id": "mock",
-        "model_id": "mock-model",
+        "model_id": model_id,
+        "focus_new_node": focus_new_node,
     }
     if permission_mode is not None:
         payload["tool_permission_mode"] = permission_mode
@@ -248,7 +260,8 @@ def _start_run(
         headers={"Idempotency-Key": key},
         json=payload,
     )
-    assert response.status_code == 202
+    assert response.status_code == (202 if expected_created else 200)
+    assert response.json()["created"] is expected_created
     return response.json()
 
 
@@ -515,6 +528,112 @@ def test_p0_01_test1_runs_through_production_http_and_reloads_from_v3_sql(
         ).fetchone()[0] > 0
 
 
+@pytest.mark.parametrize(
+    ("configured_default", "requested_modes", "expected_modes"),
+    [
+        (None, ("auto_approve", "modify_only"), ("auto_approve", "modify_only")),
+        (None, (None,), ("auto_approve",)),
+        ("ask_always", (None,), ("ask_always",)),
+        (None, ("ask_always", None), ("ask_always", "ask_always")),
+    ],
+    ids=["explicit-per-node", "default-auto-approve", "configured-default", "inherit-parent"],
+)
+def test_message_permission_mode_persists_through_v3_run_records(
+    http_v3_runtime,
+    configured_default,
+    requested_modes,
+    expected_modes,
+):
+    runtime = http_v3_runtime
+    if configured_default is not None:
+        runtime.app.state.config_manager.data["tools"]["default_permission_mode"] = configured_default
+    conversation = _create_conversation(runtime, "节点权限持久化")
+    parent_node_id = conversation["current_node_id"]
+    runs = []
+    for index, requested_mode in enumerate(requested_modes):
+        run = _start_run(
+            runtime,
+            conversation,
+            "test1",
+            f"permission-{index}",
+            parent_node_id=parent_node_id,
+            permission_mode=requested_mode,
+        )
+        assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+        runs.append(run)
+        parent_node_id = run["target_node_id"]
+
+    persistence = SQLitePersistence(runtime.home)
+    run_repository = SQLiteRunRepository(persistence)
+    nodes = {
+        node["id"]: node
+        for node in ChatRepository(persistence).list_nodes(conversation["id"])
+    }
+    for run, expected_mode in zip(runs, expected_modes):
+        records = run_repository.read_records(run["run_id"])
+        assert records[0]["record_type"] == "run_opened"
+        assert records[0]["context"]["permission_mode"] == expected_mode
+        assert records[-1]["record_type"] == "run_finished"
+        assert nodes[run["target_node_id"]]["tool_permission_mode"] == expected_mode
+
+
+def test_concurrent_message_runs_keep_sibling_history_and_model_context_isolated(
+    http_v3_runtime,
+):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime)
+    parent_node_id = conversation["current_node_id"]
+    prompts = ["test8 stop_window=1 branch=A", "test8 stop_window=1 branch=B"]
+
+    async def start_siblings():
+        return await asyncio.gather(*(
+            asyncio.to_thread(
+                _start_run,
+                runtime,
+                conversation,
+                prompt,
+                f"concurrent-{index}",
+                parent_node_id=parent_node_id,
+            )
+            for index, prompt in enumerate(prompts)
+        ))
+
+    runs = asyncio.run(start_siblings())
+    assert len({run["run_id"] for run in runs}) == 2
+    assert len({run["target_node_id"] for run in runs}) == 2
+    for run in runs:
+        assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+
+    state = runtime.mock_state.snapshot()
+    assert state["peak_streams"] == 2
+    assert state["stream_request_count"] == 2
+    assert sorted(
+        [message["content"] for message in request["messages"] if message["role"] == "user"]
+        for request in state["requests"] if request["stream"]
+    ) == [[prompt] for prompt in prompts]
+
+    reloaded = runtime.chat_manager.get_conversation(conversation["id"])
+    siblings = [node for node in reloaded.nodes.values() if node["id"] != parent_node_id]
+    assert {node["id"] for node in siblings} == {run["target_node_id"] for run in runs}
+    assert {node["parent_id"] for node in siblings} == {parent_node_id}
+    repository = SQLiteRunRepository(runtime.persistence)
+    for run, prompt in zip(runs, prompts):
+        assert repository.read_records(run["run_id"])[-1]["record_type"] == "run_finished"
+        response = runtime.client.get(
+            f"/api/v1/conversations/{conversation['id']}/transcript",
+            params={"node_id": run["target_node_id"]},
+        )
+        assert response.status_code == 200
+        assert [
+            (item["type"], item.get("content"))
+            for item in response.json()["items"]
+            if item["type"] in {"user_message", "assistant_answer"}
+        ] == [
+            ("user_message", prompt),
+            ("assistant_answer", "test8 前半段。test8 后半段。"),
+        ]
+
+
 def test_p0_02_reasoning_precedes_answer_and_completed_projection_is_stable(
     http_v3_runtime,
 ):
@@ -700,6 +819,52 @@ def test_p0_06_07_stop_cancels_provider_without_fabricating_late_content(
         assert transcript.json()["items"][-1]["type"] == "run_status"
 
 
+def test_p0_06a_stop_before_first_stream_event_uses_persisted_request(
+    http_v3_runtime,
+    monkeypatch,
+):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime)
+    original_stream = runtime.chat_manager.send_message_stream
+    entered = threading.Event()
+    release = runtime.client.portal.call(asyncio.Event)
+
+    async def gated_stream(**kwargs):
+        entered.set()
+        await release.wait()
+        async for chunk in original_stream(**kwargs):
+            yield chunk
+
+    monkeypatch.setattr(runtime.chat_manager, "send_message_stream", gated_stream)
+    run = _start_run(runtime, conversation, "test1", "p0-stop-before-first-event")
+    assert entered.wait(5)
+    registry = runtime.app.state.producer_registry
+    assert run["target_node_id"]
+    assert registry.task_for(run["run_id"]) is not None
+    assert runtime.mock_state.stream_request_count == 0
+
+    stopped = runtime.client.post(f"/api/v1/runs/{run['run_id']}/stop")
+    assert stopped.status_code == 200
+    assert runtime.run_manager.get_run(run["run_id"])["status"] == "stopping"
+    assert runtime.mock_state.stream_request_count == 0
+
+    runtime.client.portal.call(release.set)
+    finished = _wait_finished(runtime, run["run_id"])
+    assert finished["status"] == "cancelled"
+    records = _records(runtime, run["run_id"])
+    assert not [
+        record
+        for record in records
+        if record["record_type"] == "message_committed"
+        and record["role"] == "assistant"
+        and record["audience"] == "both"
+    ]
+    assert [record["record_type"] for record in records].count("run_finished") == 1
+    assert records[-1]["status"] == "cancelled"
+    assert runtime.mock_state.stream_request_count == 0
+    _wait_value(lambda: registry.task_for(run["run_id"]) is None)
+
+
 def test_p0_08_09_http_disconnect_resumes_without_stopping_producer(
     http_v3_runtime,
 ):
@@ -737,6 +902,48 @@ def test_p0_08_09_http_disconnect_resumes_without_stopping_producer(
     revisions = [
         event["revision"]
         for event in [*first_events, *resumed]
+        if event.get("type") == "transcript_patch"
+    ]
+    assert revisions == list(range(revisions[0], revisions[0] + len(revisions)))
+    records = _records(runtime, run["run_id"])
+    assert [record["record_index"] for record in records] == list(range(len(records)))
+
+
+def test_p0_09_http_reconnect_from_zero_replays_then_continues_live(
+    http_v3_runtime,
+):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime)
+    run = _start_run(
+        runtime,
+        conversation,
+        "test8 stop_window=0.5",
+        "p0-09-from-zero",
+    )
+
+    status, first_body, _cursor = runtime.client.portal.call(
+        _disconnect_http_stream,
+        runtime.app,
+        runtime.run_manager,
+        run["run_id"],
+        2,
+    )
+    assert status == 200
+    assert b"data: [DONE]" not in first_body
+    assert runtime.mock_state.snapshot()["active_streams"] == 1
+    first_events = [
+        json.loads(line.removeprefix("data: "))
+        for line in first_body.decode("utf-8").splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+
+    reconnected = _stream_events(runtime, run["run_id"], from_revision=0)
+    finished = _wait_finished(runtime, run["run_id"])
+    assert finished["status"] == "completed"
+    assert "test8 后半段。" in json.dumps(reconnected, ensure_ascii=False)
+    revisions = [
+        event["revision"]
+        for event in [*first_events, *reconnected]
         if event.get("type") == "transcript_patch"
     ]
     assert revisions == list(range(revisions[0], revisions[0] + len(revisions)))
@@ -1355,10 +1562,413 @@ def test_p0_17_18_19_large_result_is_identical_active_and_completed_and_fails_cl
     assert corrupt.status_code == 500
 
 
-def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runtime):
+def test_http_initial_user_record_persists_skill_selection(tmp_path, mock_server):
+    skill = load_skill_file(
+        Path(__file__).resolve().parents[2] / "mock_provider" / "skills" / "mock-history" / "SKILL.md",
+        source=CapabilitySource.SYSTEM,
+    )
+    assert skill is not None
+    with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
+        runtime.chat_manager.capability_registry.add_capabilities([skill])
+        conversation = _create_conversation(runtime, "技能持久化")
+        first = _start_run(runtime, conversation, "test_skill_context $mock-history", "skill-first")
+        assert _wait_finished(runtime, first["run_id"])["status"] == "completed"
+        user = next(record for record in _records(runtime, first["run_id"])
+                    if record["record_type"] == "message_committed" and record["role"] == "user")
+        assert user["active_skill_names"] == ["mock-history"]
+
+    # 关闭全部运行器并重建应用；继承只能来自持久化记录，不来自旧管理器。
+    with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
+        runtime.chat_manager.capability_registry.add_capabilities([skill])
+        second = _start_run(runtime, conversation, "test_skill_context 继续", "skill-second",
+                            parent_node_id=first["target_node_id"])
+        assert _wait_finished(runtime, second["run_id"])["status"] == "completed"
+        user = next(record for record in _records(runtime, second["run_id"])
+                    if record["record_type"] == "message_committed" and record["role"] == "user")
+        assert user["active_skill_names"] == ["mock-history"]
+        other = _start_run(runtime, conversation, "test_skill_isolation 继续", "skill-other-branch")
+        assert _wait_finished(runtime, other["run_id"])["status"] == "completed"
+        user = next(record for record in _records(runtime, other["run_id"])
+                    if record["record_type"] == "message_committed" and record["role"] == "user")
+        assert user.get("active_skill_names", []) == []
+        assert runtime.mock_state.errors == 0
+
+
+@pytest.mark.parametrize("content, branch_count", [
+    ("echo:相同输入", 0),
+    ("/prune-summary focus storage", 11),
+])
+def test_http_identical_messages_have_distinct_ids_but_retries_reuse_records(http_v3_runtime, content, branch_count):
+    runtime = http_v3_runtime
+    runtime.mock_state.config.update(script="test_prune_summary", chunk_size=4096)
+    conversation = _create_conversation(runtime, "消息身份与请求幂等")
+    for index in range(branch_count):
+        branch = _start_run(runtime, conversation, f"echo:branch {index} " + "分支证据" * 1600, f"identity-branch-{index}")
+        assert _wait_finished(runtime, branch["run_id"])["status"] == "completed"
+
+    runs = []
+    messages = []
+    for key in ("identity-first", "identity-second"):
+        run = _start_run(runtime, conversation, content, key)
+        assert run["created"] is True
+        assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+        records = _records(runtime, run["run_id"])
+        replay = _start_run(runtime, conversation, content, key, expected_created=False)
+        assert replay["created"] is False
+        assert replay["run_id"] == run["run_id"]
+        assert _records(runtime, run["run_id"]) == records
+        runs.append(run)
+        messages.append(next(record for record in records
+                             if record["record_type"] == "message_committed"
+                             and record["content"] == {"inline": content}))
+
+    assert runs[0]["run_id"] != runs[1]["run_id"]
+    assert _records(runtime, runs[0]["run_id"])[0]["request_fingerprint"] == _records(runtime, runs[1]["run_id"])[0]["request_fingerprint"]
+    assert messages[0]["message_id"] != messages[1]["message_id"]
+    for run in runs:
+        items = runtime.client.get(
+            f"/api/v1/conversations/{conversation['id']}/transcript",
+            params={"node_id": run["target_node_id"]},
+        ).json()["items"]
+        assert len({item["id"] for item in items}) == len(items)
+        commands = [item for item in items if item.get("content") == content]
+        expected = [] if content.startswith("/prune-summary") else [messages[runs.index(run)]]
+        assert [item["message_id"] for item in commands] == [message["message_id"] for message in expected]
+        assert [item["created_at"] for item in commands] == [message["created_at"] for message in expected]
+        if content.startswith("/prune-summary"):
+            assert all(message["audience"] == "internal" for message in messages)
+            assert [item["run_id"] for item in items if item["type"] == "prune_summary"] == [run["run_id"] for run in runs]
+            assert not any(item["type"] in {"user_message", "assistant_answer"} for item in items)
+
+
+def test_http_prune_summary_preserves_branch_digests(http_v3_runtime):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime, "剪枝摘要持久化")
+    runtime.mock_state.config.update(script="test_prune_summary", chunk_size=4096)
+    children = []
+    # 每条用户/助手正文分别截取 6000 字，11 个真实分支超过 120000 字预算。
+    for index in range(11):
+        child = _start_run(runtime, conversation, f"echo:branch {index} " + "分支证据" * 1600, f"prune-child-{index}")
+        assert _wait_finished(runtime, child["run_id"])["status"] == "completed"
+        children.append(child["target_node_id"])
+    request_count = runtime.mock_state.request_count
+    run = _start_run(runtime, conversation, "/prune-summary focus storage", "prune-digests")
+    assert _wait_finished(runtime, run["run_id"], timeout=15)["status"] == "completed"
+    record = next(record for record in _records(runtime, run["run_id"])
+                  if record.get("subtype") == "prune_summary")
+    digests = record["data"]["branch_digests"]
+    assert {digest["direct_child_node_id"] for digest in digests} == set(children)
+    assert len(digests) == len(children)
+    assert digests[0]["direct_child_node_id"] == children[-1]
+    assert [digest["branch_order"] for digest in digests] == list(range(1, 12))
+    assert all(digest["digest"] == f"MOCK_BRANCH_DIGEST {digest['direct_child_node_id']}" for digest in digests)
+    assert record["data"]["user_instructions"] == "focus storage"
+    requests = runtime.mock_state.snapshot()["requests"][request_count:]
+    assert len(requests) == 12
+    assert all(request["stream"] for request in requests)
+    assert all(not request["tools"] for request in requests)
+    sent_bundle = json.loads(requests[-1]["messages"][-1]["content"].split("\nPacket bundle:\n")[1].split("\nReturn only")[0])
+    assert sent_bundle["branch_digests"] == digests
+    assert "branch_packets" not in sent_bundle
+    reopened = ChatRepository(runtime.persistence)
+    summary = prune_summaries_by_node(
+        reopened, conversation["id"], [conversation["current_node_id"]],
+    )[conversation["current_node_id"]][0]
+    assert summary["branch_digests"] == record["data"]["branch_digests"]
+
+
+@pytest.mark.parametrize("entry", ["message", "direct"])
+def test_http_prune_summary_uses_selected_node_and_real_provider_context(http_v3_runtime, entry):
+    runtime = http_v3_runtime
+    runtime.mock_state.config.update(script="test_prune_summary", chunk_size=4096)
+    conversation = _create_conversation(runtime, "剪枝摘要注入位置")
+    parent = _start_run(runtime, conversation, "echo:来源节点输出", "prune-parent")
+    assert _wait_finished(runtime, parent["run_id"])["status"] == "completed"
+    child = _start_run(runtime, conversation, "echo:原始分支内容", "prune-covered-child", parent_node_id=parent["target_node_id"])
+    assert _wait_finished(runtime, child["run_id"])["status"] == "completed"
+    if entry == "message":
+        run = _start_run(runtime, conversation, f"/prune-summary node:{parent['target_node_id']}", "prune-selected",
+                         parent_node_id=child["target_node_id"], focus_new_node=False)
+    else:
+        response = runtime.client.post(
+            f"/api/v1/conversations/{conversation['id']}/nodes/{parent['target_node_id']}/prune-summary",
+            json={"provider_id": "mock", "model_id": "mock-model"},
+        )
+        assert response.status_code == 200
+        assert response.json()["parent_node_id"] == parent["target_node_id"]
+        run = next(run for run in runtime.run_manager.list_runs(conversation["id"]) if run["kind"] == "direct_response")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    assert run["target_node_id"] == run["anchor_node_id"] == parent["target_node_id"]
+    records = _records(runtime, run["run_id"])
+    assert not any(record.get("role") == "assistant" for record in records)
+    restored = runtime.chat_manager.get_conversation(conversation["id"])
+    assert restored.current_node_id == child["target_node_id"]
+    assert len(restored.nodes) == 3
+    transcript = runtime.client.get(f"/api/v1/conversations/{conversation['id']}/transcript",
+                                    params={"node_id": child["target_node_id"]}).json()["items"]
+    assert [item["type"] for item in transcript] == ["user_message", "assistant_answer", "prune_summary", "user_message", "assistant_answer"]
+    assert transcript[2]["run_id"] == run["run_id"]
+    followup = _start_run(runtime, conversation, "test_after_prune_summary", "prune-followup", parent_node_id=child["target_node_id"])
+    assert _wait_finished(runtime, followup["run_id"])["status"] == "completed"
+    sent = runtime.mock_state.snapshot()["requests"][-1]["messages"]
+    contents = [message.get("content") for message in sent]
+    summary = next(content for content in contents if "MOCK_PRUNE_SUMMARY" in str(content))
+    assert sum("MOCK_PRUNE_SUMMARY" in str(content) for content in contents) == 1
+    assert contents.index("来源节点输出") < contents.index(summary) < contents.index("原始分支内容")
+    sibling = _start_run(runtime, conversation, "test_without_prune_summary", "prune-sibling")
+    assert _wait_finished(runtime, sibling["run_id"])["status"] == "completed"
+    assert runtime.mock_state.errors == 0
+
+
+@pytest.mark.parametrize("phase", ["first_token", "partial_output", "retry"])
+def test_http_prune_summary_stop_cancels_provider_and_discards_summary(http_v3_runtime, phase):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime, "剪枝摘要停止")
+    branch = _start_run(runtime, conversation, "echo:保留原始分支", "prune-stop-branch")
+    assert _wait_finished(runtime, branch["run_id"])["status"] == "completed"
+    transport = runtime.app.state.config_manager.data["model_transport"]
+    transport.update(retry_base_delay_seconds=0.3, retry_max_delay_seconds=0.3,
+                     max_stream_retries=20)
+    runtime.mock_state.config.update(
+        script="test6" if phase == "retry" else "test_prune_summary",
+        fail_first=1000,
+        first_token_delay_ms=2000 if phase == "first_token" else 0,
+        inter_chunk_delay_ms=100 if phase == "partial_output" else 0,
+        chunk_size=1,
+    )
+    before = runtime.mock_state.snapshot()
+    run = _start_run(runtime, conversation, "/prune-summary", "prune-stop")
+    _wait_value(lambda: runtime.mock_state.request_count > before["request_count"])
+    if phase == "partial_output":
+        _wait_value(lambda: runtime.mock_state.bytes_sent > before["bytes_sent"] + 500)
+    response = runtime.client.post(f"/api/v1/runs/{run['run_id']}/stop")
+    assert response.status_code == 200
+    assert _wait_finished(runtime, run["run_id"], timeout=1)["status"] == "cancelled"
+    _wait_value(lambda: runtime.app.state.producer_registry.task_for(run["run_id"]) is None)
+    _wait_value(lambda: runtime.mock_state.snapshot()["active_streams"] == 0)
+    stopped_count = runtime.mock_state.request_count
+    # 上游恢复后也不能重试、把晚到内容提交为摘要。
+    runtime.mock_state.config.update(script="test_prune_summary", first_token_delay_ms=0,
+                                     inter_chunk_delay_ms=0)
+    time.sleep(0.4)
+    assert stopped_count == before["request_count"] + 1 == runtime.mock_state.request_count
+    assert runtime.mock_state.snapshot()["requests"][-1]["stream"] is True
+    records = _records(runtime, run["run_id"])
+    assert [record["record_type"] for record in records] == [
+        "run_opened", "message_committed", "run_stop_requested",
+        "run_status_changed", "run_finished",
+    ]
+    assert records[-1]["status"] == "cancelled"
+    assert runtime.run_repository.get_run(run["run_id"])["committed_at"] is not None
+    assert not runtime.run_manager.journal.path_for(conversation["id"], run["run_id"]).exists()
+    assert runtime.client.get("/api/v1/runs/active").json() == []
+    restored = TranscriptAssembler(runtime.persistence).snapshot(
+        conversation["id"], branch["target_node_id"],
+    )["items"]
+    assert not any(item["type"] == "prune_summary" for item in restored)
+    assert sum(item["type"] == "run_status" for item in restored) == 1
+    assert any(item.get("content") == "保留原始分支" for item in restored)
+
+
+@pytest.mark.parametrize("focus_new_node", [False, True])
+def test_http_auto_compact_uses_reported_usage_and_reparents_reserved_node(http_v3_runtime, focus_new_node):
+    runtime = http_v3_runtime
+    response = runtime.client.put("/api/v1/config", json={"context_window": 200_000})
+    assert response.status_code == 200
+    runtime.mock_state.config["script"] = "test_compact_summary"
+    conversation = _create_conversation(runtime, "真实上游用量触发压缩")
+    first = _start_run(runtime, conversation, "test_auto_compact", "compact-first")
+    assert _wait_finished(runtime, first["run_id"])["status"] == "completed"
+    other = _start_run(runtime, conversation, "echo:无关分支", "compact-other")
+    assert _wait_finished(runtime, other["run_id"])["status"] == "completed"
+    second = _start_run(runtime, conversation, "test_after_compact", "compact-second",
+                        parent_node_id=first["target_node_id"], focus_new_node=focus_new_node)
+    assert _wait_finished(runtime, second["run_id"])["status"] == "completed"
+    child = next(record for record in _records(runtime, second["run_id"])
+                 if record["record_type"] == "child_run_started")
+    assert child["kind"] == "direct_response"
+    compact_records = _records(runtime, child["child_run_id"])
+    assert compact_records[0]["created_by_run_id"] == second["run_id"]
+    assert compact_records[-1]["status"] == "completed"
+    assert next(record for record in compact_records if record.get("subtype") == "compact_boundary")["data"]["trigger"] == "auto"
+    compact_usage = next(record["usage"] for record in compact_records if "usage" in record)
+    assert compact_usage["total_tokens"] == 42
+    tree_response = runtime.client.get(f"/api/v1/conversations/{conversation['id']}/tree")
+    assert tree_response.status_code == 200
+    compact_node = next(node for node in tree_response.json()["nodes"] if node["id"] == child["target_node_id"])
+    assert compact_node["user_subtype"] == "compact_summary"
+    assert compact_node["user_content"] == ""
+
+    restored = runtime.chat_manager.get_conversation(conversation["id"])
+    assert restored.current_node_id == (second["target_node_id"] if focus_new_node else other["target_node_id"])
+    chain = restored.get_node_chain(second["target_node_id"])
+    assert [node["id"] for node in chain[-3:]] == [first["target_node_id"], child["target_node_id"], second["target_node_id"]]
+    assert chain[-1]["depth"] == chain[-2]["depth"] + 1
+    assert chain[-1]["usage"]["branch_usage"]["total_tokens"] == 180_057
+    assert chain[-1]["usage"]["active_context_usage"]["total_tokens"] == 15
+
+    third = _start_run(runtime, conversation, "test_after_compact", "compact-third",
+                       parent_node_id=second["target_node_id"])
+    assert _wait_finished(runtime, third["run_id"])["status"] == "completed"
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len([request for request in requests if not request["stream"]]) == 1
+    assert "MOCK_COMPACT_MEMORY" in json.dumps(requests[-1]["messages"], ensure_ascii=False)
+    assert "仅用于生成摘要的草稿" not in json.dumps(requests[-1]["messages"], ensure_ascii=False)
+
+
+def test_http_manual_compact_keeps_reported_summary_usage(http_v3_runtime):
+    runtime = http_v3_runtime
+    runtime.mock_state.config["script"] = "test_compact_summary"
+    conversation = _create_conversation(runtime, "手动压缩用量")
+    first = _start_run(runtime, conversation, "test_auto_compact", "manual-compact-first")
+    assert _wait_finished(runtime, first["run_id"])["status"] == "completed"
+    response = runtime.client.post(f"/api/v1/conversations/{conversation['id']}/compact", json={
+        "model_id": "mock-model", "provider_id": "mock",
+    })
+    assert response.status_code == 200
+    compact = response.json()
+    assert compact["tokens_used"] == 42
+    assert compact["trigger"] == "manual"
+    tree_response = runtime.client.get(f"/api/v1/conversations/{conversation['id']}/tree")
+    assert tree_response.status_code == 200
+    compact_node = next(node for node in tree_response.json()["nodes"] if node["id"] == compact["node_id"])
+    assert compact_node["user_subtype"] == "compact_summary"
+    assert compact_node["user_content"] == ""
+    second = _start_run(runtime, conversation, "test_after_compact", "manual-compact-second",
+                        parent_node_id=compact["node_id"])
+    assert _wait_finished(runtime, second["run_id"])["status"] == "completed"
+    restored = runtime.chat_manager.get_conversation(conversation["id"])
+    assert restored.nodes[compact["node_id"]]["usage"]["turn_usage"]["total_tokens"] == 42
+    assert restored.nodes[second["target_node_id"]]["usage"]["branch_usage"]["total_tokens"] == 180_057
+
+
+def test_http_native_reasoning_survives_runtime_reopen(tmp_path, mock_server):
+    with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
+        (runtime.home / "hello.txt").write_text("MOCK_FILE_SENTINEL_HELLO", encoding="utf-8")
+        conversation = _create_conversation(runtime, "原生推理续接")
+        first = _start_run(runtime, conversation, "test_reasoning_history", "reasoning-first", model_id="kimi-k2.6")
+        assert _wait_finished(runtime, first["run_id"])["status"] == "completed"
+        assistants = [record for record in _records(runtime, first["run_id"])
+                      if record["record_type"] == "message_committed" and record["role"] == "assistant"]
+        assert [record["reasoning"]["inline"] for record in assistants] == ["MOCK_REASONING_STEP_1", "MOCK_REASONING_STEP_2"]
+        continuation = runtime.mock_state.snapshot()["requests"][1]["messages"]
+        tool_call = next(message for message in continuation if message.get("tool_calls"))
+        assert tool_call["reasoning_content"] == "MOCK_REASONING_STEP_1"
+        assert next(message for message in continuation if message["role"] == "tool")["tool_call_id"] == tool_call["tool_calls"][0]["id"]
+
+    with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
+        second = _start_run(runtime, conversation, "test_reasoning_replay", "reasoning-second",
+                            parent_node_id=first["target_node_id"], model_id="kimi-k2.6")
+        assert _wait_finished(runtime, second["run_id"])["status"] == "completed"
+        replayed = [message for message in runtime.mock_state.snapshot()["requests"][-1]["messages"]
+                    if message["role"] == "assistant"]
+        assert [message["reasoning_content"] for message in replayed] == ["MOCK_REASONING_STEP_1", "MOCK_REASONING_STEP_2"]
+        assert runtime.mock_state.errors == 0
+
+
+def test_http_prompt_commands_are_expanded_only_in_provider_requests(http_v3_runtime):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime, "斜杠命令真实请求")
+    source = _start_run(runtime, conversation, "echo:MOCK_REFER_SOURCE", "refer-source")
+    assert _wait_finished(runtime, source["run_id"])["status"] == "completed"
+    for index, (script, command) in enumerate([
+        ("test_review_context", "/review MOCK_REVIEW_TARGET"),
+        ("test_refer_context", f"/refer node:{source['target_node_id']} MOCK_REFER_QUESTION"),
+    ]):
+        runtime.mock_state.config["script"] = script
+        run = _start_run(runtime, conversation, command, f"prompt-{index}")
+        assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+        user = next(record for record in _records(runtime, run["run_id"])
+                    if record["record_type"] == "message_committed" and record["role"] == "user")
+        assert user["content"] == {"inline": command}
+        assert runtime.mock_state.snapshot()["requests"][-1]["messages"][-1]["content"] != command
+
+
+def test_http_upstream_rejection_before_output_does_not_create_an_assistant(http_v3_runtime):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime, "上游拒绝缺失上下文")
+    run = _start_run(runtime, conversation, "test_after_compact", "missing-summary")
+    finished = _wait_finished(runtime, run["run_id"])
+    assert finished["status"] == "failed"
+    records = _records(runtime, run["run_id"])
+    assert [record["role"] for record in records if record["record_type"] == "message_committed"] == ["user"]
+    assert records[-1]["record_type"] == "run_finished"
+    assert "MOCK_COMPACT_MEMORY" in json.dumps(records[-1], ensure_ascii=False)
+    # 现有适配器会精简参数重发；三种请求都不能绕过缺失上下文的校验。
+    assert runtime.mock_state.errors == runtime.mock_state.stream_request_count == 3
+
+
+def test_http_idle_timeout_resumes_from_persisted_partial_output(http_v3_runtime):
+    runtime = http_v3_runtime
+    response = runtime.client.put("/api/v1/config", json={
+        "model_transport": {"stream_idle_timeout_seconds": 0.2},
+    })
+    assert response.status_code == 200
+    runtime.mock_state.config["script"] = "test_stream_resume_tail"
+    conversation = _create_conversation(runtime, "流式超时自动续写")
+    run = _start_run(runtime, conversation, "test8 stop_window=1", "timeout-resume")
+    parent_events = _stream_events(runtime, run["run_id"])
+    discoveries = [event for event in parent_events if event["type"] == "run_discovered"]
+    assert len(discoveries) == 1
+    discovery = discoveries[0]
+    assert discovery["source_run_id"] == run["run_id"]
+    assert discovery["run"]["kind"] == "chat"
+    assert _wait_finished(runtime, run["run_id"])["status"] == "failed"
+    first_records = _records(runtime, run["run_id"])
+    assistant = next(record for record in first_records
+                     if record["record_type"] == "message_committed" and record["role"] == "assistant")
+    assert assistant["content"] == {"inline": "test8 前半段。"}
+    child = runtime.run_repository.get_run(discovery["run"]["run_id"])
+    assert _wait_finished(runtime, child["id"])["status"] == "completed"
+    child = runtime.run_repository.get_run(child["id"])
+    assert child["target_node_id"] == run["target_node_id"]
+    assert child["cancellation_parent_run_id"] == run["run_id"]
+    child_records = _records(runtime, child["id"])
+    child_events = _stream_events(runtime, child["id"])
+    items = []
+    # 按页面的顺序消费真实接口增量，无需先加载终态快照或直接查询子运行列表。
+    for event in [*parent_events, *child_events]:
+        if event["type"] != "transcript_patch":
+            continue
+        for operation in event["operations"]:
+            if operation["op"] == "remove":
+                items = [item for item in items if item["id"] != operation["id"]]
+            else:
+                items = [item for item in items if item["id"] != operation["item"]["id"]]
+                items.insert(operation["index"], operation["item"])
+    live_answers = "".join(item["content"] for item in items if item["type"] == "assistant_answer")
+    assert live_answers == "test8 前半段。自动续写的后半段。"
+    assert not any(item["type"] == "run_status" for item in items)
+    replay = _stream_events(runtime, run["run_id"])
+    assert next(event for event in replay if event["type"] == "run_discovered")["run"]["run_id"] == child["id"]
+    hidden_user = next(record for record in child_records
+                       if record["record_type"] == "message_committed" and record["role"] == "user")
+    assert hidden_user["audience"] == "model"
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 2
+    continuation = requests[-1]["messages"]
+    assert next(message for message in reversed(continuation) if message["role"] == "user")["content"] == "Continue from where you left off."
+    # 按规范运行顺序保留半段输出，再交给模型新的续写指令。
+    assert continuation[-2]["role"] == "assistant"
+    assert continuation[-2]["content"] == "test8 前半段。"
+    assert continuation[-1] == {"role": "user", "content": "Continue from where you left off."}
+    snapshot = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
+    answers = "".join(item["content"] for item in snapshot["items"] if item["type"] == "assistant_answer")
+    assert answers.count("test8 前半段。") == 1
+    assert answers.count("自动续写的后半段。") == 1
+    assert "test8 后半段。" not in answers
+    assert not any(item["type"] == "run_status" for item in snapshot["items"])
+    assert "Continue from where you left off." not in json.dumps(snapshot, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("command,partial,expected_tokens", [
+    ("test9 prompt_tokens=123 completion_tokens=17", "test9 不完整输出。", 140),
+    ("test10", "test10 部分输出。", None),
+])
+def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runtime, command, partial, expected_tokens):
     runtime = http_v3_runtime
     conversation = _create_conversation(runtime, "P1 chat failure")
-    run = _start_run(runtime, conversation, "test9", "p1-chat-failed")
+    run = _start_run(runtime, conversation, command, "p1-chat-failed")
 
     finished = _wait_finished(runtime, run["run_id"])
     records = _records(runtime, run["run_id"])
@@ -1369,9 +1979,31 @@ def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runt
         record["role"]
         for record in records
         if record["record_type"] == "message_committed"
-    ] == ["user"]
+    ] == ["user", "assistant"]
+    assistant = next(record for record in records
+                     if record["record_type"] == "message_committed" and record["role"] == "assistant")
+    assert assistant["content"] == {"inline": partial}
+    if expected_tokens is not None:
+        assert assistant["usage"]["total_tokens"] == expected_tokens
+        assert assistant["usage"]["input_tokens"] == 123
+        assert assistant["usage"]["output_tokens"] == 17
+    else:
+        # 断流没有上游 usage；保留现有适配器的估算值，不伪造供应商用量。
+        assert assistant["usage"]["total_tokens"] > 0
+        assert assistant["usage"]["output_tokens"] > 0
     assert records[-1]["record_type"] == "run_finished"
     assert records[-1]["status"] == RunStatus.FAILED.value
+    assert runtime.mock_state.stream_request_count == 1
+    transcript = runtime.client.get(
+        f"/api/v1/conversations/{conversation['id']}/transcript",
+        params={"node_id": run["target_node_id"]},
+    )
+    assert transcript.status_code == 200
+    answer = next(item for item in transcript.json()["items"] if item["type"] == "assistant_answer")
+    assert answer["content"] == partial
+    reopened = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
+    assert next(item for item in reopened["items"] if item["type"] == "assistant_answer")["content"] == partial
+    assert transcript.json()["items"][-1]["type"] == "run_status"
     with runtime.persistence.connect() as connection:
         binding = connection.execute(
             "SELECT node_id, ordinal FROM node_runs WHERE run_id = ?",

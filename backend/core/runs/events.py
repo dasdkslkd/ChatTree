@@ -475,6 +475,7 @@ class RunEventSequence:
     run_result_seen: bool = False
     open_workflow_phases: list[str] = field(default_factory=list)
     has_final_assistant: bool = False
+    has_prune_summary: bool = False
     compact_boundaries: set[str] = field(default_factory=set)
 
     def append(self, row: Any) -> None:
@@ -526,6 +527,10 @@ class RunEventSequence:
                 boundary_id = str((data.get("data") or {})["boundary_message_id"])
                 if boundary_id not in self.compact_boundaries:
                     raise ValueError("compact_summary references an unknown boundary")
+            elif subtype == "prune_summary":
+                if self.kind != RunKind.DIRECT_RESPONSE.value or self.has_prune_summary:
+                    raise ValueError("prune_summary requires a direct_response run with a single summary")
+                self.has_prune_summary = True
             if data["role"] == "assistant":
                 tool_calls = list(data.get("tool_calls") or [])
                 for call in tool_calls:
@@ -629,7 +634,9 @@ class RunEventSequence:
                     RunKind.SUBAGENT.value,
                     RunKind.WORKFLOW_STEP.value,
                     RunKind.DIRECT_RESPONSE.value,
-                } and not self.has_final_assistant:
+                } and not self.has_final_assistant and not (
+                    self.kind == RunKind.DIRECT_RESPONSE.value and self.has_prune_summary
+                ):
                     raise ValueError("completed model run requires a final assistant message")
                 if self.kind == RunKind.WORKFLOW.value and self.open_workflow_phases:
                     raise ValueError("completed workflow has unfinished phases")
@@ -737,6 +744,8 @@ def _validate_message_committed(data: Mapping[str, Any]) -> None:
             str(data["audience"]),
             _mapping(data["data"], "data"),
         )
+        if subtype == "prune_summary" and not _stored_text_has_content(data["content"]):
+            raise ValueError("prune_summary content must be non-empty")
     elif "data" in data:
         raise ValueError("data is only valid for registered message subtypes")
     if "reasoning" in data:
@@ -934,7 +943,7 @@ def _validate_child_run_started(data: Mapping[str, Any]) -> None:
         "child_run_started",
     )
     _string(data["child_run_id"], "child_run_id")
-    _enum(data["kind"], {"subagent", "workflow_step", "command", "workflow"}, "kind")
+    _enum(data["kind"], {"chat", "subagent", "workflow_step", "command", "workflow", "direct_response"}, "kind")
     _string(data["summary"], "summary", allow_empty=True)
     _number(data["created_at"], "created_at", minimum=0)
     if "ref" in data:

@@ -18,7 +18,9 @@ require.extensions['.ts'] = function loadTs(module, filename) {
 };
 
 const {
+  getBranchNodeIds,
   isDetachedRunView,
+  isPruneSummaryRun,
   getStoppableRunIdsForSelectedBranch,
   isRunBlockingSelectedBranch,
   isRunStoppableFromSelectedBranch,
@@ -273,6 +275,31 @@ function testOnlyChatRunsPatchMainConversation() {
   assert.equal(shouldPatchRunIntoMainConversation(chatRun({ kind: 'direct_response' })), false);
 }
 
+function testPruneSummaryUsesSelectedNodeAndTreeMembership() {
+  const nodes = [
+    { id: 'root', parent_id: null },
+    { id: 'source', parent_id: 'root' },
+    { id: 'leaf', parent_id: 'source' },
+    { id: 'sibling', parent_id: 'root' },
+  ];
+  const branch = getBranchNodeIds(nodes, 'leaf');
+  assert.deepEqual([...branch], ['leaf', 'source', 'root'], '没有可见消息的根节点仍属于当前分支');
+  const run = chatRun({
+    kind: 'direct_response', anchorNodeId: 'source', targetNodeId: 'source',
+    metadata: { slash_command: { name: 'prune-summary' } },
+  });
+  assert.equal(isPruneSummaryRun(run), true);
+  assert.equal(shouldPatchRunIntoMainConversation(run), true);
+  assert.equal(isDetachedRunView(run, 'leaf', branch), false, '摘要不能再显示一份旁路运行卡片');
+  assert.equal(isRunVisibleInSelectedTranscript(run, 'leaf', branch), true);
+  assert.equal(isRunStoppableFromSelectedBranch(run, 'leaf', branch), true);
+  assert.equal(isRunBlockingSelectedBranch(run, 'leaf', branch), false);
+  assert.equal(isRunStoppableFromSelectedBranch(run, 'sibling', getBranchNodeIds(nodes, 'sibling')), false);
+  assert.equal(isRunStoppableFromSelectedBranch({ ...run, status: 'completed' }, 'leaf', branch), false);
+  assert.equal(isRunStoppableFromSelectedBranch({ ...run, targetNodeId: 'root', anchorNodeId: 'root' }, 'leaf', branch), true);
+  assert.equal(isPruneSummaryRun({ ...run, metadata: {}, pendingUserMessage: '/prune-summary' }), false, '不能按正文关键词识别操作');
+}
+
 testChildRunIsHiddenFromParentTranscript();
 testChildRunIsVisibleOnItsOwnBranch();
 testExistingBranchRunIsVisibleWhenTargetIsInHistory();
@@ -290,5 +317,6 @@ testCommandRunIsSideViewAndStoppableFromAnchor();
 testSubagentWithTargetNodeStillUsesSideView();
 testCurrentBranchStopIncludesCancellationChildTreeOnly();
 testOnlyChatRunsPatchMainConversation();
+testPruneSummaryUsesSelectedNodeAndTreeMembership();
 
 console.log('runVisibility tests passed');

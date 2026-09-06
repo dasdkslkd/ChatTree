@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 import tempfile
+import pytest
 
 sys.path.insert(0, ".")
 
@@ -17,6 +18,9 @@ from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.api.routes import conversations as conversation_routes
 from model_route_support import fake_model_route
+from backend.core.persistence import SQLiteRunRepository
+from backend.core.runs import RunManager, RunStatus, canonical_usage_event
+from backend.tests.run_journal_support import commit_records, message_record, stream_run
 
 
 class CompactProvider:
@@ -72,6 +76,7 @@ class CompactProvider:
         )
         yield StreamChunk(
             status=StreamStatus.COMPLETE,
+            metadata={"finish_reason": "stop"},
             content=None,
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
@@ -123,7 +128,9 @@ async def _drain(stream):
 def _manager(tmp):
     storage = ChatStorage(storage_dir=os.path.join(tmp, "conversations"))
     prompts = PromptStorage(storage_dir=os.path.join(tmp, "prompts"))
-    return ChatManager(CompactModelManager(), storage, prompts)
+    manager = ChatManager(CompactModelManager(), storage, prompts)
+    manager.run_manager = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
+    return manager
 
 
 def _messages_for_node(manager, conversation_id, node_id):
@@ -131,76 +138,56 @@ def _messages_for_node(manager, conversation_id, node_id):
 
 
 def _add_turn(
-    manager,
-    conv,
-    user_content,
-    assistant_content=None,
-    *,
-    import_files=None,
-    parent_id=None,
-    focus=True,
-    usage_info=None,
+    manager, conv, user_content, assistant_content=None, *,
+    import_files=None, parent_id=None, focus=True, usage_info=None,
 ):
     parent_id = parent_id or conv.current_node_id
     node = NodeManager.create_node(parent_id=parent_id, model_id="fake-model")
     conv.add_node(node, parent_id, focus=focus)
     manager.chat_repository.save(conv)
-    manager.chat_repository.ensure_branch(conv, node["id"], provider_id="fake", model_id="fake-model")
-    metadata = {"import_files": import_files} if import_files else None
-    manager.chat_repository.add_message(
-        conv.metadata["id"],
-        node["id"],
-        role=Role.USER.value,
-        content=user_content,
-        metadata=metadata,
+    manager.chat_repository.ensure_branch(
+        conv, node["id"], provider_id="fake", model_id="fake-model",
+        focus_node_id=conv.current_node_id,
     )
+    records = [message_record("user", user_content, **(
+        {"import_files": import_files} if import_files else {}
+    ))]
     if assistant_content is not None:
-        manager.chat_repository.add_message(
-            conv.metadata["id"],
-            node["id"],
-            role=Role.ASSISTANT.value,
-            content=assistant_content,
-            metadata={"generation_info": {"usage_info": usage_info}} if usage_info else None,
-        )
+        usage = canonical_usage_event(usage_info) if usage_info else {}
+        records.append(message_record("assistant", assistant_content, **(
+            {"usage": {key: value for key, value in usage.items() if key != "event_type"}} if usage else {}
+        )))
+    asyncio.run(commit_records(
+        manager.chat_repository, conv.metadata["id"], node["id"], records,
+        status=RunStatus.COMPLETED if assistant_content is not None else RunStatus.CANCELLED,
+    ))
     return node
 
 
 def _add_compact_node(manager, conv, summary, *, trigger="manual", pre_tokens=100, messages_to_keep=0):
     parent_id = conv.current_node_id
-    node = NodeManager.create_compact_node(parent_id=parent_id, model_id="fake-model")
+    node = NodeManager.create_node(parent_id=parent_id, model_id="fake-model")
     conv.add_node(node, parent_id)
     manager.chat_repository.save(conv)
-    manager.chat_repository.ensure_branch(conv, node["id"], provider_id="fake", model_id="fake-model")
-    metadata = {
-        "trigger": trigger,
-        "pre_tokens": pre_tokens,
-        "messages_to_keep": messages_to_keep,
-        "last_pre_compact_message_id": parent_id,
-    }
-    manager.chat_repository.add_message(
-        conv.metadata["id"],
-        node["id"],
-        role=Role.SYSTEM.value,
-        content="Conversation compacted",
-        subtype="compact_boundary",
-        hidden=True,
-        metadata=metadata,
+    boundary = message_record(
+        "system", "Conversation compacted", subtype="compact_boundary", audience="internal",
+        data={
+            "trigger": trigger, "pre_tokens": pre_tokens,
+            "messages_to_keep": messages_to_keep,
+            "last_pre_compact_message_id": parent_id,
+        },
     )
-    manager.chat_repository.add_message(
-        conv.metadata["id"],
-        node["id"],
-        role=Role.ASSISTANT.value,
-        content=summary,
-        subtype="compact_summary",
-        hidden=True,
-        transcript_only=True,
-        metadata=metadata,
-    )
+    asyncio.run(commit_records(manager.chat_repository, conv.metadata["id"], node["id"], [
+        boundary,
+        message_record("user", summary, subtype="compact_summary",
+                       data={"boundary_message_id": boundary["message_id"]}),
+        message_record("assistant", "上下文压缩已完成。", audience="internal"),
+    ]))
     return node
 
 
-def test_compact_node_uses_claude_style_boundary_and_summary_message():
-    node = NodeManager.create_compact_node(parent_id="parent-1", model_id="fake-model")
+def test_compact_uses_plain_node_without_embedded_messages():
+    node = NodeManager.create_node(parent_id="parent-1", model_id="fake-model")
 
     assert node["parent_id"] == "parent-1"
     assert node["model_id"] == "fake-model"
@@ -247,13 +234,15 @@ def test_manual_compact_saves_boundary_summary_and_moves_current_node():
         current = reloaded.nodes[reloaded.current_node_id]
         assert result["node_id"] == reloaded.current_node_id
         assert current["usage"]["turn_usage"]["total_tokens"] == 42
-        assert current["usage"]["branch_usage"]["total_tokens"] == 0
-        assert current["usage"]["active_context_usage"]["total_tokens"] == 0
+        assert current["usage"]["branch_usage"]["total_tokens"] == 42
+        assert current["usage"]["active_context_usage"]["total_tokens"] == 42
         messages = _messages_for_node(manager, conv.metadata["id"], current["id"])
         boundary = next(message for message in messages if message.get("subtype") == "compact_boundary")
         summary = next(message for message in messages if message.get("subtype") == "compact_summary")
         assert boundary["trigger"] == "manual"
-        assert summary["is_visible_in_transcript_only"] is True
+        assert summary["role"] == Role.USER
+        assert summary["audience"] == "both"
+        assert summary["boundary_message_id"] == boundary["id"]
         assert "Primary Request and Intent" in summary["content"]
         assert "<analysis>" not in summary["content"]
 
@@ -396,7 +385,8 @@ def test_microcompact_shortens_large_tool_results_without_touching_user_text():
     assert "12000 chars" in compacted[1]["content"]
 
 
-def test_send_message_auto_compacts_at_configured_window_threshold(monkeypatch):
+@pytest.mark.parametrize("focus_new_node", [True, False])
+def test_send_message_auto_compacts_at_configured_window_threshold(monkeypatch, focus_new_node):
     tmp = tempfile.mkdtemp(prefix="chattree_auto_compact_")
     try:
         manager = _manager(tmp)
@@ -433,14 +423,20 @@ def test_send_message_auto_compacts_at_configured_window_threshold(monkeypatch):
         _add_turn(manager, conv, "other branch", "other answer", parent_id=conv.root_node_id, focus=False)
         manager.chat_repository.save(conv)
 
-        asyncio.run(_drain(manager.send_message_stream(
-            conv.metadata["id"],
-            "new question",
-            model_id="fake-model",
-            parent_node_id=target_parent_id,
-        )))
+        async def start_after_compact():
+            return [chunk async for chunk in stream_run(
+                manager, conv.metadata["id"], "new question",
+                model_id="fake-model", parent_node_id=target_parent_id,
+                focus_new_node=focus_new_node,
+            )]
+
+        chunks = asyncio.run(start_after_compact())
+        run_id = chunks[-1]["run_id"]
+        target_node_id = chunks[-1]["node_id"]
 
         reloaded = manager.get_conversation(conv.metadata["id"])
+        assert reloaded.current_node_id == (target_node_id if focus_new_node else target_parent_id)
+        reloaded.switch_to_node(target_node_id)
         chain = reloaded.get_node_chain(reloaded.current_node_id)
         compact_nodes = [
             node for node in chain
@@ -460,12 +456,19 @@ def test_send_message_auto_compacts_at_configured_window_threshold(monkeypatch):
         )
         assert user_message["content"] == "new question"
         assert chain[-1]["parent_id"] == chain[-2]["id"]
+        child = next(record for record in manager.run_manager.read_records(run_id)
+                     if record["record_type"] == "child_run_started")
+        assert child["kind"] == "direct_response"
+        assert child["target_node_id"] == chain[-2]["id"]
+        child_records = manager.run_manager.read_records(child["child_run_id"])
+        assert child_records[0]["created_by_run_id"] == run_id
+        assert child_records[-1]["status"] == "completed"
         assert chain[-1]["usage"]["turn_usage"]["total_tokens"] == 9
-        assert chain[-1]["usage"]["branch_usage"]["total_tokens"] == 180_009
+        assert chain[-1]["usage"]["branch_usage"]["total_tokens"] == 180_051
         assert chain[-1]["usage"]["active_context_usage"]["total_tokens"] == 9
         assert len(manager.model_manager.provider.calls) == 1
 
-        asyncio.run(_drain(manager.send_message_stream(
+        asyncio.run(_drain(stream_run(manager,
             conv.metadata["id"],
             "follow-up after compact",
             model_id="fake-model",
@@ -480,7 +483,7 @@ def test_send_message_auto_compacts_at_configured_window_threshold(monkeypatch):
         ]
         assert len(compact_nodes) == 1
         assert chain[-1]["usage"]["turn_usage"]["total_tokens"] == 9
-        assert chain[-1]["usage"]["branch_usage"]["total_tokens"] == 180_018
+        assert chain[-1]["usage"]["branch_usage"]["total_tokens"] == 180_060
         assert chain[-1]["usage"]["active_context_usage"]["total_tokens"] == 9
         assert len(manager.model_manager.provider.calls) == 1
     finally:

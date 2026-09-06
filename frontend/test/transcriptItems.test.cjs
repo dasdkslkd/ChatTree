@@ -20,9 +20,9 @@ const {
 
 function testNormalizeKeepsBackendTypedItemsInOrder() {
   const items = normalizeTranscriptItems([
-    { id: 'u', type: 'user_message' },
-    { id: 'p', type: 'plan_question' },
-    { id: 'a', type: 'assistant_answer' },
+    { id: 'u', type: 'user_message', node_id: 'node-1' },
+    { id: 'p', type: 'plan_question', node_id: 'node-1' },
+    { id: 'a', type: 'assistant_answer', node_id: 'node-1' },
   ]);
 
   assert.deepEqual(items.map((item) => `${item.type}:${item.id}`), [
@@ -37,7 +37,7 @@ function testSnapshotCreatesPatchState() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 5,
-    items: [{ id: 'u', type: 'user_message' }],
+    items: [{ id: 'u', type: 'user_message', node_id: 'node-1' }],
   });
 
   assert.equal(state.conversationId, 'conv-1');
@@ -47,13 +47,13 @@ function testSnapshotCreatesPatchState() {
 }
 
 function testUpsertReplacesSameIdWithoutReplacingWholeList() {
-  const first = { id: 'u', type: 'user_message', content: 'hello' };
-  const last = { id: 'tail', type: 'assistant_answer', content: 'tail' };
+  const first = { id: 'u', type: 'user_message', node_id: 'node-1', content: 'hello' };
+  const last = { id: 'tail', type: 'assistant_answer', node_id: 'node-1', content: 'tail' };
   const state = stateFromTranscriptSnapshot({
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
-    items: [first, { id: 'a', type: 'assistant_answer', content: 'old' }, last],
+    items: [first, { id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'old' }, last],
   });
 
   const result = applyTranscriptPatch(state, {
@@ -61,7 +61,7 @@ function testUpsertReplacesSameIdWithoutReplacingWholeList() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
-    operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', content: 'new' }, index: 1 }],
+    operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'new' }, index: 1 }],
   });
 
   assert.equal(result.status, 'applied');
@@ -76,9 +76,9 @@ function testMultiUpsertReordersOnlyThePatchedSlice() {
     node_id: 'node-1',
     revision: 1,
     items: [
-      { id: 'u', type: 'user_message' },
-      { id: 'plan', type: 'plan_approval' },
-      { id: 'process', type: 'assistant_process' },
+      { id: 'u', type: 'user_message', node_id: 'node-1' },
+      { id: 'plan', type: 'plan_approval', node_id: 'node-1' },
+      { id: 'process', type: 'assistant_process', node_id: 'node-1' },
     ],
   });
 
@@ -88,9 +88,9 @@ function testMultiUpsertReordersOnlyThePatchedSlice() {
     node_id: 'node-1',
     revision: 2,
     operations: [
-      { op: 'upsert', item: { id: 'process', type: 'assistant_process' }, index: 1 },
-      { op: 'upsert', item: { id: 'plan', type: 'plan_approval' }, index: 2 },
-      { op: 'upsert', item: { id: 'answer', type: 'assistant_answer' }, index: 3 },
+      { op: 'upsert', item: { id: 'process', type: 'assistant_process', node_id: 'node-1' }, index: 1 },
+      { op: 'upsert', item: { id: 'plan', type: 'plan_approval', node_id: 'node-1' }, index: 2 },
+      { op: 'upsert', item: { id: 'answer', type: 'assistant_answer', node_id: 'node-1' }, index: 3 },
     ],
   });
 
@@ -104,8 +104,8 @@ function testRemoveDeletesByIdOnly() {
     node_id: 'node-1',
     revision: 1,
     items: [
-      { id: 'keep', type: 'user_message' },
-      { id: 'remove', type: 'assistant_process' },
+      { id: 'keep', type: 'user_message', node_id: 'node-1' },
+      { id: 'remove', type: 'assistant_process', node_id: 'node-1' },
     ],
   });
 
@@ -133,7 +133,7 @@ function testRevisionGapRequestsSnapshotCalibration() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 3,
-    operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', content: 'latest' }, index: 0 }],
+    operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'latest' }, index: 0 }],
   });
 
   assert.equal(result.status, 'snapshot_needed');
@@ -147,7 +147,7 @@ function testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'parent-node',
     revision: 0,
-    items: [{ id: 'message:parent', type: 'user_message', content: 'parent' }],
+    items: [{ id: 'message:parent', type: 'user_message', node_id: 'parent-node', content: 'parent' }],
   });
 
   const result = applyTranscriptPatch(state, {
@@ -156,8 +156,8 @@ function testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot() {
     node_id: 'child-node',
     revision: 1,
     operations: [
-      { op: 'upsert', item: { id: 'message:child-user', type: 'user_message', content: 'child' }, index: 0 },
-      { op: 'upsert', item: { id: 'message:child-answer', type: 'assistant_answer', content: 'answer' }, index: 1 },
+      { op: 'upsert', item: { id: 'message:child-user', type: 'user_message', node_id: 'child-node', content: 'child' }, index: 0 },
+      { op: 'upsert', item: { id: 'message:child-answer', type: 'assistant_answer', node_id: 'child-node', content: 'answer' }, index: 1 },
     ],
   });
 
@@ -171,7 +171,7 @@ function testDuplicateRevisionIsIgnored() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
-    items: [{ id: 'a', type: 'assistant_answer', content: 'current' }],
+    items: [{ id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'current' }],
   });
 
   const result = applyTranscriptPatch(state, {
@@ -179,7 +179,7 @@ function testDuplicateRevisionIsIgnored() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
-    operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', content: 'stale' }, index: 0 }],
+    operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'stale' }, index: 0 }],
   });
 
   assert.equal(result.status, 'ignored');
@@ -192,8 +192,8 @@ function testNewUpsertUsesBackendIndexInsteadOfAppending() {
     node_id: 'node-1',
     revision: 1,
     items: [
-      { id: 'u', type: 'user_message' },
-      { id: 'answer', type: 'assistant_answer' },
+      { id: 'u', type: 'user_message', node_id: 'node-1' },
+      { id: 'answer', type: 'assistant_answer', node_id: 'node-1' },
     ],
   });
 
@@ -203,7 +203,7 @@ function testNewUpsertUsesBackendIndexInsteadOfAppending() {
     node_id: 'node-1',
     revision: 2,
     operations: [
-      { op: 'upsert', item: { id: 'process', type: 'assistant_process' }, index: 1 },
+      { op: 'upsert', item: { id: 'process', type: 'assistant_process', node_id: 'node-1' }, index: 1 },
     ],
   });
 
@@ -216,7 +216,7 @@ function testUpsertWithoutBackendIndexNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
-    items: [{ id: 'u', type: 'user_message' }],
+    items: [{ id: 'u', type: 'user_message', node_id: 'node-1' }],
   });
 
   const result = applyTranscriptPatch(state, {
@@ -224,7 +224,7 @@ function testUpsertWithoutBackendIndexNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
-    operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer' } }],
+    operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', node_id: 'node-1' } }],
   });
 
   assert.equal(result.status, 'snapshot_needed');

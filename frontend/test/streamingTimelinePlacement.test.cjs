@@ -27,9 +27,10 @@ function testPatchReducerHasOnlyUpsertRemovePlacement() {
 function testStreamManagerConsumesTranscriptPatchPayloads() {
   assert.match(streamManager, /type !== 'transcript_patch'/);
   assert.match(streamManager, /applyTranscriptPatchChunk/);
+  assert.match(streamManager, /ownItems = renderedItems\.filter\(\(item\) => getTranscriptItemRunId\(item\) === runId\)/);
   assert.match(
     streamManager,
-    /item\.type === 'run_status'\)[\s\S]{0,80}\?\? renderedItems\.find\(\(item\) => item\.type === 'assistant_process'/,
+    /item\.type === 'run_status'\)[\s\S]{0,80}\?\? ownItems\.find\(\(item\) => item\.type === 'assistant_process'/,
   );
   assert.match(streamManager, /statusItem\.message\?\.trim\(\) \|\| state\.errorMessage/);
   assert.doesNotMatch(mainPage, /kind !== 'plan_action'/);

@@ -44,23 +44,24 @@ def _notification_patch(
 ) -> dict[str, Any]:
     node_id = _notification_node_id(notification)
     item_id = f"task-notification:{notification['id']}"
-    item = None
+    operations = []
     if node_id:
         try:
             snapshot = assembler.snapshot(conversation_id, str(node_id))
         except KeyError:
             snapshot = None
         if snapshot:
-            item = next(
-                (candidate for candidate in snapshot["items"] if candidate.get("id") == item_id),
-                None,
-            )
+            operations = [
+                {"op": "upsert", "item": item, "index": index}
+                for index, item in enumerate(item for item in snapshot["items"] if item.get("node_id") == node_id)
+                if item["id"] == item_id
+            ]
     return {
         "type": "transcript_patch",
         "conversation_id": conversation_id,
         "node_id": node_id,
         "revision": assembler.next_revision(conversation_id, node_id),
-        "operations": [{"op": "upsert", "item": item}] if item is not None else [],
+        "operations": operations,
     }
 
 

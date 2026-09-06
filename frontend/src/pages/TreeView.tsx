@@ -20,6 +20,7 @@ import { streamManager, type StreamState } from '../services/streamManager';
 import { getApiErrorMessage } from '../api/errors';
 import { toast } from '@/utils/toast';
 import { stripFileMention } from '../utils/fileMention';
+import { isPruneSummaryRun } from '../utils/runVisibility';
 
 interface LayoutNode {
   id: string;
@@ -71,6 +72,7 @@ function getTreeUserContent(node: TreeNode): string {
 }
 
 function getTreeNodePrimaryText(node: TreeNode): string {
+  if (node.user_subtype === 'compact_summary') return '上下文压缩';
   const userContent = getTreeUserContent(node);
   if (userContent) return stripFileMention(userContent);
   if (node.assistant_content) return node.assistant_content;
@@ -106,13 +108,8 @@ export default function TreeView() {
           chatRunsByNode.set(runNodeId, run);
         }
       }
-      const metadata = run.metadata || {};
-      const slashCommand = metadata.slash_command as { command?: unknown } | undefined;
-      const pendingPruneCommand = /^\s*\/(?:prune-summary|prune)\b/i.test(run.pendingUserMessage || '');
-      if (slashCommand?.command !== 'prune-summary' && !pendingPruneCommand) continue;
-      const targetNodeId = typeof metadata.target_node_id === 'string' && metadata.target_node_id
-        ? metadata.target_node_id
-        : run.anchorNodeId;
+      if (!isPruneSummaryRun(run)) continue;
+      const targetNodeId = run.targetNodeId || run.anchorNodeId;
       if (targetNodeId) ids.add(targetNodeId);
     }
     return {

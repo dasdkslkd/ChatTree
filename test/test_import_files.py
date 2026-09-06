@@ -22,6 +22,8 @@ from backend.core.model.providers.gemini_provider import GeminiProvider
 from backend.core.model.providers.openai_compatible import OpenAICompatibleProvider
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
+from backend.core.runs import RunStatus
+from backend.tests.run_journal_support import commit_records, message_record
 
 
 def _route(protocol: str) -> ModelRoute:
@@ -107,16 +109,13 @@ def test_image_references_are_injected_as_multimodal_user_content():
                 slash_metadata=None,
             )
         )
-        user_messages = messages_by_node(manager.chat_repository, conv.metadata["id"], [current_node_id])[current_node_id]
-        user_message_id = next(message["id"] for message in user_messages if message.get("role") == "user")
-        manager.chat_repository.add_message(
-            conv.metadata["id"],
-            current_node_id,
-            role="user",
-            content="看看这张图",
-            metadata={"image_refs": [{"filename": "diagram.png", "mime_type": "image/png"}]},
-            message_id=user_message_id,
-        )
+        asyncio.run(commit_records(
+            manager.chat_repository, conv.metadata["id"], current_node_id,
+            [message_record("user", "看看这张图", image_refs=[
+                {"filename": "diagram.png", "mime_type": "image/png"},
+            ])],
+            status=RunStatus.CANCELLED,
+        ))
 
         messages = manager._prepare_messages_for_api_with_conversation(manager.get_conversation(conv.metadata["id"]))
 

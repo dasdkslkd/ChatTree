@@ -21,6 +21,7 @@ from backend.core.tools.security.approval import ApprovalManager
 from backend.core.tools.security.logical_sandbox import LogicalSandbox
 from backend.core.tools.security.permissions import PermissionEngine
 from model_route_support import fake_model_route
+from types import SimpleNamespace
 
 
 def make_tool_call(name="web_search", arguments=None):
@@ -32,24 +33,6 @@ def make_tool_call(name="web_search", arguments=None):
             "arguments": json.dumps(arguments or {"query": "ChatTree"}, ensure_ascii=False),
         },
     }
-
-
-class FakeChatRepository:
-    def __init__(self):
-        self.saved = []
-        self.calls = []
-        self.persistence = None
-
-    def tool_call_exists(self, conversation_id, tool_call_id, *, run_id=None):
-        return any(call.get("tool_call_id") == tool_call_id for call in self.calls)
-
-    def add_tool_call(self, *args, **kwargs):
-        self.calls.append(kwargs)
-        return kwargs.get("tool_call_id")
-
-    def add_tool_result(self, *args, **kwargs):
-        self.saved.append(kwargs)
-        return "result-1"
 
 
 class FakeToolManager:
@@ -554,7 +537,7 @@ def test_build_run_event_data_preserves_canonical_tool_approval():
 async def _execute_tool_calls_uses_orchestrator_and_keeps_events_separate():
     tool_manager = FakeToolManager()
     orchestrator = FakeOrchestrator()
-    repository = FakeChatRepository()
+    repository = SimpleNamespace(persistence=None)
     chat_manager = ChatManager(
         model_manager=None,
         storage=None,
@@ -590,7 +573,6 @@ async def _execute_tool_calls_uses_orchestrator_and_keeps_events_separate():
     assert tool_messages[0]["model_visible_content"] == tool_messages[0]["content"]
     assert tool_messages[0]["tool_result_id"] == events[-1]["result_id"]
     assert events[-1]["output"] == "raw orchestrator result"
-    assert repository.saved == []
 
 
 def test_execute_tool_calls_uses_orchestrator_and_keeps_events_separate():

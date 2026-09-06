@@ -113,14 +113,14 @@ def _patch_for_tool_call(
     node_id: str | None,
     item_id: str,
 ) -> dict[str, Any]:
-    item = None
+    operations = []
     if node_id:
         snapshot = assembler.snapshot(conversation_id, node_id)
-        item = next(
-            (candidate for candidate in snapshot["items"] if candidate.get("id") == item_id),
-            None,
-        )
-    operations = [{"op": "upsert", "item": item}] if item is not None else []
+        operations = [
+            {"op": "upsert", "item": item, "index": index}
+            for index, item in enumerate(item for item in snapshot["items"] if item.get("node_id") == node_id)
+            if item["id"] == item_id
+        ]
     return {
         "type": "transcript_patch",
         "conversation_id": conversation_id,

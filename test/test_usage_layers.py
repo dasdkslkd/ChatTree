@@ -13,6 +13,9 @@ from backend.core.config.types import StreamChunk, StreamController, StreamStatu
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from model_route_support import fake_model_route
+from backend.core.persistence import SQLiteRunRepository
+from backend.core.runs import RunManager
+from backend.tests.run_journal_support import stream_run
 
 
 class SequencedUsageProvider:
@@ -47,6 +50,7 @@ class SequencedUsageProvider:
         )
         yield StreamChunk(
             status=StreamStatus.COMPLETE,
+            metadata={"finish_reason": "stop"},
             content=None,
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
@@ -119,11 +123,12 @@ def test_streaming_updates_each_node_layered_usage_to_that_point():
         storage = ChatStorage(storage_dir=os.path.join(tmp, "conversations"))
         prompts = PromptStorage(storage_dir=os.path.join(tmp, "prompts"))
         cm = ChatManager(SequencedUsageModelManager(), storage, prompts)
+        cm.run_manager = RunManager(repository=SQLiteRunRepository(cm.chat_repository.persistence))
         conv = cm.create_conversation("usage layers")
         cid = conv.metadata["id"]
 
         async def run():
-            await drain(cm.send_message_stream(
+            await drain(stream_run(cm,
                 cid,
                 "first",
                 model_id="fake-model",
@@ -131,7 +136,7 @@ def test_streaming_updates_each_node_layered_usage_to_that_point():
             ))
             current = cm.get_conversation(cid)
             assert current is not None
-            await drain(cm.send_message_stream(
+            await drain(stream_run(cm,
                 cid,
                 "second",
                 model_id="fake-model",
@@ -206,6 +211,7 @@ class TimeoutAfterSuccessProvider:
         )
         yield StreamChunk(
             status=StreamStatus.COMPLETE,
+            metadata={"finish_reason": "stop"},
             content=None,
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
@@ -243,11 +249,12 @@ def test_failed_turn_inherits_ancestor_active_context():
         storage = ChatStorage(storage_dir=os.path.join(tmp, "conversations"))
         prompts = PromptStorage(storage_dir=os.path.join(tmp, "prompts"))
         cm = ChatManager(TimeoutAfterSuccessModelManager(), storage, prompts)
+        cm.run_manager = RunManager(repository=SQLiteRunRepository(cm.chat_repository.persistence))
         conv = cm.create_conversation("timeout inheritance")
         cid = conv.metadata["id"]
 
         async def run():
-            await drain(cm.send_message_stream(
+            await drain(stream_run(cm,
                 cid,
                 "first",
                 model_id="fake-model",
@@ -255,7 +262,7 @@ def test_failed_turn_inherits_ancestor_active_context():
             ))
             current = cm.get_conversation(cid)
             assert current is not None
-            await drain(cm.send_message_stream(
+            await drain(stream_run(cm,
                 cid,
                 "second",
                 model_id="fake-model",

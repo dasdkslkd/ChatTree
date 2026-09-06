@@ -60,7 +60,7 @@ function testIdleToActiveTransitionStartsPollingImmediately() {
 function testTerminalRunImmediatelyRefreshesSidebarCount() {
   assert.match(
     mainPageSource,
-    /if \(info\.status === 'error'\) \{[\s\S]*?return;\s*\}\s*void syncBackendActiveStreams\(\);/,
+    /const unsubscribeFinish = streamManager\.onFinish\(\(\) => \{\s*void syncBackendActiveStreams\(\);\s*\}\);/,
   );
   assert.match(
     mainPageSource,

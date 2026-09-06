@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from backend.core.runs import RunKind, RunManager
+from backend.core.runs import ProducerRegistry, RunKind, RunManager
 
 
 logger = logging.getLogger(__name__)
@@ -42,6 +42,8 @@ async def stop_run_tree(
             await chat_manager.stop_stream(str(run["target_node_id"]))
         elif kind == RunKind.SIDE_QUESTION.value and chat_manager is not None:
             await chat_manager.stop_stream(run_id)
+        elif kind == RunKind.DIRECT_RESPONSE.value:
+            ProducerRegistry.for_run_manager(run_manager).cancel(run_id)
         elif kind in {RunKind.SUBAGENT.value, RunKind.WORKFLOW_STEP.value}:
             if subagent_executor is not None and hasattr(subagent_executor, "stop"):
                 await subagent_executor.stop(run_id)

@@ -13,6 +13,9 @@ from backend.api.dependencies import get_model_manager
 from backend.api.routes import openai_proxy
 from backend.core.chat.canonical_reader import model_state_items_by_node
 from backend.core.chat.chat_manager import ChatManager
+from backend.core.persistence import SQLiteRunRepository
+from backend.core.runs import RunManager
+from backend.tests.run_journal_support import commit_records, message_record, stream_run
 from backend.core.config.config import DEFAULT_MODEL_TRANSPORT, cfg
 from backend.core.config.types import (
     ModelProtocol,
@@ -882,52 +885,17 @@ def test_minimal_model_state_survives_sqlite_restart(tmp_path):
     persistence.initialize()
     repository = ChatRepository(persistence)
     conversation_id = repository.create_conversation("native state")
-    node_id = "node-1"
-    with persistence.connect() as connection:
-        connection.execute(
-            """
-            INSERT INTO nodes (
-              id, conversation_id, parent_id, child_order, depth, status,
-              task_context_mode, created_at, updated_at
-            )
-            VALUES (?, ?, NULL, 0, 0, 'complete', 'attached',
-                    strftime('%s', 'now'), strftime('%s', 'now'))
-            """,
-            (node_id, conversation_id),
-        )
-        connection.execute(
-            """
-            UPDATE conversations
-            SET root_node_id = ?, current_node_id = ?
-            WHERE id = ?
-            """,
-            (node_id, node_id, conversation_id),
-        )
+    node_id = repository.create_node(conversation_id, parent_id=None)
     payload = {
         "type": "reasoning",
         "encrypted_content": "opaque" * 5_000,
         "unknown_provider_field": {"nested": True},
     }
-    assistant_message_id = repository.add_message(
-        conversation_id,
-        node_id,
-        role="assistant",
-        content="",
-        subtype="assistant_round",
-        hidden=True,
-        transcript_only=True,
-        model_route_id="gateway:gpt:responses",
-        model_round_index=0,
-    )
-    repository.persist_model_state_items(
-        conversation_id,
-        assistant_message_id,
-        output_items=[{
-            "index": 0,
-            "kind": "reasoning",
-            "state_payload": payload,
-        }],
-    )
+    asyncio.run(commit_records(repository, conversation_id, node_id, [
+        message_record("assistant", "", model_route_id="gateway:gpt:responses",
+                       round_index=0, model_state_items=[{"kind": "reasoning", "payload": payload}]),
+        message_record("assistant", "done", round_index=1),
+    ]))
 
     reopened = ChatRepository(SQLitePersistence(tmp_path / "sqlite"))
     reopened.persistence.initialize()
@@ -981,6 +949,7 @@ def test_restarted_chat_rebuilds_protocol_view_from_native_items(tmp_path):
             )
             yield StreamChunk(
                 status=StreamStatus.COMPLETE,
+                metadata={"finish_reason": "stop"},
                 content=None,
                 tokens_used=1,
                 usage_info={
@@ -1024,9 +993,10 @@ def test_restarted_chat_rebuilds_protocol_view_from_native_items(tmp_path):
         storage,
         prompts,
         chat_repository=ChatRepository(persistence),
+        run_manager=RunManager(repository=SQLiteRunRepository(persistence)),
     )
     conversation = first_manager.create_conversation("restart")
-    asyncio.run(drain(first_manager.send_message_stream(
+    asyncio.run(drain(stream_run(first_manager,
         conversation.metadata["id"],
         "first",
         model_id="kimi",
@@ -1041,9 +1011,10 @@ def test_restarted_chat_rebuilds_protocol_view_from_native_items(tmp_path):
         storage,
         prompts,
         chat_repository=ChatRepository(reopened),
+        run_manager=RunManager(repository=SQLiteRunRepository(reopened)),
     )
     restored = second_manager.get_conversation(conversation.metadata["id"])
-    asyncio.run(drain(second_manager.send_message_stream(
+    asyncio.run(drain(stream_run(second_manager,
         conversation.metadata["id"],
         "second",
         model_id="kimi",
@@ -1051,25 +1022,18 @@ def test_restarted_chat_rebuilds_protocol_view_from_native_items(tmp_path):
         parent_node_id=restored.current_node_id,
     )))
 
-    with reopened.connect() as connection:
-        assert connection.execute(
-            "SELECT COUNT(*) FROM model_state_items"
-        ).fetchone()[0] == 0
-        assistant_rows = connection.execute(
-            """
-            SELECT subtype, content_inline, preview
-            FROM messages
-            WHERE conversation_id = ? AND role = 'assistant'
-            ORDER BY created_at, rowid
-            """,
-            (conversation.metadata["id"],),
-        ).fetchall()
+    records = [
+        record
+        for run in SQLiteRunRepository(reopened).list_runs(conversation.metadata["id"])
+        for record in SQLiteRunRepository(reopened).read_records(run["run_id"])
+        if record["record_type"] == "message_committed" and record["role"] == "assistant"
+    ]
     assert any(
-        row["subtype"] == "assistant_process_reasoning"
-        and row["content_inline"] == "private-1"
-        for row in assistant_rows
+        record["content"]["inline"] == "answer-1"
+        and record["reasoning"]["inline"] == "private-1"
+        for record in records
     )
-    assert all(row["preview"] == "" for row in assistant_rows)
+    assert all(record.get("model_state_items", []) == [] for record in records)
 
     prior_assistant = next(
         message

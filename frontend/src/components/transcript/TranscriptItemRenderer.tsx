@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { AlertCircle, Loader2, Square } from 'lucide-react';
+import { AlertCircle, ChevronRight, Loader2, Scissors, Square } from 'lucide-react';
 import type { RunStatusItem, TranscriptActionHandlers, TranscriptItem } from '../../types/transcript';
 import { AssistantAnswerItem } from './items/AssistantAnswerItem';
 import { AssistantProcessItem } from './items/AssistantProcessItem';
@@ -8,6 +8,8 @@ import { PlanQuestionCard } from './items/PlanQuestionCard';
 import { TaskNotificationCard } from './items/TaskNotificationCard';
 import { ToolApprovalCard } from './items/ToolApprovalCard';
 import { UserMessageItem } from './items/UserMessageItem';
+import MarkdownContent from '../MarkdownContent';
+import { formatClockTime } from '../../utils/time';
 
 interface TranscriptItemRendererProps extends TranscriptActionHandlers {
   item: TranscriptItem;
@@ -32,10 +34,11 @@ function UnknownTranscriptItem({ item }: { item: TranscriptItem }) {
 }
 
 function RunStatusTranscriptItem({ item }: { item: RunStatusItem }) {
-  // 流式进行中的临时状态不在会话底部渲染“运行中”徽标；仅保留终止/错误反馈。
-  if (item.status === 'running' || item.status === 'reconnecting') return null;
+  // 普通流不重复显示“运行中”；操作进度有明确文案时与终态共用此处。
+  if ((item.status === 'running' || item.status === 'reconnecting') && !item.message) return null;
   const label = item.status === 'stopping' ? '正在停止' : item.status === 'stopped' ? '已停止' : '出错';
-  const Icon = item.status === 'stopping' ? Loader2 : item.status === 'error' ? AlertCircle : Square;
+  const busy = item.status === 'running' || item.status === 'reconnecting' || item.status === 'stopping';
+  const Icon = busy ? Loader2 : item.status === 'error' ? AlertCircle : Square;
   return (
     <div className="transcript-run-status w-full flex flex-col items-start" role="listitem">
       <div
@@ -46,7 +49,7 @@ function RunStatusTranscriptItem({ item }: { item: RunStatusItem }) {
           color: item.status === 'error' ? 'var(--destructive)' : 'var(--fg-tertiary)',
         }}
       >
-        <Icon className={`h-3.5 w-3.5 shrink-0 ${item.status === 'stopping' ? 'animate-spin' : ''}`} />
+        <Icon className={`h-3.5 w-3.5 shrink-0 ${busy ? 'animate-spin' : ''}`} />
         <span className="min-w-0 whitespace-pre-wrap break-words">{item.message || label}</span>
       </div>
     </div>
@@ -127,6 +130,30 @@ export const TranscriptItemRenderer = memo(
       return <TaskNotificationCard item={item} />;
     case 'compact':
       return null;
+    case 'prune_summary':
+      return (
+        <div className="transcript-prune-summary w-full py-3" role="listitem">
+          <details className="group/prune min-w-0 border-y py-2" style={{ borderColor: 'var(--border)' }}>
+            <summary className="flex cursor-pointer list-none items-center gap-2 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+              <Scissors className="h-3.5 w-3.5 shrink-0" />
+              <span>从此处引入剪枝摘要</span>
+              <time>{formatClockTime(item.created_at)}</time>
+              <ChevronRight className="h-3.5 w-3.5 transition-transform group-open/prune:rotate-90" />
+            </summary>
+            <div className="mt-3 min-w-0 text-sm" style={{ color: 'var(--fg-secondary)' }}>
+              <p className="mb-2 break-all text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+                来源节点：{item.node_id} · 覆盖 {item.covered_direct_child_ids.length} 个子分支、{item.covered_node_ids.length} 个节点
+              </p>
+              <MarkdownContent>{item.content}</MarkdownContent>
+              {item.coverage_notes.length > 0 && (
+                <ul className="mt-2 list-disc pl-4 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+                  {item.coverage_notes.map((note, index) => <li key={index}>{note}</li>)}
+                </ul>
+              )}
+            </div>
+          </details>
+        </div>
+      );
     case 'run_status':
       return <RunStatusTranscriptItem item={item} />;
     default:

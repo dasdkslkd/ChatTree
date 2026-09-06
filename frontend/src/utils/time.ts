@@ -10,7 +10,7 @@ export function formatConversationTime(timestamp: number | undefined): string {
   return `${diffDays} 天`;
 }
 
-export function formatClockTime(timestamp: number | undefined): string {
+export function formatClockTime(timestamp: number | null | undefined): string {
   if (!timestamp) return '';
   const timeMs = timestamp > 1_000_000_000_000 ? timestamp : timestamp * 1000;
   const time = new Date(timeMs);

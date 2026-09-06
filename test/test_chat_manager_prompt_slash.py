@@ -25,6 +25,9 @@ from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.slash import SlashCommandDispatcher, SlashDispatchKind
 from backend.core.tools.orchestrator import ToolOrchestrator
 from model_route_support import fake_model_route
+from backend.core.persistence import SQLiteRunRepository
+from backend.core.runs import RunManager, RunStatus, canonical_run_record
+from backend.tests.run_journal_support import commit_records, message_record, stream_run
 from backend.core.tools.plan_tools import register_plan_tools
 from backend.core.tools.security.capabilities import ToolCapability, capabilities_for_tool
 from backend.core.tools.security.approval import ApprovalManager
@@ -110,7 +113,7 @@ def test_chat_manager_build_prompt_messages_uses_unified_builder(tmp_path: Path)
     assert any("检查代码" in content for content in contents)
 
 
-def test_refer_prompt_injects_history_and_persists_only_inline_prompt(tmp_path: Path):
+def test_refer_prompt_injects_history_without_persisting_expanded_context(tmp_path: Path):
     async def scenario():
         manager, model_manager = make_stream_manager(tmp_path)
         manager.tool_manager = FakeToolManager()
@@ -126,37 +129,21 @@ def test_refer_prompt_injects_history_and_persists_only_inline_prompt(tmp_path: 
             provider_id="fake",
             model_id="fake-model",
         )
-        manager.chat_repository.add_message(
-            conversation.metadata["id"],
-            old_node["id"],
-            role=Role.USER.value,
-            content="old branch failed because config path was wrong",
-            message_id="old-user",
-        )
-        manager.chat_repository.add_message(
-            conversation.metadata["id"],
-            old_node["id"],
-            role=Role.ASSISTANT.value,
-            content="The failure came from using the project-local config root.",
-            message_id="old-assistant",
-        )
-        manager.chat_repository.add_tool_call(
-            conversation.metadata["id"],
-            old_node["id"],
-            tool_call_id="tool-1",
-            name="shell",
-            arguments="{}",
-            call_index=0,
-        )
-        manager.chat_repository.add_tool_result(
-            conversation.metadata["id"],
-            old_node["id"],
-            tool_result_id="old-tool",
-            tool_call_id="tool-1",
-            output="stderr: missing C:\\Users\\xyz\\.chattree\\config.json",
-        )
+        await commit_records(manager.chat_repository, conversation.metadata["id"], old_node["id"], [
+            message_record("user", "old branch failed because config path was wrong", message_id="old-user"),
+            message_record("assistant", "The failure came from using the project-local config root.",
+                           message_id="old-assistant", tool_calls=[{
+                               "ref": 0, "tool_call_id": "tool-1", "name": "shell",
+                               "arguments": {"inline": "{}"},
+                           }]),
+            canonical_run_record("tool_result_committed", {
+                "ref": 0, "result_id": "old-tool", "status": "completed",
+                "output": "stderr: missing C:\\Users\\xyz\\.chattree\\config.json", "created_at": 1.0,
+            }),
+            message_record("assistant", "已检查历史配置"),
+        ])
 
-        chunks = await collect_chunks(manager.send_message_stream(
+        chunks = await collect_chunks(stream_run(manager,
             conversation.metadata["id"],
             f"/refer node:{old_node['id']} analyze the failure now",
             model_id="fake-model",
@@ -170,12 +157,12 @@ def test_refer_prompt_injects_history_and_persists_only_inline_prompt(tmp_path: 
         new_nodes = []
         for node in stored.nodes.values():
             messages = node_messages(manager, conversation.metadata["id"], node["id"])
-            if any(message.get("role") == Role.USER and message.get("content") == "analyze the failure now" for message in messages):
+            if any(message.get("role") == Role.USER and message.get("content") == f"/refer node:{old_node['id']} analyze the failure now" for message in messages):
                 new_nodes.append(node)
         assert len(new_nodes) == 1
         new_user = latest_node_message(manager, conversation.metadata["id"], new_nodes[0]["id"], Role.USER)
-        assert new_user["content"] == "analyze the failure now"
-        assert "/refer" not in new_user["content"]
+        assert new_user["content"] == f"/refer node:{old_node['id']} analyze the failure now"
+        assert "Explicit /refer context" not in new_user["content"]
 
         sent_contents = [str(message.get("content") or "") for message in model_manager.provider.messages]
         refer_index = next(index for index, content in enumerate(sent_contents) if "Explicit /refer context" in content)
@@ -198,13 +185,8 @@ def test_refer_prompt_requires_inline_prompt(tmp_path: Path):
         conversation.switch_to_node(root_id)
         manager.chat_repository.save(conversation)
         manager.chat_repository.ensure_branch(conversation, old_node["id"], provider_id="fake", model_id="fake-model")
-        manager.chat_repository.add_message(
-            conversation.metadata["id"],
-            old_node["id"],
-            role=Role.USER.value,
-            content="old",
-            message_id="old-user",
-        )
+        await commit_records(manager.chat_repository, conversation.metadata["id"], old_node["id"],
+                             [message_record("user", "old")], status=RunStatus.CANCELLED)
 
         chunks = await collect_chunks(manager.send_message_stream(
             conversation.metadata["id"],
@@ -472,6 +454,7 @@ def make_stream_manager(tmp_path: Path):
         ChatStorage(str(tmp_path / "conversations")),
         PromptStorage(str(tmp_path / "prompts")),
         chat_repository=repository,
+        run_manager=RunManager(repository=SQLiteRunRepository(persistence)),
     )
     return manager, model_manager
 
@@ -522,7 +505,7 @@ def test_send_message_stream_expands_review_slash_prompt(tmp_path: Path):
 
     chunks = asyncio.run(
         collect_chunks(
-            manager.send_message_stream(
+            stream_run(manager,
                 conversation.metadata["id"],
                 "/review focus on auth",
                 model_id="fake-model",
@@ -542,8 +525,15 @@ def test_send_message_stream_expands_review_slash_prompt(tmp_path: Path):
     reloaded = manager.get_conversation(conversation.metadata["id"])
     current = reloaded.nodes[reloaded.current_node_id]
     user_message = latest_node_message(manager, conversation.metadata["id"], current["id"], Role.USER)
-    assert user_message["slash_command"]["command"] == "review"
-    assert user_message["slash_command"]["original_input"] == "/review focus on auth"
+    assert user_message["slash_command"]["name"] == "review"
+    assert user_message["content"] == "/review focus on auth"
+    assert set(user_message["slash_command"]) == {
+        "name", "args", "tool_policy", "persistence_policy", "run_kind",
+    }
+    replayed = manager._prepare_messages_for_api_with_conversation(reloaded)
+    assert "Review target: focus on auth" in next(
+        message["content"] for message in replayed if message["role"] == "user"
+    )
 
 
 def test_send_message_stream_enter_plan_mode_blocks_same_round_edit(tmp_path: Path):
@@ -563,7 +553,7 @@ def test_send_message_stream_enter_plan_mode_blocks_same_round_edit(tmp_path: Pa
 
     chunks = asyncio.run(
         collect_chunks(
-            manager.send_message_stream(
+            stream_run(manager,
                 conversation.metadata["id"],
                 "先做计划再实现",
                 model_id="fake-model",
@@ -573,14 +563,15 @@ def test_send_message_stream_enter_plan_mode_blocks_same_round_edit(tmp_path: Pa
     )
 
     tool_names_by_ref = {
-        chunk["payload"]["ref"]: chunk["payload"]["name"]
+        call["ref"]: call["name"]
         for chunk in chunks
-        if chunk.get("event_type") == "tool_call_declared"
+        if chunk.get("event_type") == "message_committed"
+        for call in chunk["payload"].get("tool_calls", [])
     }
     edit_result = next(
         chunk["payload"]
         for chunk in chunks
-        if chunk.get("event_type") == "tool_result"
+        if chunk.get("event_type") == "tool_result_committed"
         and tool_names_by_ref.get(chunk["payload"]["ref"]) == "edit"
     )
     assert "permission_denied" in edit_result["output"]
@@ -611,7 +602,8 @@ def test_send_message_stream_rejects_manual_plan_permission_without_session(tmp_
     assert "enter_plan_mode" in chunks[-1]["error"]
     reloaded = manager.get_conversation(conversation.metadata["id"])
     visible_messages = [
-        msg for msg in reloaded.get_message_chain_from_node()
+        msg for node in reloaded.nodes.values()
+        for msg in node_messages(manager, conversation.metadata["id"], node["id"])
         if msg.get("role") == Role.USER
     ]
     assert all(msg.get("content") != "实现一个清晰的小改动" for msg in visible_messages)
@@ -625,7 +617,7 @@ def test_send_message_stream_allows_final_after_real_agent_workflow(tmp_path: Pa
 
     chunks = asyncio.run(
         collect_chunks(
-            manager.send_message_stream(
+            stream_run(manager,
                 conversation.metadata["id"],
                 "启动一个 3 层 workflow 来验证积分结果",
                 model_id="fake-model",
@@ -669,7 +661,7 @@ def test_send_message_stream_btw_creates_visible_side_node_without_tools(tmp_pat
 
     chunks = asyncio.run(
         collect_chunks(
-            manager.send_message_stream(
+            stream_run(manager,
                 conversation.metadata["id"],
                 "/btw what changed here?",
                 model_id="fake-model",
@@ -709,7 +701,7 @@ def test_send_message_stream_removed_side_command_is_plain_message(tmp_path: Pat
 
     chunks = asyncio.run(
         collect_chunks(
-            manager.send_message_stream(
+            stream_run(manager,
                 conversation.metadata["id"],
                 "/side quick question",
                 model_id="fake-model",

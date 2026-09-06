@@ -6,7 +6,7 @@ import json
 import base64
 from pathlib import Path
 from copy import deepcopy
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from inspect import isawaitable
 from time import perf_counter, time
 from .conversation import Conversation
@@ -80,6 +80,7 @@ from ..runs.events import (
     canonical_user_stop_tool_result,
 )
 from ..runs.types import RunKind, RunStatus
+from ..runs.producer_registry import ProducerRegistry
 from ..utils.logger import setup_logger
 from ..config.config import cfg
 from ..workspace import build_default_workspace, normalize_workspace
@@ -571,6 +572,20 @@ class ChatManager:
             workspace if isinstance(workspace, dict) else None,
         )
 
+    def resolve_message_skill_names(
+        self, conversation_id: str, parent_node_id: str, content: str,
+    ) -> list[str]:
+        """在用户记录提交前，按指定分支解析本轮技能。"""
+        if self.capability_registry is None:
+            return []
+        conversation = self.get_conversation(conversation_id)
+        conversation.switch_to_node(parent_node_id)
+        return collect_skill_injection_names(
+            content,
+            self._scoped_capability_registry(conversation),
+            active_skill_names=self._recent_active_skill_names(conversation),
+        )
+
     def _model_summary_for_conversation(
         self,
         conversation: Conversation,
@@ -597,21 +612,6 @@ class ChatManager:
 
     def _dispatch_slash_content(self, content: str) -> SlashDispatchResult:
         return self.slash_dispatcher.dispatch(content)
-
-    def _slash_command_metadata(
-        self,
-        slash_result: SlashDispatchResult,
-    ) -> Dict[str, Any]:
-        command_name = slash_result.canonical_name or slash_result.command_name or ""
-        return {
-            "command": command_name,
-            "kind": slash_result.kind.value,
-            "args": slash_result.args,
-            "original_input": slash_result.original_input,
-            "tool_policy": slash_result.tool_policy.value,
-            "persistence_policy": slash_result.persistence_policy.value,
-            "run_kind": slash_result.run_kind,
-        }
 
     def _slash_runtime_error(self, slash_result: SlashDispatchResult) -> str:
         if slash_result.error:
@@ -853,8 +853,7 @@ class ChatManager:
         返回 (context, None) 成功，或 (None, error_message) 失败。
         """
         profiler = get_profiler()
-        # 预加载（只读）用于解析模型/提供商，不做任何修改或保存。
-        # 真正的树修改在锁内重新加载最新快照，避免并发覆盖 root.children_ids。
+        # 先读取请求分支以解析模型；必要时创建压缩运行，树修改时重新加载最新快照。
         with profiler.span("chat.preload_conversation", conversation_id=conversation_id, run_id=run_id):
             preview = self.get_conversation(conversation_id)
         if preview is None:
@@ -1083,16 +1082,12 @@ class ChatManager:
         requested_parent_node_id: str,
         target_model: str,
         target_provider: str,
-        model_content: str,
-        user_msg: Optional[Message],
         focus_new_node: bool,
         append_to_existing_node: bool,
         reserved_node_id: Optional[str],
         requested_tool_permission_mode: Optional[str],
         active_plan_permission_mode: Optional[str],
         task_context_mode: Optional[str],
-        hidden_user_message: bool,
-        suppress_user_message: bool,
         run_id: Optional[str],
     ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
         """临界区 1（锁内）：重新加载最新快照并取得本轮节点。
@@ -1126,22 +1121,17 @@ class ChatManager:
                     ).value
                 except ValueError:
                     return None, "task_context_mode must be attached or detached"
-                skill_names: list[str] = []
-                if (
-                    self.capability_registry is not None
-                    and not hidden_user_message
-                    and not suppress_user_message
-                ):
-                    skill_names = collect_skill_injection_names(
-                        model_content,
-                        self._scoped_capability_registry(conversation),
-                        active_skill_names=self._recent_active_skill_names(conversation),
-                    )
-                    if skill_names and user_msg is not None:
-                        user_msg["active_skill_names"] = skill_names
                 if reserved_node_id is not None:
                     if reserved_node_id not in conversation.nodes:
                         return None, "预留节点不存在"
+                    if (
+                        not append_to_existing_node
+                        and conversation.nodes[reserved_node_id]["parent_id"] != current_node_id
+                    ):
+                        self.chat_repository.reparent_node(
+                            conversation_id, reserved_node_id, current_node_id,
+                        )
+                        conversation = self.get_conversation(conversation_id)
                     new_node = conversation.nodes[reserved_node_id]
                     new_node["model_id"] = target_model
                     new_node["tool_permission_mode"] = eff_tool_permission_mode
@@ -1171,7 +1161,6 @@ class ChatManager:
                     "conversation": conversation,
                     "new_node": new_node,
                     "current_node_id": current_node_id,
-                    "skill_names": skill_names,
                 }, None
 
     async def _finalize_assistant_turn(
@@ -1282,7 +1271,7 @@ class ChatManager:
         前端可以：for chunk in stream: 实时更新UI
         """
         profiler = get_profiler()
-        # ── 阶段 1：预加载（只读）── 解析模型/提供商/slash/refer/reasoning，不做修改。
+        # ── 阶段 1：预加载 ── 解析模型与命令，必要时先压缩请求分支。
         with profiler.span("chat.preload", conversation_id=conversation_id, run_id=run_id):
             preload, error = await self._resolve_stream_preload(
                 conversation_id=conversation_id,
@@ -1345,28 +1334,6 @@ class ChatManager:
             ):
                 yield chunk
             return
-        user_msg: Optional[Message] = None
-        if not suppress_user_message:
-            # 创建用户消息
-            user_msg = Message({
-                "id": str(uuid.uuid4()),
-                "role": Role.USER,
-                "content": model_content,
-                "name": None,
-                "tool_calls": None,
-                "tool_call_id": None,
-                "timestamp": int(time())
-            })
-            if hidden_user_message:
-                user_msg["is_hidden_from_transcript"] = True
-            if slash_result.kind in {SlashDispatchKind.MAIN_PROMPT, SlashDispatchKind.REFER_PROMPT}:
-                user_msg["slash_command"] = self._slash_command_metadata(slash_result)
-        normalized_import_files = self._normalize_import_file_refs(import_files)
-        if user_msg is not None and normalized_import_files:
-            user_msg["import_files"] = normalized_import_files
-        normalized_image_refs = self._normalize_image_refs(image_refs)
-        if user_msg is not None and normalized_image_refs:
-            user_msg["image_refs"] = normalized_image_refs
 
         active_plan_permission_mode = await self._active_plan_permission_mode(conversation_id)
         refer_context_messages = self._refer_context_messages(refer_bundle)
@@ -1398,16 +1365,12 @@ class ChatManager:
             requested_parent_node_id=requested_parent_node_id,
             target_model=target_model,
             target_provider=target_provider,
-            model_content=model_content,
-            user_msg=user_msg,
             focus_new_node=focus_new_node,
             append_to_existing_node=append_to_existing_node,
             reserved_node_id=reserved_node_id,
             requested_tool_permission_mode=requested_tool_permission_mode,
             active_plan_permission_mode=active_plan_permission_mode,
             task_context_mode=task_context_mode,
-            hidden_user_message=hidden_user_message,
-            suppress_user_message=suppress_user_message,
             run_id=run_id,
         )
         if error is not None:
@@ -1424,7 +1387,6 @@ class ChatManager:
         conversation = turn_state["conversation"]
         new_node = turn_state["new_node"]
         current_node_id = turn_state["current_node_id"]
-        skill_names = turn_state["skill_names"]
 
         assistant_message_id = str(uuid.uuid4())
 
@@ -1456,6 +1418,10 @@ class ChatManager:
             prompt_conversation = Conversation.from_dict(conversation.to_dict())
             prompt_conversation.switch_to_node(new_node["id"])
         task_turn_context = self._start_task_turn_context(prompt_conversation)
+        skill_names = (
+            [] if hidden_user_message or suppress_user_message
+            else self._recent_active_skill_names(prompt_conversation, max_nodes=1)
+        )
         with profiler.span("chat.build_prompt", conversation_id=conversation_id, run_id=run_id, node_id=new_node["id"]):
             messages = self._build_prompt_messages(
                 prompt_conversation,
@@ -1874,9 +1840,7 @@ class ChatManager:
 
                 if round_status != "completed":
                     final_content = round_content
-                    if round_status == "stopped" and (
-                        round_content or round_reasoning or round_output_items
-                    ):
+                    if round_content or round_reasoning or round_output_items:
                         yield self._assistant_record_stream_chunk(
                             message_id=assistant_message_id,
                             round_index=int(round_record["round_index"]),
@@ -2839,49 +2803,6 @@ class ChatManager:
             })
         return restored
 
-    def _normalize_import_file_refs(
-        self,
-        import_files: Optional[List[Dict[str, Any]]],
-    ) -> List[Dict[str, Any]]:
-        if not isinstance(import_files, list):
-            return []
-        normalized: List[Dict[str, Any]] = []
-        seen = set()
-        for file_ref in import_files:
-            filename = file_ref.get("filename") if isinstance(file_ref, dict) else file_ref
-            if not isinstance(filename, str):
-                continue
-            filename = filename.strip()
-            if not filename or filename in seen:
-                continue
-            seen.add(filename)
-            normalized.append({"filename": filename})
-        return normalized
-
-    def _normalize_image_refs(
-        self,
-        image_refs: Optional[List[Dict[str, Any]]],
-    ) -> List[Dict[str, Any]]:
-        if not isinstance(image_refs, list):
-            return []
-        normalized: List[Dict[str, Any]] = []
-        seen = set()
-        for image_ref in image_refs:
-            if not isinstance(image_ref, dict):
-                continue
-            filename = image_ref.get("filename")
-            if not isinstance(filename, str):
-                continue
-            filename = filename.strip()
-            if not filename or filename in seen:
-                continue
-            mime_type = image_ref.get("mime_type")
-            if not isinstance(mime_type, str) or not mime_type.startswith("image/"):
-                mime_type = "image/png"
-            seen.add(filename)
-            normalized.append({"filename": filename, "mime_type": mime_type})
-        return normalized
-
     def _format_user_content_with_images(
         self,
         conversation_id: str,
@@ -2976,37 +2897,15 @@ class ChatManager:
             "is_visible_in_transcript_only": True,
         })
 
-    def _latest_prune_summary_for_context(
-        self,
-        conversation_id: str,
-        node_id: str,
-        target_chain_ids: set[str],
-    ) -> Optional[Dict[str, Any]]:
-        summaries = prune_summaries_by_node(self.chat_repository,conversation_id, [node_id]).get(node_id, [])
-        if not summaries:
-            return None
-        for summary in summaries:
-            covered = set(str(node_id) for node_id in (summary.get("covered_node_ids") or []))
-            if covered.intersection(target_chain_ids):
-                continue
-            return summary
-        return None
-
     def _format_prune_summary_context_message(
         self,
-        conversation_id: str,
-        node_id: str,
-        target_chain_ids: set[str],
-    ) -> Optional[Message]:
-        summary = self._latest_prune_summary_for_context(conversation_id, node_id, target_chain_ids)
-        if not summary:
-            return None
+        summary: Message,
+    ) -> Message:
         return Message({
-            "id": f"{node_id}:prune_summary:{summary.get('id')}",
+            "id": summary["id"],
             "role": Role.USER,
-            "content": build_prune_context_message(summary),
-            "timestamp": int(summary.get("created_at") or time()),
-            "is_visible_in_transcript_only": True,
+            "content": build_prune_context_message({**summary, "summary": summary["content"]}),
+            "timestamp": summary["timestamp"],
             "subtype": "prune_summary_context",
         })
 
@@ -3163,6 +3062,7 @@ class ChatManager:
                     "audience": "internal",
                     "created_at": time(),
                     "round_index": 0,
+                    "usage": {"total_tokens": int(result["tokens_used"])},
                 }),
             ])
             await self.run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
@@ -3278,11 +3178,6 @@ class ChatManager:
                 compact_metadata["restored_files"] = restored_files
             boundary_message_id = str(uuid.uuid4())
             summary_message_id = str(uuid.uuid4())
-            compact_node["usage"] = self._node_usage_snapshot(
-                turn_usage=estimated_usage(tokens_used),
-                branch_usage=estimated_usage(0),
-                active_context_usage=estimated_usage(0),
-            )
             latest.metadata["updated_at"] = max(
                 int(latest.metadata.get("updated_at") or 0),
                 int(time()),
@@ -3343,6 +3238,9 @@ class ChatManager:
             raise ValueError("未指定模型ID")
         if not target_provider:
             raise ValueError(f"无法找到模型 {target_model} 对应的提供商")
+        slash_result = self.slash_dispatcher.dispatch(
+            f"/prune-summary node:{parent_node_id}" + (f" {custom_instructions}" if custom_instructions else "")
+        )
         run = await self.run_manager.create_run(
             conversation_id=conversation_id,
             kind=RunKind.DIRECT_RESPONSE,
@@ -3359,58 +3257,63 @@ class ChatManager:
                 "message_id": str(uuid.uuid4()),
                 "role": "user",
                 "content": self.run_manager.stored_text(
-                    custom_instructions or "总结该节点的子分支"
+                    slash_result.original_input
                 ),
                 "audience": "internal",
                 "created_at": time(),
+                "slash_command": {
+                    "name": slash_result.canonical_name,
+                    "args": slash_result.args,
+                    "tool_policy": slash_result.tool_policy.value,
+                    "persistence_policy": slash_result.persistence_policy.value,
+                    "run_kind": slash_result.run_kind,
+                },
             })],
         )
-        try:
-            result = await self._prune_summary_impl(
-                conversation_id,
-                parent_node_id,
-                custom_instructions=custom_instructions,
-                model_id=target_model,
-                provider_id=target_provider,
-            )
-            data = {
-                "covered_node_ids": result.get("covered_node_ids") or [],
-                "covered_direct_child_ids": result.get("covered_direct_child_ids") or [],
-                "compact_node_ids": result.get("compact_node_ids") or [],
-                "truncated_node_ids": result.get("truncated_node_ids") or [],
-                "coverage_notes": result.get("coverage_notes") or [],
-            }
-            if custom_instructions:
-                data["user_instructions"] = custom_instructions
-            await self.run_manager.append_events(run.run_id, [
-                canonical_run_event("message_committed", {
-                    "message_id": str(result["summary_id"]),
-                    "role": "user",
-                    "content": self.run_manager.stored_text(str(result.get("summary") or "")),
-                    "audience": "both",
-                    "created_at": time(),
-                    "subtype": "prune_summary",
-                    "data": data,
-                }),
-                canonical_run_event("message_committed", {
-                    "message_id": f"{run.run_id}:assistant",
-                    "role": "assistant",
-                    "content": self.run_manager.stored_text("剪枝摘要已生成。"),
-                    "audience": "internal",
-                    "created_at": time(),
-                    "round_index": 0,
-                }),
-            ])
-            await self.run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
-            return result
-        except BaseException as exc:
-            status = RunStatus.CANCELLED if isinstance(exc, asyncio.CancelledError) else RunStatus.FAILED
-            await self.run_manager.finish_run(
-                run.run_id,
-                status,
-                None if status == RunStatus.CANCELLED else str(exc) or exc.__class__.__name__,
-            )
-            raise
+        async def produce() -> Dict[str, Any]:
+            try:
+                result = await self._prune_summary_impl(
+                    conversation_id,
+                    parent_node_id,
+                    custom_instructions=custom_instructions,
+                    model_id=target_model,
+                    provider_id=target_provider,
+                )
+                data = {
+                    "covered_node_ids": result.get("covered_node_ids") or [],
+                    "covered_direct_child_ids": result.get("covered_direct_child_ids") or [],
+                    "compact_node_ids": result.get("compact_node_ids") or [],
+                    "truncated_node_ids": result.get("truncated_node_ids") or [],
+                    "coverage_notes": result.get("coverage_notes") or [],
+                    "branch_digests": result["branch_digests"],
+                }
+                if custom_instructions:
+                    data["user_instructions"] = custom_instructions
+                await self.run_manager.append_events(run.run_id, [
+                    canonical_run_event("message_committed", {
+                        "message_id": str(result["summary_id"]),
+                        "role": "user",
+                        "content": self.run_manager.stored_text(str(result.get("summary") or "")),
+                        "audience": "both",
+                        "created_at": time(),
+                        "subtype": "prune_summary",
+                        "data": data,
+                    }),
+                ])
+                await self.run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
+                return result
+            except BaseException as exc:
+                status = RunStatus.CANCELLED if isinstance(exc, asyncio.CancelledError) else RunStatus.FAILED
+                await self.run_manager.finish_run(
+                    run.run_id,
+                    status,
+                    None if status == RunStatus.CANCELLED else str(exc) or exc.__class__.__name__,
+                )
+                raise
+
+        return await ProducerRegistry.for_run_manager(self.run_manager).create(
+            run.run_id, produce(), name=f"prune-summary-producer:{run.run_id}",
+        )
 
     async def _prune_summary_impl(
         self,
@@ -3437,14 +3340,11 @@ class ChatManager:
         if not target_provider:
             raise ValueError(f"无法找到模型 {target_model} 对应的提供商")
 
-        provider = self.model_manager.get_model(target_provider, target_model, False)
+        provider = self.model_manager.get_model(target_provider, target_model, True)
         if not provider:
             raise ValueError(f"无法初始化提供商 {target_provider}")
 
-        # provider.generate_response 是同步网络调用。剪枝摘要可能耗时较长，
-        # 必须放到线程里，避免阻塞 FastAPI 主事件循环和其它 SSE/HTTP 请求。
-        summary_record = await asyncio.to_thread(
-            self._generate_prune_summary_record_sync,
+        summary_record = await self._generate_prune_summary_record(
             conversation,
             parent_node_id,
             custom_instructions,
@@ -3480,11 +3380,12 @@ class ChatManager:
             "compact_node_ids": summary_record.get("compact_node_ids") or [],
             "truncated_node_ids": summary_record.get("truncated_node_ids") or [],
             "coverage_notes": summary_record.get("coverage_notes") or [],
+            "branch_digests": summary_record["branch_digests"],
             "summary_preview": preview,
             "summary": summary_record.get("summary") or "",
         }
 
-    def _generate_prune_summary_record_sync(
+    async def _generate_prune_summary_record(
         self,
         conversation: Conversation,
         parent_node_id: str,
@@ -3493,6 +3394,24 @@ class ChatManager:
         target_provider: str,
         provider: Any,
     ) -> Dict[str, Any]:
+        async def generate_text(messages: List[Message], max_tokens: int) -> tuple[str, int]:
+            parts: List[str] = []
+            tokens_used = 0
+            async with aclosing(provider.generate_response_stream(
+                target_model, messages, max_tokens=max_tokens, temperature=0,
+                tools=None, tool_choice=None,
+            )) as stream:
+                async for chunk in stream:
+                    if chunk["status"] == StreamStatus.STOPPED:
+                        raise asyncio.CancelledError
+                    if chunk["status"] == StreamStatus.ERROR:
+                        raise RuntimeError(chunk["error"])
+                    if chunk.get("event_type") == "content_delta":
+                        parts.append(chunk["text"])
+                    if chunk["status"] == StreamStatus.COMPLETE:
+                        tokens_used = int(chunk.get("tokens_used") or 0)
+            return "".join(parts), tokens_used
+
         tool_history = {
             node_id: [
                 {
@@ -3535,13 +3454,9 @@ class ChatManager:
                     branch_packet,
                     custom_instructions,
                 )
-                digest, digest_tokens = provider.generate_response(
-                    target_model,
+                digest, digest_tokens = await generate_text(
                     digest_messages,
                     max_tokens=PRUNE_BRANCH_DIGEST_MAX_OUTPUT_TOKENS,
-                    temperature=0,
-                    tools=None,
-                    tool_choice=None,
                 )
                 tokens_used_total += int(digest_tokens or 0)
                 branch_digests.append({
@@ -3560,13 +3475,9 @@ class ChatManager:
             coverage_notes.append("子树 packet 超过全局预算，已先生成分支摘要后再合成剪枝摘要。")
 
         summary_messages = build_prune_summary_messages(summary_packet_bundle, custom_instructions)
-        summary, tokens_used = provider.generate_response(
-            target_model,
+        summary, tokens_used = await generate_text(
             summary_messages,
             max_tokens=PRUNE_SUMMARY_MAX_OUTPUT_TOKENS,
-            temperature=0,
-            tools=None,
-            tool_choice=None,
         )
         tokens_used_total += int(tokens_used or 0)
         summary_record = create_prune_summary_record(
@@ -3602,6 +3513,13 @@ class ChatManager:
             if role == "notify":
                 role = "user"
             content = msg.get("content") or ""
+            if role == "user" and msg.get("slash_command"):
+                slash = self._dispatch_slash_content(content)
+                content = (
+                    parse_refer_prompt_args(slash.args)["prompt"]
+                    if slash.kind == SlashDispatchKind.REFER_PROMPT
+                    else slash.model_input or content
+                )
             if role == "tool" and msg.get("model_visible_content") is not None:
                 content = str(msg.get("model_visible_content") or "")
             if role == "user" and msg.get("image_refs"):
@@ -3633,7 +3551,6 @@ class ChatManager:
             include_messages_to_keep=include_messages_to_keep,
         )
         node_ids = [str(node.get("id")) for node in node_chain if node.get("id")]
-        target_chain_ids = set(node_ids)
         canonical_messages = _canonical_messages_by_node(self.chat_repository,conversation.metadata["id"], node_ids)
         canonical_model_state = model_state_items_by_node(
             self.chat_repository,
@@ -3651,10 +3568,16 @@ class ChatManager:
         for node in node_chain:
             node_id = str(node.get("id") or "")
             messages_for_node = canonical_messages.get(node_id, [])
-            is_compact_node = node_id in compact_metadata
-            final_assistant_messages: List[Message] = []
-            model_round_messages: List[Message] = []
-            reasoning_by_round: Dict[int, str] = {}
+            latest_prune_summary = next(
+                (message for message in reversed(messages_for_node) if message.get("subtype") == "prune_summary"),
+                None,
+            )
+            tool_history_by_message_id: Dict[str, List[tuple[Message, Message]]] = {}
+            for pair in canonical_tool_history.get(node_id, []):
+                tool_history_by_message_id.setdefault(pair[0]["assistant_message_id"], []).append(pair)
+            state_by_message_id: Dict[str, List[Dict[str, Any]]] = {}
+            for state in canonical_model_state.get(node_id, []):
+                state_by_message_id.setdefault(state["assistant_message_id"], []).append(state)
             for message in messages_for_node:
                 role = getattr(message.get("role"), "value", message.get("role"))
                 subtype = str(message.get("subtype") or "")
@@ -3674,15 +3597,18 @@ class ChatManager:
                         "timestamp": int(message.get("timestamp") or time()),
                         "subtype": "compact_summary",
                     }))
-                    continue
-                if subtype == "assistant_process_reasoning":
-                    round_index = int(message.get("model_round_index") or 0)
-                    reasoning_by_round[round_index] = (
-                        reasoning_by_round.get(round_index, "")
-                        + str(message.get("content") or "")
-                    )
+                    restored_files = compact_meta.get("restored_files") or []
+                    if restored_files:
+                        append_message(Message({
+                            "id": f"{node_id}:restored_files",
+                            "role": Role.SYSTEM,
+                            "content": format_restored_file_context(restored_files),
+                            "timestamp": message["timestamp"],
+                        }))
                     continue
                 if subtype == "prune_summary":
+                    if message is latest_prune_summary:
+                        append_message(self._format_prune_summary_context_message(message))
                     continue
                 if str(message.get("audience") or "") not in {"both", "model"}:
                     continue
@@ -3697,84 +3623,20 @@ class ChatManager:
                             )
                         )
                 elif role == Role.ASSISTANT.value:
-                    final_assistant = Message(dict(message))
-                    final_assistant.pop("tool_calls", None)
-                    final_assistant.pop("tool_results", None)
-                    if message.get("model_round_index") is not None:
-                        model_round_messages.append(final_assistant)
-                    else:
-                        final_assistant_messages.append(final_assistant)
-                elif role == Role.SYSTEM.value:
-                    append_message(message)
-            if is_compact_node:
-                restored_files = compact_metadata.get(node_id, {}).get("restored_files") or []
-                if restored_files:
-                    append_message(Message({
-                        "id": f"{node_id}:restored_files",
-                        "role": Role.SYSTEM,
-                        "content": format_restored_file_context(restored_files),
-                        "timestamp": int(node.get("timestamp") or time()),
-                    }))
-            node_tool_history = canonical_tool_history.get(node_id, [])
-            tool_history_by_message_id: Dict[str, List[tuple[Message, Message]]] = {}
-            unassigned_tool_history: List[tuple[Message, Message]] = []
-            for pair in node_tool_history:
-                assistant_id = str(pair[0].get("assistant_message_id") or "")
-                if assistant_id:
-                    tool_history_by_message_id.setdefault(assistant_id, []).append(pair)
-                else:
-                    unassigned_tool_history.append(pair)
-            state_by_message_id: Dict[str, List[Dict[str, Any]]] = {}
-            for state in canonical_model_state.get(node_id, []):
-                assistant_id = str(state.get("assistant_message_id") or "")
-                if assistant_id:
-                    state_by_message_id.setdefault(assistant_id, []).append(state)
-
-            if model_round_messages:
-                model_round_messages.sort(
-                    key=lambda message: (
-                        int(message.get("model_round_index") or 0),
-                        int(message.get("timestamp") or 0),
-                    )
-                )
-                for round_message in model_round_messages:
-                    assistant_id = str(round_message.get("id") or "")
-                    round_index = int(round_message.get("model_round_index") or 0)
-                    pairs = tool_history_by_message_id.pop(assistant_id, [])
-                    round_message["tool_calls"] = [
-                        (pair[0].get("tool_calls") or [{}])[0]
-                        for pair in pairs
-                    ] or None
-                    round_message["reasoning"] = reasoning_by_round.get(round_index) or None
-                    round_message["model_state_items"] = [
+                    assistant = Message(dict(message))
+                    pairs = tool_history_by_message_id.get(message["id"], [])
+                    assistant["tool_calls"] = [pair[0]["tool_calls"][0] for pair in pairs] or None
+                    assistant["model_state_items"] = [
                         state
-                        for state in state_by_message_id.get(assistant_id, [])
-                        if model_route is not None
-                        and state.get("route_id") == model_route["route_id"]
+                        for state in state_by_message_id.get(message["id"], [])
+                        if model_route is not None and state["route_id"] == model_route["route_id"]
                     ] or None
-                    append_message(round_message)
+                    append_message(assistant)
                     for _, result_message in pairs:
                         for tool_msg in apply_round_tool_result_budget([result_message]):
                             append_message(tool_msg)
-                unassigned_tool_history.extend(
-                    pair
-                    for pairs in tool_history_by_message_id.values()
-                    for pair in pairs
-                )
-            else:
-                unassigned_tool_history.extend(node_tool_history)
-            for tool_call_message, tool_result_message in unassigned_tool_history:
-                append_message(tool_call_message)
-                for tool_msg in apply_round_tool_result_budget([tool_result_message]):
-                    append_message(tool_msg)
-            if not model_round_messages:
-                for final_assistant in final_assistant_messages:
-                    append_message(final_assistant)
-            append_message(self._format_prune_summary_context_message(
-                conversation.metadata["id"],
-                node_id,
-                target_chain_ids,
-            ))
+                elif role == Role.SYSTEM.value:
+                    append_message(message)
 
         return microcompact_messages(msg_dict)
 

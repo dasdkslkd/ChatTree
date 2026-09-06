@@ -80,6 +80,8 @@ import { slashRegistry } from '../services/slashRegistry';
 import {
   getStoppableRunIdsForSelectedBranch,
   isDetachedRunView,
+  isPruneSummaryRun,
+  getBranchNodeIds,
   isRunBlockingSelectedBranch,
   isRunVisibleInSelectedTranscript,
   shouldPatchRunIntoMainConversation,
@@ -302,6 +304,7 @@ export default function ChatPage() {
     conversationId: null,
     nodeId: null,
     revision: 0,
+    nodeRevisions: {},
     items: [],
   });
   if (!transcriptRequestCoordinatorRef.current) {
@@ -468,7 +471,7 @@ export default function ChatPage() {
 
   const {
     conversations, currentConversation,
-    currentNodeId, pendingScrollNodeId, clearPendingScroll,
+    currentNodeId, treeData, pendingScrollNodeId, clearPendingScroll,
     createConversation, selectConversation, deleteConversation, deleteNode, switchNode, loadConversations, loadTree,
     clearCurrentConversation, updateConversationTitle, refreshMessages,
   } = useConversationStore();
@@ -670,7 +673,7 @@ export default function ChatPage() {
   ) => {
     if (!conversationId || !tipNodeId) {
       transcriptRequestCoordinatorRef.current?.cancelActive();
-      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, items: [] };
+      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, nodeRevisions: {}, items: [] };
       setTranscriptItems([]);
       setTranscriptError(null);
       setTranscriptLoading(false);
@@ -754,22 +757,27 @@ export default function ChatPage() {
       requestNodeId?: string,
       anchorNodeId?: string | null,
     ) => {
-      const started = await streamManager.startStream(convId, request, pending, requestNodeId, anchorNodeId);
-      const startedAnchorNodeId = started?.anchor_node_id ?? null;
-      if (
-        request.focus_new_node !== false
-        && startedAnchorNodeId
-        && startedAnchorNodeId !== (anchorNodeId ?? requestNodeId ?? null)
-        && useConversationStore.getState().currentConversation?.id === convId
-      ) {
-        useConversationStore.getState().setCurrentNodeIdLocal(startedAnchorNodeId);
-        await Promise.all([
-          useConversationStore.getState().loadTree(convId),
-          loadTranscriptSnapshot(convId, startedAnchorNodeId),
-        ]);
-      }
+      const requestedAnchorNodeId = anchorNodeId ?? requestNodeId ?? request.parent_node_id ?? null;
+      await streamManager.startStream(convId, request, pending, requestNodeId, anchorNodeId, (started) => {
+        const startedAnchorNodeId = started.anchor_node_id;
+        const visible = getCurrentVisibleTranscriptTip();
+        // 只在创建确认时跟随新锚点；已有节点更新和运行终态都不改变选择。
+        if (
+          request.focus_new_node !== false
+          && startedAnchorNodeId
+          && startedAnchorNodeId !== started.target_node_id
+          && startedAnchorNodeId !== requestedAnchorNodeId
+          && visible?.conversationId === convId
+          && visible.tipNodeId === requestedAnchorNodeId
+        ) {
+          useConversationStore.getState().setCurrentNodeIdLocal(startedAnchorNodeId);
+          void scheduleConversationSyncRef.current(convId, {
+            reason: 'run-started-anchor', include: ['tree'],
+          });
+        }
+      });
     },
-    [loadTranscriptSnapshot],
+    [],
   );
   const [localStreamingConversationCounts, setLocalStreamingConversationCounts] = useState<Map<string, number>>(() => new Map());
   const [backendActiveStreamConversationCounts, setBackendActiveStreamConversationCounts] = useState<Map<string, number>>(() => new Map());
@@ -830,18 +838,8 @@ export default function ChatPage() {
     [taskNotifications],
   );
   const currentBranchNodeIds = useMemo(() => {
-    const transcriptState = transcriptStateRef.current;
-    if (
-      transcriptState.conversationId !== currentConversation?.id
-      || transcriptState.nodeId !== selectedBranchTipId
-    ) {
-      return new Set<string>();
-    }
-    return new Set(transcriptItems.flatMap((item) => {
-      const nodeId = getTranscriptItemNodeId(item);
-      return nodeId ? [nodeId] : [];
-    }));
-  }, [currentConversation?.id, selectedBranchTipId, transcriptItems]);
+    return getBranchNodeIds(treeData?.nodes ?? [], selectedBranchTipId);
+  }, [treeData, selectedBranchTipId]);
   const currentBranchToolPermissionMode = useMemo(
     () => getBranchToolPermissionMode(transcriptItems, selectedBranchTipId),
     [transcriptItems, selectedBranchTipId],
@@ -991,7 +989,7 @@ export default function ChatPage() {
   useEffect(() => {
     const conversationId = currentConversation?.id;
     if (!conversationId || !selectedBranchTipId) {
-      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, items: [] };
+      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, nodeRevisions: {}, items: [] };
       setTranscriptItems([]);
       setTranscriptError(null);
       setTranscriptLoading(false);
@@ -1515,8 +1513,9 @@ export default function ChatPage() {
       pendingPatches = [];
       let state = transcriptStateRef.current;
       const calibrations = new Set<string>();
+      const branchIds = getBranchNodeIds(useConversationStore.getState().treeData?.nodes ?? [], state.nodeId);
       for (const patch of patches) {
-        const result = applyTranscriptPatch(state, patch);
+        const result = applyTranscriptPatch(state, patch, branchIds);
         if (result.status !== 'ignored') state = result.state;
         if (result.status === 'snapshot_needed') calibrations.add(patch.conversation_id);
       }
@@ -1561,19 +1560,24 @@ export default function ChatPage() {
         }
       }
       if (visible.tipNodeId !== patch.node_id) {
+        const branchIds = getBranchNodeIds(useConversationStore.getState().treeData?.nodes ?? [], visible.tipNodeId);
+        if (isPruneSummaryRun(sourceRun)) {
+          if (branchIds.has(patch.node_id)) queuePatch(patch);
+          return;
+        }
+        const targetLandedFromVisibleNode = patch.operations.some((operation) =>
+          operation.op === 'upsert'
+          && operation.item.type === 'user_message'
+          && operation.item.node_id === patch.node_id
+          && (operation.item.parent_node_id === visible.tipNodeId || sourceRun.anchorNodeId === visible.tipNodeId)
+        );
+        if (!targetLandedFromVisibleNode) return;
         // 分支切换走即时全量校准路径：丢弃排队中的旧 patch，避免与异步快照竞态。
         pendingPatches = [];
         if (flushFrame !== null) {
           cancelAnimationFrame(flushFrame);
           flushFrame = null;
         }
-        const targetLandedFromVisibleNode = patch.operations.some((operation) =>
-          operation.op === 'upsert'
-          && operation.item.type === 'user_message'
-          && operation.item.node_id === patch.node_id
-          && operation.item.parent_node_id === visible.tipNodeId
-        );
-        if (!targetLandedFromVisibleNode) return;
         useConversationStore.getState().setCurrentNodeIdLocal(patch.node_id);
         // 发送消息瞬时状态：新节点尚未进入 treeData，立即重载树使新节点进入，
         // 否则后续 run_status usage 无法写入 treeData，状态栏上下文用量/TPS 会一直为 0。
@@ -1840,7 +1844,10 @@ export default function ChatPage() {
           : ['conversations'] as const;
         await scheduleConversationSync(finishedId, {
           reason: 'stream-finished-non-main',
-          include: [...include],
+          // 其他绑定节点的直接响应需要更新历史，但不改变当前分支焦点。
+          include: finishedId === currentConversationIdRef.current && finishedRun?.kind === 'direct_response' && targetNodeId
+            ? [...include, 'transcript']
+            : [...include],
         });
         await sendNextQueuedMessage(finishedId);
         return;
@@ -2034,15 +2041,8 @@ export default function ChatPage() {
       void syncBackendActiveStreams();
     };
 
-    // 普通终态立即校准侧栏计数；出错后后端可能启动自动续写子 run，稍候再同步。
-    const unsubscribeFinish = streamManager.onFinish((info) => {
-      if (info.status === 'error') {
-        if (info.conversationId !== currentConversationIdRef.current) return;
-        window.setTimeout(() => {
-          if (!cancelled) void syncBackendActiveStreams();
-        }, 1000);
-        return;
-      }
+    // 续写已在父运行终态前登记；所有终态都立即校准侧栏计数。
+    const unsubscribeFinish = streamManager.onFinish(() => {
       void syncBackendActiveStreams();
     });
     const unsubscribeStreamState = streamManager.subscribe(handleStreamStateChange);
@@ -2147,7 +2147,7 @@ export default function ChatPage() {
     }).catch(() => {});
   }, [saveComposerDraft, switchNode, resetEditState]);
 
-  // 快捷键闭环：Ctrl+←/→ 兄弟分支切换，Ctrl+T 对话/树视图互切，Esc 停止流式
+  // 快捷键闭环：Ctrl+←/→ 兄弟分支切换，Ctrl+T 对话/树视图互切，Esc 停止当前分支运行
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
@@ -2177,7 +2177,7 @@ export default function ChatPage() {
           return;
         }
       }
-      if (event.key === 'Escape' && currentBranchHasStreamingChat) {
+      if (event.key === 'Escape' && currentBranchStoppableRunIds.length > 0) {
         // 弹层（对话框 / 菜单）打开时，Esc 优先用于关闭弹层
         if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="menu"]')) return;
         handleStopStreaming();
@@ -2185,7 +2185,7 @@ export default function ChatPage() {
     };
     window.addEventListener('keydown', handleGlobalKeyDown);
     return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [switchSiblingBranch, toggleChatViewMode, saveComposerDraft, handleStopStreaming, currentBranchHasStreamingChat, sidebarCollapsed]);
+  }, [switchSiblingBranch, toggleChatViewMode, saveComposerDraft, handleStopStreaming, currentBranchStoppableRunIds, sidebarCollapsed]);
 
   const handleExportMarkdown = () => {
     if (!transcriptItems.length || !currentConversation) return;
@@ -3160,7 +3160,7 @@ export default function ChatPage() {
                     variant="composer"
                     settingsSlot={projectSettingsSlot}
                     onSend={handleSend}
-                    onStop={handleStopStreaming}
+                    onStop={currentBranchStoppableRunIds.length > 0 ? handleStopStreaming : undefined}
                     isStreaming={currentBranchHasStreamingChat}
                     disabled={currentBranchHasStreamingChat}
                     conversationId={null}
@@ -3235,7 +3235,7 @@ export default function ChatPage() {
                 <ChatInput
                   key={`${currentConversation?.id ?? 'new'}:${editTargetNodeId ?? ''}:${editValue ?? ''}`}
                   onSend={handleSend}
-                  onStop={handleStopStreaming}
+                  onStop={currentBranchStoppableRunIds.length > 0 ? handleStopStreaming : undefined}
                   isStreaming={currentBranchHasStreamingChat}
                   disabled={currentBranchHasStreamingChat}
                   conversationId={currentConversation?.id || null}

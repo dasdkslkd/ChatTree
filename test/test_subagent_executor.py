@@ -1,5 +1,6 @@
 import asyncio
 import json
+from time import time
 from types import SimpleNamespace
 
 import pytest
@@ -94,7 +95,7 @@ class FakeChatManager:
             name = function.get("name", "tool")
             ref = tool_refs.get(str(call.get("id") or ""))
             if emit_event is not None and ref is not None:
-                await emit_event({"event_type": "tool_execution_started", "ref": ref})
+                await emit_event({"event_type": "tool_execution_started", "ref": ref, "started_at": time()})
             content = await self.tool_manager.execute_tool(
                 name,
                 arguments,
@@ -107,7 +108,9 @@ class FakeChatManager:
                 except (TypeError, json.JSONDecodeError):
                     parsed = {}
                 await emit_event({
-                    "event_type": "tool_result",
+                    "event_type": "tool_result_committed",
+                    "result_id": f"{call['id']}:result",
+                    "created_at": time(),
                     "ref": ref,
                     "status": "failed" if parsed.get("error") else "completed",
                     "output": content,
@@ -135,7 +138,7 @@ async def wait_terminal(run_manager, conversation_id, run_id):
     for _ in range(100):
         state = run_manager.get_run(run_id)
         if state["status"] in {"completed", "failed", "cancelled"}:
-            events = run_manager.read_events(run_id)
+            events = run_manager.read_records(run_id)
             return state, events
         await asyncio.sleep(0.02)
     raise AssertionError("run did not finish")
@@ -220,7 +223,7 @@ def test_subagent_rejects_invalid_input_schema_before_creating_run():
 def test_subagent_timeout_seconds_fails_run():
     agent = AgentDefinition(name="slow", timeout_seconds=1)
     provider = FakeProvider([
-        [{"status": "content", "content": "late", "_delay": 2}],
+        [{"status": "content", "event_type": "content_delta", "text": "late", "_delay": 2}],
     ])
     executor, run_manager = make_executor(agent, provider)
 
@@ -233,8 +236,8 @@ def test_subagent_timeout_seconds_fails_run():
         state, events = await wait_terminal(run_manager, "conv", record["run_id"])
         assert state["status"] == "failed"
         assert "timeout" in state["metadata"]["error"].lower()
-        assert [event.get("event_type") for event in events].count("run_finished") == 1
-        assert events[-1]["event_type"] == "run_finished"
+        assert [event.get("record_type") for event in events].count("run_finished") == 1
+        assert events[-1]["record_type"] == "run_finished"
         assert events[-1]["status"] == "failed"
 
     asyncio.run(run())
@@ -302,7 +305,7 @@ def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):
                 },
             }],
         }],
-        [{"status": StreamStatus.COMPLETE, "content": "first done"}],
+        [{"status": StreamStatus.CONTENT, "event_type": "content_delta", "text": "first done"}, {"status": StreamStatus.COMPLETE}],
         [{
             "status": StreamStatus.COMPLETE,
             "event_type": "tool_calls_committed",
@@ -318,7 +321,7 @@ def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):
                 },
             }],
         }],
-        [{"status": StreamStatus.COMPLETE, "content": "second done"}],
+        [{"status": StreamStatus.CONTENT, "event_type": "content_delta", "text": "second done"}, {"status": StreamStatus.COMPLETE}],
     ])
     chat_manager = FakeChatManager(provider)
     chat_manager.tool_manager = ToolManager({
@@ -353,8 +356,8 @@ def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):
         second_state, second_events = await wait_terminal(executor.run_manager, "conv", second["run_id"])
 
         assert first_state["status"] == second_state["status"] == "completed"
-        first_results = [json.loads(event["output"]) for event in first_events if event.get("event_type") == "tool_result"]
-        second_results = [json.loads(event["output"]) for event in second_events if event.get("event_type") == "tool_result"]
+        first_results = [json.loads(event["output"]) for event in first_events if event.get("record_type") == "tool_result_committed"]
+        second_results = [json.loads(event["output"]) for event in second_events if event.get("record_type") == "tool_result_committed"]
         assert "error" not in first_results[-1]
         assert second_results[0]["error"]["type"] == "stale_file"
         assert target.read_text(encoding="utf-8") == "first\n"
@@ -381,7 +384,7 @@ def test_subagent_output_schema_validates_json_result():
     )
     provider = FakeProvider([
         [
-            {"status": "content", "content": "{\"ok\":\"yes\"}"},
+            {"status": "content", "event_type": "content_delta", "text": "{\"ok\":\"yes\"}"},
             {"status": StreamStatus.COMPLETE},
         ],
     ])
@@ -396,8 +399,8 @@ def test_subagent_output_schema_validates_json_result():
         state, events = await wait_terminal(run_manager, "conv", record["run_id"])
         assert state["status"] == "failed"
         assert "output_schema" in state["metadata"]["error"]
-        assert [event.get("event_type") for event in events].count("run_finished") == 1
-        assert events[-1]["event_type"] == "run_finished"
+        assert [event.get("record_type") for event in events].count("run_finished") == 1
+        assert events[-1]["record_type"] == "run_finished"
         assert events[-1]["status"] == "failed"
 
     asyncio.run(run())

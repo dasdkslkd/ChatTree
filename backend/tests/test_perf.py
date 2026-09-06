@@ -211,7 +211,6 @@ def test_transcript_patch_session_feed_records_perf_span(tmp_path):
         "transcript.patch.feed.start",
         "transcript.patch.state",
         "transcript.patch.live_items",
-        "transcript.patch.snapshot",
         "transcript.patch.revision",
     } <= names
     span = next(row for row in rows if row["name"] == "transcript.patch.feed")

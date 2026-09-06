@@ -4,6 +4,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -647,6 +648,77 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             )
             await run_manager.close()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows 作业对象回归")
+    async def test_stop_kills_descendant_holding_pipes_after_shell_exits(self):
+        for use_popen in (False, True):
+            with self.subTest(use_popen=use_popen), tempfile.TemporaryDirectory() as tmpdir:
+                run_manager = RunManager()
+                command_executor = CommandExecutor(run_manager)
+                script = (
+                    "import subprocess, sys; "
+                    "subprocess.Popen([sys.executable, '-c', "
+                    "'import time; print(12345, flush=True); time.sleep(30)'])"
+                )
+                launcher = (
+                    patch(
+                        "backend.core.command_runtime.asyncio.create_subprocess_exec",
+                        new=AsyncMock(side_effect=NotImplementedError),
+                    )
+                    if use_popen else nullcontext()
+                )
+                with launcher:
+                    started = await command_executor.start(
+                        conversation_id="conv_1",
+                        command=f'{sys.executable} -c "{script}"',
+                        cwd=tmpdir,
+                    )
+                    run_id = started["run_id"]
+                    producer = command_executor._tasks[run_id]
+                    try:
+                        async with asyncio.timeout(5):
+                            while run_id not in command_executor._processes:
+                                await asyncio.sleep(0.01)
+                            process = command_executor._processes[run_id]
+                            while process.returncode is None or "12345" not in command_executor._tail_text(run_id, "stdout"):
+                                await asyncio.sleep(0.01)
+                        self.assertFalse(producer.done())
+
+                        self.assertTrue(await command_executor.stop(run_id))
+                        await asyncio.wait_for(producer, timeout=5)
+                        self.assertEqual(run_manager.get_run(run_id)["status"], "cancelled")
+                        self.assertEqual(
+                            [record["record_type"] for record in run_manager.read_records(run_id)].count("run_finished"),
+                            1,
+                        )
+                        self.assertNotIn(run_id, command_executor._processes)
+                        self.assertNotIn(run_id, command_executor._jobs)
+                    finally:
+                        self.assertEqual(await command_executor.close(timeout=5), ())
+                        await run_manager.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 作业对象回归")
+    async def test_job_setup_failure_reaps_suspended_process(self):
+        run_manager = RunManager()
+        command_executor = CommandExecutor(run_manager)
+        with tempfile.TemporaryDirectory() as tmpdir, patch(
+            "backend.core.windows_job.WindowsJob._resume_initial_thread",
+            side_effect=OSError("resume failed"),
+        ):
+            started = await command_executor.start(
+                conversation_id="conv_1",
+                command="echo should-not-run",
+                cwd=tmpdir,
+            )
+            run_id = started["run_id"]
+            await asyncio.wait_for(command_executor._tasks[run_id], timeout=5)
+            result = command_executor.snapshot(run_id)
+            self.assertEqual(result["status"], "failed")
+            self.assertIn("resume failed", result["error"])
+            self.assertNotIn(run_id, command_executor._processes)
+            self.assertNotIn(run_id, command_executor._jobs)
+            self.assertEqual(await command_executor.close(timeout=5), ())
+            await run_manager.close()
+
     async def test_close_kills_process_when_stop_persistence_fails(self):
         class FailingStopRepository(MemoryRunRepository):
             def __init__(self):
@@ -716,10 +788,12 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 (run_id,),
             )
 
-            await asyncio.wait_for(process.wait(), timeout=5)
+            producer_result, = await asyncio.wait_for(
+                asyncio.gather(producer, return_exceptions=True),
+                timeout=5,
+            )
             self.assertIsNotNone(process.returncode)
-            self.assertTrue(producer.done())
-            self.assertIsInstance(producer.exception(), OSError)
+            self.assertIsInstance(producer_result, OSError)
             self.assertNotIn(run_id, command_executor._processes)
             self.assertNotIn(run_id, command_executor._tasks)
             self.assertEqual(

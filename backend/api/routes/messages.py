@@ -30,6 +30,7 @@ from ...core.config.types import StreamChunk
 from ...core.model.providers.retry import classify_retry_error
 from ...core.perf import get_profiler
 from ...core.runs import (
+    ProducerRegistry,
     RunIdempotency,
     RunIdempotencyConflictError,
     RunKind,
@@ -413,22 +414,21 @@ async def _produce_chat_run(
                 "reserved_node_id": run.target_node_id,
             },
         )
-    await run_manager.finish_run(run.run_id, final_status, final_error)
-    # --- 自动续写：流因可恢复网络错误中断后，创建子 run 注入隐藏"继续"消息；
-    # 子 run 的事件正常广播，前端可实时接入，恢复后错误徽章由最新 run 状态覆盖 ---
-    if final_status == RunStatus.FAILED and bound_node_id and final_retryable:
-        logger.info(
-            "Auto-continuing failed run %s node=%s model=%s: %s",
-            run.run_id, bound_node_id,
-            request.model_id or "?", final_error,
-        )
-        try:
+    # 父日志封存前发布续写关联；父运行提交后才交出原节点写入权。
+    continue_run = None
+    try:
+        if final_status == RunStatus.FAILED and bound_node_id and final_retryable:
+            logger.info(
+                "Auto-continuing failed run %s node=%s model=%s: %s",
+                run.run_id, bound_node_id,
+                request.model_id or "?", final_error,
+            )
             continue_run = await run_manager.create_run(
                 conversation_id=conversation_id,
                 kind=RunKind.CHAT,
                 anchor_node_id=bound_node_id,
-                target_node_id=bound_node_id,
                 created_by_run_id=run.run_id,
+                cancellation_parent_run_id=run.run_id,
                 summary="自动续写",
                 metadata=_message_run_metadata(
                     request,
@@ -444,6 +444,15 @@ async def _produce_chat_run(
                     "created_at": time(),
                 })],
             )
+            # 两段生成共用当前任务，交接失败时仍由注册表收口子运行。
+            ProducerRegistry.for_run_manager(run_manager).register(
+                continue_run.run_id, asyncio.current_task(),
+            )
+    finally:
+        await run_manager.finish_run(run.run_id, final_status, final_error)
+    if continue_run is not None:
+        try:
+            continue_run = await run_manager.bind_target_node(continue_run.run_id, bound_node_id)
             continue_status, continue_error, _retryable, _node_id = await _consume_chat_stream(
                 run=continue_run,
                 conversation_id=conversation_id,
@@ -539,14 +548,6 @@ async def _produce_prune_summary(
             provider_id=request.provider_id,
             persist_records=False,
         )
-        content = (
-            "剪枝摘要已生成\n\n"
-            f"- 目标节点: {result['parent_node_id']}\n"
-            f"- 摘要 ID: {result['summary_id']}\n"
-            f"- 覆盖节点: {result['covered_node_count']}\n"
-            f"- 直接子分支: {result['covered_direct_child_count']}\n"
-            f"\n摘要预览:\n{result.get('summary_preview') or ''}"
-        )
         await run_manager.append_events(
             run.run_id,
             [
@@ -563,17 +564,10 @@ async def _produce_prune_summary(
                         "compact_node_ids": result.get("compact_node_ids") or [],
                         "truncated_node_ids": result.get("truncated_node_ids") or [],
                         "coverage_notes": result.get("coverage_notes") or [],
+                        "branch_digests": result["branch_digests"],
+                        **({"user_instructions": custom_instructions} if custom_instructions else {}),
                     },
                 }),
-                canonical_run_event("message_committed", {
-                    "message_id": f"{run.run_id}:assistant",
-                    "role": "assistant",
-                    "content": run_manager.stored_text(content),
-                    "audience": "both",
-                    "created_at": time(),
-                    "round_index": 0,
-                }),
-                canonical_run_event("process_content_delta", {"text": content}),
             ],
         )
         await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
@@ -708,13 +702,18 @@ async def start_message_run(
                 request_id=http_request.state.request_id,
                 initial_records=(
                     canonical_run_record("message_committed", {
-                        "message_id": f"message:{idempotency.request_fingerprint}",
+                        "message_id": str(uuid4()),
                         "role": "user",
                         "content": run_manager.stored_text(body.content),
-                        "audience": "both",
+                        "audience": "internal" if slash_result.canonical_name == "prune-summary" else "both",
                         "created_at": time(),
                         **({"import_files": body.import_files} if body.import_files else {}),
                         **({"image_refs": body.image_refs} if body.image_refs else {}),
+                        "active_skill_names": (
+                            chat_manager.resolve_message_skill_names(
+                                conversation_id, body.parent_node_id, body.content,
+                            ) if run_kind == RunKind.CHAT else []
+                        ),
                         **(
                             {"slash_command": _slash_command_metadata(slash_result)}
                             if not slash_result.is_passthrough

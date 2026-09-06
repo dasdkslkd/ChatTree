@@ -63,11 +63,6 @@ function mapRunStatus(status: unknown): 'streaming' | 'waiting_approval' | 'stop
   return null;
 }
 
-function getRequestRunKind(request: SendMessageRequest): string {
-  const match = slashRegistry.match(request.content);
-  return match?.command.run_kind || 'chat';
-}
-
 function normalizeTaskContextMode(value: unknown): 'attached' | 'detached' | null {
   return value === 'attached' || value === 'detached' ? value : null;
 }
@@ -96,6 +91,7 @@ function getTranscriptItemRunId(item: TranscriptItem): string | null {
     case 'plan_approval':
     case 'tool_approval':
     case 'run_status':
+    case 'prune_summary':
       return item.run_id;
     default:
       return null;
@@ -273,7 +269,7 @@ export class StreamManager {
     const patchRunId = patch.operations
       .map((operation) => operation.op === 'upsert' ? getTranscriptItemRunId(operation.item) : null)
       .find((value): value is string => typeof value === 'string' && value.length > 0);
-    if (patchRunId && patchRunId !== runId) {
+    if (runId.startsWith('client_') && patchRunId && patchRunId !== runId) {
       runId = this.replaceRunId(runId, patchRunId);
       state = this.streams.get(runId);
       if (!state) return runId;
@@ -283,14 +279,12 @@ export class StreamManager {
       .filter((operation) => operation.op === 'upsert')
       .map((operation) => operation.item);
     const nodeId = patch.node_id || state.nodeId;
-    const statusItem = renderedItems.find((item) => item.type === 'run_status')
-      ?? renderedItems.find((item) => item.type === 'assistant_process');
+    const ownItems = renderedItems.filter((item) => getTranscriptItemRunId(item) === runId);
+    const statusItem = ownItems.find((item) => item.type === 'run_status')
+      ?? ownItems.find((item) => item.type === 'assistant_process');
     const mappedStatus = mapRunStatus(statusItem?.status);
     const answerItem = renderedItems.find((item) => item.type === 'assistant_answer');
-    const answerFailureStatus = answerItem?.status === 'error' || answerItem?.status === 'stopped'
-      ? mapRunStatus(answerItem.status)
-      : null;
-    const nextStatus = mappedStatus ?? answerFailureStatus ?? state.status;
+    const nextStatus = mappedStatus ?? state.status;
     const nextErrorMessage = nextStatus === 'error' && statusItem && 'message' in statusItem
       ? statusItem.message?.trim() || state.errorMessage
       : state.errorMessage;
@@ -456,19 +450,30 @@ export class StreamManager {
     pendingUserMessage: string | null = null,
     requestNodeId?: string,
     anchorNodeId?: string | null,
+    onStarted?: (started: RunStartResponse) => void,
   ): Promise<RunStartResponse | null> {
     let runId = `client_${Date.now()}_${this.tempSeq++}`;
     const abortController = new AbortController();
+    const slash = slashRegistry.match(request.content);
     const state = this.createState(
       runId,
       conversationId,
       abortController,
-      pendingUserMessage,
+      slash?.command.name === 'prune-summary' ? null : pendingUserMessage,
       null,
-      getRequestRunKind(request),
+      slash?.command.run_kind || 'chat',
       anchorNodeId ?? requestNodeId ?? null,
     );
     state.taskContextMode = normalizeTaskContextMode(request.task_context_mode);
+    if (slash) {
+      state.metadata.slash_command = {
+        name: slash.command.name,
+        args: slash.args,
+        tool_policy: slash.command.tool_policy,
+        persistence_policy: slash.command.persistence_policy,
+        run_kind: slash.command.run_kind,
+      };
+    }
     this.streams.set(runId, state);
     this.addToConversation(conversationId, runId);
     this.notify(conversationId, true);
@@ -508,6 +513,7 @@ export class StreamManager {
         });
         this.notify(conversationId, true);
       }
+      onStarted?.(started);
       if (started.kind === 'subagent') {
         this.detachRun(runId);
         return started;
@@ -545,17 +551,13 @@ export class StreamManager {
 
   async resumeStream(runId: string): Promise<void> {
     const existing = this.streams.get(runId);
-    if (
-      (existing?.status === 'streaming' || existing?.status === 'stopping')
-      && existing.abortController
-    ) return;
-    if (
-      existing?.status === 'waiting_approval'
-      && existing.abortController
-      && !existing.abortController.signal.aborted
-    ) return;
+    if (existing?.abortController && !existing.abortController.signal.aborted) return;
     const run = await runsApi.get(runId);
-    if (!['queued', 'running', 'waiting_approval', 'stopping'].includes(run.status)) return;
+    // 活动运行轮询不能抢在父订阅收尾前消费同节点续写，否则旧终态可能覆盖新投影。
+    const creator = run.created_by_run_id ? this.streams.get(run.created_by_run_id) : null;
+    if (run.kind === 'chat' && creator?.abortController && run.anchor_node_id === creator.targetNodeId) return;
+    const current = this.streams.get(runId);
+    if (current?.abortController && !current.abortController.signal.aborted) return;
     this.trackRun(run);
     const tracked = this.streams.get(runId);
     if (!tracked) throw new Error(`无法注册运行 ${runId}`);
@@ -607,6 +609,7 @@ export class StreamManager {
     let drained = false;
     let finishStatus: 'completed' | 'error' | 'stopped' = 'completed';
     let caughtError: unknown = null;
+    const discoveredChatRuns = new Set<string>();
 
     try {
       let streamFactory = openStream;
@@ -617,6 +620,7 @@ export class StreamManager {
             const applyStarted = perfNow();
             if (chunk.type === 'run_discovered') {
               this.trackRun(chunk.run);
+              if (chunk.run.kind === 'chat') discoveredChatRuns.add(chunk.run.run_id);
               recordSpan('stream_manager.apply_control_event', applyStarted, {
                 run_id: runId,
                 event_type: chunk.type,
@@ -689,6 +693,8 @@ export class StreamManager {
       controller: subscriptionController,
     });
     void flushPerfEvents();
+    // 已完成的子运行也通过现有订阅接口读取终态投影，不依赖轮询捕捉短暂活动状态。
+    await Promise.all([...discoveredChatRuns].map((childRunId) => this.resumeStream(childRunId)));
   }
 
   private async consumeTranscriptPatchOnly(

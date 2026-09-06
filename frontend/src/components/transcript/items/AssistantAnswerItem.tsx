@@ -54,7 +54,7 @@ export function AssistantAnswerItem({
 
   const showBranchPager = branchSiblings.length > 1 && branchIndex !== -1;
   const showBranchActions = Boolean(parentNode?.user_content && (onRetry || onEditBranch));
-  const metaParts = [treeNode?.model_id, formatClockTime(treeNode?.timestamp)].filter(Boolean);
+  const metaParts = [treeNode?.model_id, formatClockTime(item.created_at)].filter(Boolean);
   const showActionBar = Boolean(onCopy || showBranchPager || showBranchActions || metaParts.length > 0);
 
   return (

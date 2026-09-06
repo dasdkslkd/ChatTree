@@ -147,6 +147,7 @@ class TranscriptAssembler:
             node_id=str(run.get("anchor_node_id") or "") or None,
             run_kind=str(run.get("kind") or ""),
             assistant_message_id=f"run-answer:{run_id}",
+            blobs=self.blobs,
         )
         for event in events:
             reducer.apply(event)
@@ -493,13 +494,13 @@ class TranscriptAssembler:
         node_id = str(node["id"] if isinstance(node, dict) else node["id"])
         tool_calls = [call for call in tool_calls if not is_housekeeping_tool(str(call.get("name") or ""))]
         compact = self._compact_item(conversation_id, node, messages)
-        if compact:
-            return [compact]
-        items: list[dict[str, Any]] = [
+        items: list[dict[str, Any]] = [compact] if compact else []
+        items.extend(
             self._user_item(conversation_id, node, message)
             for message in messages
             if message.get("role") == "user" and not message.get("hidden")
-        ]
+            and message.get("subtype") not in {"compact_summary", "prune_summary"}
+        )
         run_by_id = {
             str(run.get("id") or run.get("run_id") or ""): run
             for run in runs
@@ -521,6 +522,9 @@ class TranscriptAssembler:
         stream_run_id = str((stream or {}).get("run_id") or "") or None
         latest_run = (node_own_runs or runs)[-1] if runs else {}
         latest_run_metadata = latest_run.get("metadata") if isinstance(latest_run.get("metadata"), dict) else {}
+        generating_prune = raw_status == "running" and (
+            latest_run_metadata.get("slash_command") or {}
+        ).get("name") == "prune-summary"
         error_message = str(
             (stream or {}).get("error_message")
             or latest_run_metadata.get("error")
@@ -688,8 +692,22 @@ class TranscriptAssembler:
             if message is visible_answers[-1] and continued_content:
                 item["content"] = continued_content + str(item.get("content") or "")
             items.append(item)
+        summaries = [message for message in messages if message.get("subtype") == "prune_summary"]
+        live_summary = (stream or {}).get("prune_summary")
+        if raw_status == "complete" and live_summary and not any(
+            message["id"] == live_summary["id"] for message in summaries
+        ):
+            summaries.append(live_summary)
+        items.extend(self._prune_summary_item(conversation_id, message) for message in summaries)
+        # 规范消息已按 node_runs.ordinal 排列；同一运行内沿用现有用户、过程、回答顺序。
+        message_runs = {message["id"]: (message.get("metadata") or {}).get("run_id") for message in messages}
+        run_order = {run_id: index for index, run_id in enumerate(dict.fromkeys(message_runs.values()))}
+        items.sort(key=lambda item: run_order.get(
+            item.get("run_id") or message_runs.get(item.get("message_id") or item.get("summary_message_id")),
+            len(run_order),
+        ))
         stream_usage = (stream or {}).get("usage_info")
-        if raw_status in {"stopping", "stopped", "error"} or (
+        if generating_prune or raw_status in {"stopping", "stopped", "error"} or (
             stream and stream_usage and raw_status == "running"
         ):
             items.append(self._run_status_item(
@@ -697,7 +715,7 @@ class TranscriptAssembler:
                 node_id,
                 stream_run_id or self._latest_run_id(node_own_runs or runs),
                 raw_status,
-                error_message,
+                error_message or ("正在生成剪枝摘要" if generating_prune else None),
                 stream_usage,
             ))
         return items
@@ -908,6 +926,22 @@ class TranscriptAssembler:
             "tool_permission_mode": node["tool_permission_mode"],
             "task_context_mode": node["task_context_mode"] or "attached",
             "created_at": message.get("created_at"),
+        }
+
+    def _prune_summary_item(self, conversation_id: str, message: dict[str, Any]) -> dict[str, Any]:
+        metadata = message["metadata"]
+        return {
+            "type": "prune_summary",
+            "id": f"prune-summary:{message['id']}",
+            "conversation_id": conversation_id,
+            "node_id": message["node_id"],
+            "run_id": metadata["run_id"],
+            "message_id": message["id"],
+            "content": message["content"],
+            "created_at": message["created_at"],
+            "covered_node_ids": metadata["covered_node_ids"],
+            "covered_direct_child_ids": metadata["covered_direct_child_ids"],
+            "coverage_notes": metadata["coverage_notes"],
         }
 
     def _assistant_answer_item(
@@ -1310,9 +1344,9 @@ class TranscriptPatchSession:
             node_id=self.node_id,
             run_kind=str(run.get("kind") or ""),
             assistant_message_id=f"run-answer:{self.run_id}",
+            blobs=assembler.blobs,
         )
         self._node_projection: dict[str, Any] | None = None
-        self._snapshot_items: list[dict[str, Any]] | None = None
 
     def feed(self, event: dict[str, Any], *, emit: bool = True) -> dict[str, Any] | None:
         self.reducer.apply(event)
@@ -1327,6 +1361,7 @@ class TranscriptPatchSession:
 
     def restore(self, snapshot: dict[str, Any]) -> None:
         self.reducer = RunTimelineReducer.restore(snapshot)
+        self.reducer.blobs = self.assembler.blobs
         self.conversation_id = self.reducer.conversation_id
         self.node_id = self.reducer.node_id
 
@@ -1356,7 +1391,6 @@ class TranscriptPatchSession:
             refresh_static = (
                 refresh_static
                 or self._node_projection is None
-                or self._snapshot_items is None
             )
             if refresh_static:
                 self._node_projection = self.assembler._load_node_projection(
@@ -1370,22 +1404,6 @@ class TranscriptPatchSession:
                     include_terminal_stream=self.reducer.status == "complete",
                     projection=self._node_projection,
                 )
-            with profiler.span("transcript.patch.snapshot"):
-                if refresh_static:
-                    self._snapshot_items = self.assembler.snapshot(
-                        self.conversation_id,
-                        self.node_id,
-                        active_streams=[stream],
-                    )["items"]
-                snapshot_items = self._snapshot_items
-            node_start_index = next(
-                (
-                    index
-                    for index, candidate in enumerate(snapshot_items)
-                    if str(candidate.get("node_id") or "") == str(self.node_id)
-                ),
-                len(snapshot_items),
-            )
             current_ids = {str(item.get("id") or "") for item in items if item.get("id")}
             emitted = self.assembler._emitted_by_node.setdefault((self.conversation_id, self.node_id), {})
             remove_ids = set(emitted) - current_ids
@@ -1399,7 +1417,7 @@ class TranscriptPatchSession:
                     operations.append({
                         "op": "upsert",
                         "item": item,
-                        "index": node_start_index + item_offset,
+                        "index": item_offset,
                     })
             emitted.clear()
             emitted.update({
@@ -1446,6 +1464,7 @@ class RunTranscriptPatchSession:
             node_id=str(run.get("anchor_node_id") or "") or None,
             run_kind=str(run.get("kind") or ""),
             assistant_message_id=f"run-answer:{run_id}",
+            blobs=assembler.blobs,
         )
         self.stored_calls, self.stored_results = assembler._load_run_tool_data(run)
         self.items: list[dict[str, Any]] = []

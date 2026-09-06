@@ -236,6 +236,8 @@ class RunManager:
                 self._stop_events.setdefault(run_id, asyncio.Event())
                 if target_node_id:
                     self._writers_by_node[target_node_id] = run_id
+                for item in decoded[1:]:
+                    self._apply_record(record, item)
 
         if task_binding is not None and not self.repository.manages_task_bindings:
             if self.task_service is None:
@@ -948,7 +950,9 @@ class RunManager:
 
     def _apply_record(self, run: RunRecord, record: dict[str, Any]) -> None:
         record_type = str(record["record_type"])
-        if record_type == "run_anchor_bound":
+        if record_type == "message_committed" and record.get("slash_command"):
+            run.metadata["slash_command"] = deepcopy(record["slash_command"])
+        elif record_type == "run_anchor_bound":
             run.anchor_node_id = str(record["anchor_node_id"])
             run.updated_at = float(record["bound_at"])
         elif record_type == "run_target_bound":

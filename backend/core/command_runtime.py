@@ -19,6 +19,9 @@ from .runs.types import FINISHED_RUN_STATUSES
 from .shell_profile import ShellProfile, ShellProfileResolver
 from .tasks import ActiveTaskService
 
+if os.name == "nt":
+    from .windows_job import CREATE_SUSPENDED, WindowsJob
+
 FINISHED_STATUS_VALUES = {status.value for status in FINISHED_RUN_STATUSES}
 logger = logging.getLogger(__name__)
 
@@ -57,7 +60,10 @@ def _command_env(cwd: str) -> Dict[str, str]:
 
 
 def _subprocess_group_kwargs() -> Dict[str, Any]:
-    return subprocess_window_kwargs(new_process_group=True)
+    kwargs = subprocess_window_kwargs(new_process_group=True)
+    if os.name == "nt":
+        kwargs["creationflags"] |= CREATE_SUSPENDED
+    return kwargs
 
 
 def public_command_result(
@@ -110,6 +116,7 @@ class CommandExecutor:
         self.shell_profile = shell_profile or ShellProfileResolver().resolve()
         self.task_service = task_service
         self._processes: Dict[str, Any] = {}
+        self._jobs: dict[str, WindowsJob] = {}
         self._tasks: Dict[str, asyncio.Task[None]] = {}
         self._stdout_tail: Dict[str, Deque[str]] = {}
         self._stderr_tail: Dict[str, Deque[str]] = {}
@@ -341,7 +348,7 @@ class CommandExecutor:
         if process is None:
             stopped = task_active
         else:
-            await self._kill_process_tree(process)
+            await self._kill_process_tree(run_id, process)
             stopped = True
         if persistence_error is not None:
             raise persistence_error
@@ -436,7 +443,7 @@ class CommandExecutor:
                 process = self._processes.get(run_id)
                 if (
                     process is not None
-                    and process.returncode is None
+                    and (process.returncode is None or run_id in self._jobs)
                     and run_id not in kill_tasks
                 ):
                     kill_tasks[run_id] = asyncio.create_task(
@@ -448,7 +455,7 @@ class CommandExecutor:
             for run_id in run_ids:
                 command_task = tasks.get(run_id)
                 process = self._processes.get(run_id)
-                if process is not None and process.returncode is not None:
+                if process is not None and process.returncode is not None and run_id not in self._jobs:
                     if self._processes.get(run_id) is process:
                         self._processes.pop(run_id, None)
                     process = None
@@ -499,7 +506,7 @@ class CommandExecutor:
 
     async def _kill_for_close(self, run_id: str, process: Any) -> None:
         try:
-            await self._kill_process_tree(process)
+            await self._kill_process_tree(run_id, process)
         except BaseException as exc:
             logger.error(
                 "Failed to kill command process during close for %s",
@@ -552,6 +559,8 @@ class CommandExecutor:
         argv = self.shell_profile.command_argv(command)
         process: asyncio.subprocess.Process | None = None
         try:
+            if os.name == "nt":
+                self._jobs[run_id] = WindowsJob()
             try:
                 process = await asyncio.create_subprocess_exec(
                     *argv,
@@ -570,6 +579,8 @@ class CommandExecutor:
                 )
                 return
             self._processes[run_id] = process
+            if os.name == "nt":
+                self._jobs[run_id].start(process)
             await self.run_manager.append_event(
                 run_id,
                 canonical_run_event("command_started", {
@@ -578,7 +589,7 @@ class CommandExecutor:
                 }),
             )
             if await self.run_manager.is_stop_requested(run_id):
-                await self._kill_process_tree(process)
+                await self._kill_process_tree(run_id, process)
             readers = [
                 asyncio.create_task(self._read_stream(run_id, process.stdout, "stdout")),
                 asyncio.create_task(self._read_stream(run_id, process.stderr, "stderr")),
@@ -588,7 +599,7 @@ class CommandExecutor:
             except asyncio.CancelledError:
                 final_status = RunStatus.CANCELLED
                 error = "command producer cancelled"
-                await self._kill_process_tree(process)
+                await self._kill_process_tree(run_id, process)
                 raise
             finally:
                 await asyncio.gather(*readers, return_exceptions=True)
@@ -614,7 +625,7 @@ class CommandExecutor:
             owned_process = self._processes.get(run_id, process)
             if owned_process is not None and owned_process.returncode is None:
                 try:
-                    await self._kill_process_tree(owned_process)
+                    await self._kill_process_tree(run_id, owned_process)
                 except Exception:
                     logger.exception(
                         "Failed to kill command process during cleanup for %s",
@@ -630,6 +641,12 @@ class CommandExecutor:
                         self._undrained_run_ids.add(run_id)
                     raise
             finally:
+                job = self._jobs.pop(run_id, None)
+                if job is not None:
+                    job.close()
+                if owned_process is not None and not isinstance(owned_process, asyncio.subprocess.Process):
+                    owned_process.stdout.close()
+                    owned_process.stderr.close()
                 if owned_process is None or owned_process.returncode is not None:
                     self._processes.pop(run_id, None)
                 self._tasks.pop(run_id, None)
@@ -677,6 +694,8 @@ class CommandExecutor:
             **_subprocess_group_kwargs(),
         )
         self._processes[run_id] = process
+        if os.name == "nt":
+            self._jobs[run_id].start(process)
         await self.run_manager.append_event(
             run_id,
             canonical_run_event("command_started", {
@@ -685,7 +704,7 @@ class CommandExecutor:
             }),
         )
         if await self.run_manager.is_stop_requested(run_id):
-            await self._kill_process_tree(process)
+            await self._kill_process_tree(run_id, process)
         readers = [
             asyncio.create_task(self._read_blocking_stream(run_id, process.stdout, "stdout")),
             asyncio.create_task(self._read_blocking_stream(run_id, process.stderr, "stderr")),
@@ -699,13 +718,10 @@ class CommandExecutor:
             except asyncio.CancelledError:
                 final_status = RunStatus.CANCELLED
                 error = "command producer cancelled"
-                await self._kill_process_tree(process)
+                await self._kill_process_tree(run_id, process)
                 raise
         finally:
             await asyncio.gather(*readers, return_exceptions=True)
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
-                    stream.close()
 
         if await self.run_manager.is_stop_requested(run_id):
             final_status = RunStatus.CANCELLED
@@ -769,24 +785,12 @@ class CommandExecutor:
         target = self._stdout_tail if channel == "stdout" else self._stderr_tail
         return "".join(target.get(run_id, deque()))[-self.max_tail_chars:]
 
-    async def _kill_process_tree(self, process: asyncio.subprocess.Process) -> None:
-        if process.returncode is not None:
+    async def _kill_process_tree(self, run_id: str, process: Any) -> None:
+        if process.returncode is not None and run_id not in self._jobs:
             return
         if os.name == "nt":
-            pid = process.pid
-            await asyncio.to_thread(
-                subprocess.run,
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                **subprocess_window_kwargs(),
-            )
-            try:
-                await self._wait_process(process, timeout=2)
-            except asyncio.TimeoutError:
-                with suppress_process_lookup():
-                    process.kill()
+            self._jobs[run_id].terminate()
+            await self._wait_process(process, timeout=2)
             return
         with suppress_process_lookup():
             os.killpg(process.pid, signal.SIGTERM)

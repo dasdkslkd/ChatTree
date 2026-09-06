@@ -359,7 +359,6 @@ export function ChatInput({
   const dialogModels = (activeDialogProvider ? models[activeDialogProvider] || [] : []).filter(m => !hiddenModels.includes(m));
   const inputDisabled = disabled && !isStreaming;
   const sendDisabled = !value.trim() || (disabled && !isStreaming) || isSending;
-  const showStreamingSend = !!isStreaming && !!value.trim();
   const referNodeCandidates = useMemo(
     () => (referNodeCompletionState.active ? getReferNodeCompletionCandidates(deferredValue, treeData) : []),
     [referNodeCompletionState, deferredValue, treeData],
@@ -891,7 +890,7 @@ export function ChatInput({
               </DropdownMenuContent>
             </DropdownMenu>
             {/* 发送/终止按钮 */}
-            {isStreaming && !showStreamingSend ? (
+            {onStop && !value.trim() ? (
               <button
                 className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-all"
                 style={{

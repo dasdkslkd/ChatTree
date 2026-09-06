@@ -9,6 +9,7 @@ export type TranscriptItemType =
   | 'tool_approval'
   | 'task_notification'
   | 'compact'
+  | 'prune_summary'
   | 'run_status';
 
 type NullableId = string | null;
@@ -63,6 +64,7 @@ export interface AssistantAnswerItem extends TranscriptItemBase {
   content: string;
   status: 'complete' | 'stopped' | 'error';
   finish_reason?: string | null;
+  created_at: number | null;
 }
 
 export interface PlanQuestionOption {
@@ -140,6 +142,18 @@ export interface RunStatusItem extends TranscriptItemBase {
   usage?: UsageInfo;
 }
 
+export interface PruneSummaryItem extends TranscriptItemBase {
+  type: 'prune_summary';
+  node_id: string;
+  run_id: string;
+  message_id: string;
+  content: string;
+  created_at: number;
+  covered_node_ids: string[];
+  covered_direct_child_ids: string[];
+  coverage_notes: string[];
+}
+
 export type TranscriptItem =
   | UserMessageItem
   | AssistantProcessItem
@@ -149,9 +163,11 @@ export type TranscriptItem =
   | ToolApprovalItem
   | TaskNotificationItem
   | CompactItem
+  | PruneSummaryItem
   | RunStatusItem;
 
 export type TranscriptPatchOperation =
+  // 下标相对于增量所属节点（运行视图则相对于该运行），不包含祖先历史。
   | { op: 'upsert'; item: TranscriptItem; index: number }
   | { op: 'remove'; id: string };
 

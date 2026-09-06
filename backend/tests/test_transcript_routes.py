@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -8,6 +10,9 @@ from fastapi.testclient import TestClient
 from backend.api.routes import conversations as conversations_route
 from backend.api.routes import runs as runs_route
 from backend.api.routes import tool_results as tool_results_route
+from backend.api.routes.notifications import _notification_patch
+from backend.api.routes.plans import _patch_for_tool_call
+from backend.core.config.config import cfg
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
@@ -82,6 +87,7 @@ def test_conversation_transcript_projects_committed_v3_records(tmp_path):
                     "assistant",
                     "answer from journal",
                     round_index=0,
+                    created_at=1788686966.6633654,
                 ),
             ],
         )
@@ -98,6 +104,7 @@ def test_conversation_transcript_projects_committed_v3_records(tmp_path):
     assert [item["type"] for item in items] == ["user_message", "assistant_answer"]
     assert items[0]["content"] == "hello from journal"
     assert items[1]["content"] == "answer from journal"
+    assert items[1]["created_at"] == 1788686966.6633654
 
 
 def test_conversation_transcript_includes_active_transient_buffer(tmp_path):
@@ -203,6 +210,7 @@ def test_transcript_patch_reconciles_committed_message_with_streamed_text(tmp_pa
             "最终回答",
             reasoning=manager.stored_text("先分析"),
             round_index=0,
+            created_at=1788686966.6633654,
         ))
         assert committed_event is not None
         return session.feed(committed_event)
@@ -220,6 +228,7 @@ def test_transcript_patch_reconciles_committed_message_with_streamed_text(tmp_pa
         ("reasoning", "先分析"),
     ]
     assert answer["content"] == "最终回答"
+    assert answer["created_at"] == 1788686966.6633654
 
 
 def test_conversation_transcript_shows_interrupted_run_without_process_blocks(tmp_path):
@@ -401,6 +410,7 @@ def test_subagent_transcript_is_run_scoped_and_restart_stable(tmp_path):
 def test_tool_result_route_reads_raw_blob_by_result_index(tmp_path):
     persistence, _repository, conversation_id, root_node_id, manager = _runtime(tmp_path)
     raw = "0123456789"
+    raw_ref = manager.blob_reference(raw)
 
     async def create_tool_result():
         run = await manager.create_run(
@@ -432,7 +442,7 @@ def test_tool_result_route_reads_raw_blob_by_result_index(tmp_path):
                 "result_id": "tool-result-1",
                 "status": "completed",
                 "output": "0123",
-                "raw_ref": manager.blob_reference(raw),
+                "raw_ref": raw_ref,
                 "created_at": 3.0,
             },
         ))
@@ -464,6 +474,70 @@ def test_tool_result_route_reads_raw_blob_by_result_index(tmp_path):
     assert response.json()["content"] == "3456"
     assert response.json()["next_offset"] == 7
 
+    blob_id = raw_ref["blob_id"]
+    (persistence.blobs_dir / blob_id[:2] / f"{blob_id}.gz").unlink()
+    missing = _client(persistence, manager).get(
+        "/tool-results/tool-result-1",
+        params={"conversation_id": conversation_id},
+    )
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == "工具结果 blob 不存在"
+
+
+def test_run_event_stream_heartbeats_without_closing_subscription(tmp_path, monkeypatch):
+    persistence, _repository, conversation_id, root_node_id, manager = _runtime(tmp_path)
+    monkeypatch.setitem(
+        cfg.data["model_transport"],
+        "sse_heartbeat_seconds",
+        0.01,
+    )
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="chat",
+            target_node_id=root_node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "user-idle", "user", "wait")],
+        )
+        stream = runs_route._subscribe_sse(
+            manager,
+            TranscriptAssembler(persistence),
+            run.run_id,
+        )
+        try:
+            async with asyncio.timeout(0.5):
+                while await anext(stream) != ": keepalive\n\n":
+                    pass
+
+            await manager.append_event(
+                run.run_id,
+                _message(
+                    manager,
+                    "assistant-after-idle",
+                    "assistant",
+                    "after idle",
+                    round_index=0,
+                ),
+            )
+            async with asyncio.timeout(0.5):
+                while True:
+                    event = await anext(stream)
+                    if event.startswith("data: {"):
+                        payload = json.loads(event.removeprefix("data: "))
+                        if payload["type"] == "transcript_patch":
+                            break
+            assert payload["operations"]
+
+            await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+            async with asyncio.timeout(0.5):
+                while "[DONE]" not in await anext(stream):
+                    pass
+        finally:
+            await stream.aclose()
+
+    asyncio.run(scenario())
+
 
 def test_unknown_conversation_transcript_returns_404(tmp_path):
     persistence = SQLitePersistence(tmp_path)
@@ -473,3 +547,127 @@ def test_unknown_conversation_transcript_returns_404(tmp_path):
         "/conversations/missing/transcript", params={"node_id": "missing"}
     )
     assert response.status_code == 404
+
+
+def test_prune_summary_visibility_follows_successful_terminal_record(tmp_path):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+    assembler = TranscriptAssembler(persistence)
+    summary_data = {
+        "covered_node_ids": [node_id], "covered_direct_child_ids": [], "compact_node_ids": [],
+        "truncated_node_ids": [], "coverage_notes": ["保留覆盖说明"],
+    }
+
+    async def scenario():
+        for status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED, RunStatus.INTERRUPTED):
+            run = await manager.create_run(
+                conversation_id=conversation_id, kind="direct_response", anchor_node_id=node_id, target_node_id=node_id,
+                metadata={"permission_mode": "default", "task_context_mode": "attached"},
+                initial_records=[_message(manager, f"input-{status.value}", "user", "/prune-summary", slash_command={
+                    "name": "prune-summary", "args": "", "tool_policy": "disabled",
+                    "persistence_policy": "side_run", "run_kind": "direct_response",
+                })],
+            )
+            assert manager.get_run(run.run_id)["metadata"]["slash_command"]["name"] == "prune-summary"
+            await manager.append_event(run.run_id, _message(
+                manager, f"summary-{status.value}", "user", f"摘要正文 {status.value}", subtype="prune_summary", data=summary_data,
+            ))
+            before = assembler.snapshot(conversation_id, node_id)["items"]
+            assert not any(item.get("message_id") == f"summary-{status.value}" for item in before)
+            assert not any(item["type"] in {"user_message", "assistant_answer"} for item in before)
+            if status == RunStatus.COMPLETED:
+                # 操作回执即使仍在规范历史中，也不能被投影为独立聊天回答。
+                await manager.append_event(run.run_id, _message(manager, "receipt", "assistant", "任意确认措辞"))
+            await manager.finish_run(run.run_id, status, "供应商错误" if status == RunStatus.FAILED else None)
+            after = assembler.snapshot(conversation_id, node_id)["items"]
+            assert [item["message_id"] for item in after if item["type"] == "prune_summary"] == ["summary-completed"]
+            assert not any(item["type"] in {"user_message", "assistant_answer"} for item in after)
+            assert [item["type"] for item in after] == (["prune_summary"] if status == RunStatus.COMPLETED else ["prune_summary", "run_status"])
+
+    asyncio.run(scenario())
+
+
+def test_prune_summary_after_compact_marker_is_not_swallowed(tmp_path):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+
+    async def scenario():
+        compact = await manager.create_run(
+            conversation_id=conversation_id, kind="direct_response", anchor_node_id=node_id, target_node_id=node_id,
+            metadata={"permission_mode": "default", "task_context_mode": "attached"},
+            initial_records=[
+                _message(manager, "boundary", "system", "", audience="internal", subtype="compact_boundary", data={
+                    "trigger": "manual", "pre_tokens": 1, "messages_to_keep": 0, "last_pre_compact_message_id": "old-input",
+                }),
+                _message(manager, "compact-summary", "user", "压缩历史", subtype="compact_summary", data={"boundary_message_id": "boundary"}),
+                _message(manager, "compact-receipt", "assistant", "压缩完成", audience="internal"),
+            ],
+        )
+        await manager.finish_run(compact.run_id, RunStatus.COMPLETED)
+        prune = await manager.create_run(
+            conversation_id=conversation_id, kind="direct_response", anchor_node_id=node_id, target_node_id=node_id,
+            metadata={"permission_mode": "default", "task_context_mode": "attached"},
+            initial_records=[_message(manager, "prune-summary", "user", "剪枝背景", subtype="prune_summary", data={
+                "covered_node_ids": [], "covered_direct_child_ids": [], "compact_node_ids": [node_id],
+                "truncated_node_ids": [], "coverage_notes": [],
+            })],
+        )
+        await manager.finish_run(prune.run_id, RunStatus.COMPLETED)
+
+    asyncio.run(scenario())
+    items = TranscriptAssembler(persistence).snapshot(conversation_id, node_id)["items"]
+    assert [item["type"] for item in items] == ["compact", "prune_summary"]
+    assert [item["content"] for item in items] == ["压缩历史", "剪枝背景"]
+
+
+def test_node_patch_indices_do_not_depend_on_ancestor_history(tmp_path):
+    persistence, repository, conversation_id, root_id, manager = _runtime(tmp_path)
+    child_id = repository.create_node(conversation_id, parent_id=root_id)
+
+    async def scenario():
+        parent_run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=root_id, metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "parent-user", "user", "原问题"), _message(manager, "parent-answer", "assistant", "原回答")],
+        )
+        await manager.finish_run(parent_run.run_id, RunStatus.COMPLETED)
+        child_run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=child_id, metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "child-user", "user", "正在生成")],
+        )
+        assembler = TranscriptAssembler(persistence)
+        session = assembler.patch_session(child_run.to_dict())
+        patch = session.feed(await manager.append_event(child_run.run_id, {"event_type": "process_content_delta", "text": "输出"}))
+        assert [operation["index"] for operation in patch["operations"] if operation["op"] == "upsert"] == [0, 1]
+
+    asyncio.run(scenario())
+
+
+def test_regular_messages_are_not_hidden_by_prune_summary_text(tmp_path):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id, metadata=CHAT_METADATA,
+            initial_records=[
+                _message(manager, "ordinary-user", "user", "/prune-summary"),
+                _message(manager, "ordinary-answer", "assistant", "剪枝摘要已生成。"),
+            ],
+        )
+        await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+
+    asyncio.run(scenario())
+    items = TranscriptAssembler(persistence).snapshot(conversation_id, node_id)["items"]
+    assert [item["type"] for item in items] == ["user_message", "assistant_answer"]
+    assert [item["content"] for item in items] == ["/prune-summary", "剪枝摘要已生成。"]
+
+
+def test_plan_and_notification_patches_use_node_relative_indices():
+    item = {"id": "task-notification:notice", "node_id": "child", "type": "task_notification"}
+    assembler = SimpleNamespace(
+        snapshot=lambda *_args: {"items": [
+            {"id": "parent", "node_id": "parent"}, {"id": "child-user", "node_id": "child"}, item,
+        ]},
+        next_revision=lambda *_args: 1,
+    )
+    notification = _notification_patch(assembler, "conversation", {"id": "notice", "delivery_node_id": "child"})
+    plan = _patch_for_tool_call(assembler, "conversation", "child", item["id"])
+    for patch in (notification, plan):
+        assert patch["operations"] == [{"op": "upsert", "index": 1, "item": item}]

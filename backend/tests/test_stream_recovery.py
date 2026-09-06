@@ -13,8 +13,9 @@ from backend.core.config.types import (
     StreamChunk,
     StreamStatus,
 )
-from backend.core.runs import RunKind, RunManager, RunStatus
+from backend.core.runs import ProducerRegistry, RunKind, RunManager, RunStatus
 from backend.core.runs.repository import MemoryRunRepository
+from backend.api.routes.run_control import stop_run_tree
 from backend.api.routes.messages import (
     SendMessageRequest,
     _produce_chat_run,
@@ -516,10 +517,20 @@ def test_auto_continue_triggers_on_recoverable_stream_error(failure):
     ]
     assert len(children) == 1
     child = children[0]
+    parent_records = run_manager.read_records(run.run_id, 0)
+    discovery = next(record for record in parent_records if record["record_type"] == "child_run_started")
+    assert discovery["child_run_id"] == child["run_id"]
+    assert discovery["kind"] == "chat"
+    assert parent_records[-1]["record_type"] == "run_finished"
+    assert parent_records.index(discovery) < len(parent_records) - 1
     assert child["anchor_node_id"] == "node-target"
     assert child["target_node_id"] == "node-target"
     assert child["status"] == "completed"
-    assert run_manager.read_records(child["run_id"], 0)
+    child_records = run_manager.read_records(child["run_id"], 0)
+    assert child_records[0].get("target_node_id") is None
+    bound = next(record for record in child_records if record["record_type"] == "run_target_bound")
+    assert bound["target_node_id"] == "node-target"
+    assert bound["bound_at"] >= parent_records[-1]["finished_at"]
 
 
 def test_auto_continue_skips_on_non_retryable_error():
@@ -565,6 +576,71 @@ def test_auto_continue_skips_on_non_retryable_error():
     assert len(chat_manager.calls) == 1, (
         f"expected 1 call, got {len(chat_manager.calls)}"
     )
+
+
+@pytest.mark.parametrize("interruption", ["stop_at_handoff", "commit_failure", "shutdown"])
+def test_auto_continue_interruption_closes_child(interruption):
+    class FakeChatManager(_AutoContinueChatManager):
+        def __init__(self):
+            self.calls = 0
+            self.stopped = False
+            self.continuing = asyncio.Event()
+
+        async def stop_stream(self, _node_id):
+            self.stopped = True
+
+        async def send_message_stream(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                yield StreamChunk(status=StreamStatus.CONTENT, node_id="node-target", event_type="content_delta", text="hi")
+                raise TimeoutError("idle timeout")
+            self.stopped = False
+            self.continuing.set()
+            if interruption == "shutdown":
+                await asyncio.Event().wait()
+            yield StreamChunk(status=StreamStatus.START, node_id="node-target")
+            assert self.stopped, "交接期间的停止必须传给续写，不能继续请求模型"
+            yield StreamChunk(status=StreamStatus.STOPPED, node_id="node-target")
+
+    class HandoffRunManager(RunManager):
+        intercepted = False
+
+        async def finish_run(self, run_id, status, error=None):
+            if not self.intercepted and status == RunStatus.FAILED:
+                self.intercepted = True
+                child = next(run for run in self.list_active() if run.get("created_by_run_id") == run_id)
+                assert child["target_node_id"] is None
+                assert self.producer_registry.task_for(child["run_id"]) is asyncio.current_task()
+                if interruption == "commit_failure":
+                    raise OSError("交接提交失败")
+                if interruption == "stop_at_handoff":
+                    await stop_run_tree(run_id, run_manager=self, chat_manager=chat_manager)
+            return await super().finish_run(run_id, status, error)
+
+    async def scenario():
+        manager = HandoffRunManager(repository=_FakeRunRepository())
+        registry = ProducerRegistry.for_run_manager(manager)
+        parent = await manager.create_run(conversation_id="conv-1", kind=RunKind.CHAT, metadata=CHAT_METADATA)
+        task = registry.create(parent.run_id, _produce_chat_run(
+            run=parent, conversation_id="conv-1", request=SendMessageRequest(content="hello", parent_node_id="node-parent"),
+            chat_manager=chat_manager, run_manager=manager,
+        ), name="test-auto-continue")
+        if interruption == "commit_failure":
+            with pytest.raises(OSError, match="交接提交失败"):
+                await task
+        elif interruption == "shutdown":
+            await asyncio.wait_for(chat_manager.continuing.wait(), 2)
+        else:
+            await task
+        assert await registry.close() == ()
+        assert manager.list_active() == []
+        child = next(run for run in manager.list_runs() if run.get("created_by_run_id") == parent.run_id)
+        assert child["status"] == ("failed" if interruption == "commit_failure" else "cancelled")
+        assert manager.read_records(child["run_id"])[-1]["record_type"] == "run_finished"
+        assert chat_manager.calls == (1 if interruption == "commit_failure" else 2)
+
+    chat_manager = FakeChatManager()
+    asyncio.run(scenario())
 
 
 def test_auto_continue_triggers_on_error_chunk_with_retryable_metadata():

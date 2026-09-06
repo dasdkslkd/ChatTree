@@ -29,6 +29,7 @@ const calls = { start: 0, attach: [], status: [], stop: [] };
 let scenario = 'reconnect';
 let signalStopStreamReady;
 let releaseStopStream;
+let pollDiscoveredRun;
 const messageApi = {
   async startRun() {
     calls.start += 1;
@@ -36,19 +37,78 @@ const messageApi = {
       run_id: 'run-1',
       created: true,
       status: 'running',
-      kind: 'chat',
-      anchor_node_id: null,
-      target_node_id: null,
+      kind: scenario === 'prune' ? 'direct_response' : 'chat',
+      anchor_node_id: scenario === 'prune' ? 'source' : null,
+      target_node_id: scenario === 'prune' ? 'source' : scenario.startsWith('continuation') ? 'node-1' : null,
     };
   },
 };
 const runsApi = {
   async get(runId) {
     calls.status.push(runId);
+    if (scenario.startsWith('continuation')) {
+      return {
+        run_id: runId, conversation_id: 'conv-1', kind: 'chat', status: scenario === 'continuation-active' ? 'running' : 'completed',
+        target_node_id: 'node-1', anchor_node_id: 'node-1', created_by_run_id: 'run-1',
+      };
+    }
     return { run_id: runId, status: 'running' };
   },
   async *attach(runId, options = {}) {
     calls.attach.push(runId);
+    if (scenario === 'prune') {
+      yield {
+        type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'source', revision: 1,
+        operations: [{ op: 'upsert', index: 0, item: {
+          id: 'prune-summary:summary-1', type: 'prune_summary', run_id: runId, node_id: 'source',
+          message_id: 'summary-1', content: '摘要正文', created_at: 1,
+          covered_node_ids: [], covered_direct_child_ids: [], coverage_notes: [],
+        } }],
+      };
+      return;
+    }
+    if (scenario.startsWith('continuation')) {
+      if (runId === 'run-1') {
+        for (const [childId, kind] of [['run-child', 'chat'], ['run-side', 'subagent']]) {
+          yield {
+            type: 'run_discovered', source_run_id: runId, record_index: 2,
+            run: {
+              run_id: childId, conversation_id: 'conv-1', kind, status: 'running',
+              anchor_node_id: 'node-1', created_by_run_id: runId,
+            },
+          };
+        }
+        await pollDiscoveredRun?.();
+        yield {
+          type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 1,
+          operations: [{ op: 'upsert', index: 0, item: {
+            id: 'parent-error', type: 'run_status', run_id: runId, status: 'error', message: '超时',
+          } }],
+        };
+      } else {
+        if (scenario === 'continuation-active') {
+          yield {
+            type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 2,
+            operations: [{ op: 'upsert', index: 0, item: {
+              id: 'parent-answer', type: 'assistant_answer', content: '前半段。', status: 'error',
+            } }],
+          };
+        }
+        yield {
+          type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 2,
+          operations: [
+            { op: 'remove', id: 'parent-error' },
+            { op: 'upsert', index: 0, item: {
+              id: 'parent-process', type: 'assistant_process', run_id: 'run-1', status: 'error', blocks: [],
+            } },
+            { op: 'upsert', index: 1, item: {
+              id: 'answer', type: 'assistant_answer', content: '前半段。后半段。', status: 'complete',
+            } },
+          ],
+        };
+      }
+      return;
+    }
     if (scenario === 'stop-drain') {
       signalStopStreamReady?.();
       await new Promise((resolve) => { releaseStopStream = resolve; });
@@ -95,7 +155,7 @@ Module._load = function loadStub(request, parent, isMain) {
   if (request === '../api/message') return { messageApi };
   if (request === '../api/runs') return { runsApi };
   if (request === '../api/errors') return { ChatTreeApiError: RetryableApiError };
-  if (request === './slashRegistry') return { slashRegistry: { match: () => null } };
+  if (request === '../api/slash') return { slashApi: {} };
   if (request === '../perf/client') return { flushPerfEvents: async () => {} };
   if (request === '../perf/marks') {
     return { perfNow: () => 0, recordMark() {}, recordSpan() {} };
@@ -117,24 +177,34 @@ async function main() {
   try {
     const { StreamManager } = require(path.join(__dirname, '../src/services/streamManager.ts'));
     const manager = new StreamManager();
+    const acceptedRuns = [];
 
-    await manager.startStream('conv-1', { content: 'hello' }, 'hello');
+    await manager.startStream('conv-1', { content: 'hello' }, 'hello', undefined, undefined, (started) => {
+      assert.deepEqual(calls.attach, [], '创建确认先于事件订阅');
+      acceptedRuns.push(started.run_id);
+      assert.equal(manager.getConversationStates('conv-1')[0].runId, started.run_id);
+    });
 
     assert.equal(calls.start, 1, 'transport reconnect must not resubmit the user message');
     assert.deepEqual(calls.attach, ['run-1', 'run-1']);
     assert.deepEqual(calls.status, ['run-1']);
     assert.equal(manager.getConversationStates('conv-1')[0].status, 'completed');
+    assert.deepEqual(acceptedRuns, ['run-1'], '重连与终态均不重复发布创建确认');
 
     scenario = 'stop-drain';
     calls.attach.length = 0;
     const stopManager = new StreamManager();
+    const stopAccepted = [];
     const streamReady = new Promise((resolve) => { signalStopStreamReady = resolve; });
     const finished = new Promise((resolve) => { stopManager.onFinish(resolve); });
-    const streaming = stopManager.startStream('conv-1', { content: 'stop me' }, 'stop me');
+    const streaming = stopManager.startStream('conv-1', { content: 'stop me' }, 'stop me', undefined, undefined,
+      (started) => stopAccepted.push(started.run_id));
     await streamReady;
+    assert.deepEqual(stopAccepted, ['run-1']);
     await stopManager.stopRun('run-1');
     await streaming;
     const finishInfo = await finished;
+    assert.deepEqual(stopAccepted, ['run-1'], '停止不会再次发布创建确认');
 
     assert.deepEqual(calls.stop, ['run-1']);
     assert.equal(stopManager.getConversationStates('conv-1')[0].status, 'stopped');
@@ -142,6 +212,75 @@ async function main() {
       { status: finishInfo.status, drained: finishInfo.drained },
       { status: 'stopped', drained: true },
     );
+
+    scenario = 'continuation';
+    calls.attach.length = 0;
+    const continuationManager = new StreamManager();
+    const patchedRuns = [];
+    continuationManager.onTranscriptPatch((_patch, sourceRun) => patchedRuns.push(sourceRun.runId));
+    await continuationManager.startStream('conv-1', { content: '继续' }, '继续');
+    assert.deepEqual(calls.attach, ['run-1', 'run-child'], '快速完成的续写必须接收终态投影，旁路子代理不自动订阅');
+    assert.deepEqual(patchedRuns, ['run-1', 'run-child'], '父运行先收尾，子运行不能被旧处理记录改认成父运行');
+    assert.equal(continuationManager.resolveRunId('run-child'), 'run-child');
+    assert.equal(continuationManager.getConversationStates('conv-1').find(run => run.runId === 'run-child').status, 'completed');
+
+    for (const mode of ['continuation', 'continuation-active']) {
+      scenario = mode;
+      calls.attach.length = 0;
+      const pollingManager = new StreamManager();
+      const observed = [];
+      pollingManager.onTranscriptPatch((_patch, run) => observed.push({ id: run.runId, status: run.status }));
+      pollDiscoveredRun = () => pollingManager.resumeStream('run-child');
+      await pollingManager.startStream('conv-1', { content: '继续' }, '继续');
+      pollDiscoveredRun = null;
+      assert.deepEqual(calls.attach, ['run-1', 'run-child'], '活动轮询须等待父流收尾，不能提前消费子运行');
+      assert.equal(observed[0].id, 'run-1');
+      assert.ok(observed.slice(1).every(run => run.id === 'run-child' && run.status !== 'error'));
+      assert.equal(pollingManager.getConversationStates('conv-1').find(run => run.runId === 'run-child').status, 'completed');
+    }
+
+    scenario = 'continuation';
+    calls.attach.length = 0;
+    const concurrentManager = new StreamManager();
+    await Promise.all([concurrentManager.resumeStream('run-child'), concurrentManager.resumeStream('run-child')]);
+    assert.deepEqual(calls.attach, ['run-child'], '并发发现同一运行时只建立一个订阅');
+
+    const planManager = new StreamManager();
+    const planRunIds = [];
+    planManager.onTranscriptPatch((_patch, run) => planRunIds.push(run.runId));
+    await planManager.startPlanActionStream('conv-1', 'node-1', 'answer', async function* () {
+      yield {
+        type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 1,
+        operations: [{ op: 'upsert', index: 0, item: {
+          type: 'assistant_process', run_id: 'plan-run', status: 'complete', blocks: [],
+        } }],
+      };
+    });
+    assert.deepEqual(planRunIds, ['plan-run'], '计划动作仍可将临时标识映射到正式运行');
+
+    scenario = 'prune';
+    const pruneManager = new StreamManager();
+    const summaryRunIds = [];
+    const summaryAccepted = [];
+    pruneManager.onTranscriptPatch((_patch, run) => summaryRunIds.push(run.runId));
+    const generating = pruneManager.startStream('conv-1', { content: '/prune node:source' }, '/prune node:source', 'source', 'source',
+      (started) => {
+        assert.deepEqual(summaryRunIds, [], '摘要投影前发布规范创建结果');
+        assert.equal(started.anchor_node_id, 'source');
+        assert.equal(started.target_node_id, 'source');
+        summaryAccepted.push(started.run_id);
+      });
+    const pending = pruneManager.getConversationStates('conv-1')[0];
+    assert.equal(pending.pendingUserMessage, null, '摘要别名也不能产生临时用户气泡');
+    assert.equal(pending.metadata.slash_command.name, 'prune-summary');
+    assert.equal(pending.kind, 'direct_response');
+    await generating;
+    assert.deepEqual(summaryRunIds, ['run-1']);
+    const generated = pruneManager.getConversationStates('conv-1')[0];
+    assert.equal(generated.targetNodeId, 'source');
+    assert.equal(generated.status, 'completed');
+    assert.equal(generated.pendingUserMessage, null);
+    assert.deepEqual(summaryAccepted, ['run-1']);
     console.log('streamManager resume tests passed');
   } finally {
     Module._load = originalLoad;

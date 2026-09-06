@@ -165,7 +165,9 @@ def project_run(
     }
     for record in records[1:]:
         record_type = str(record["record_type"])
-        if record_type == "run_anchor_bound":
+        if record_type == "message_committed" and record.get("slash_command"):
+            metadata["slash_command"] = deepcopy(record["slash_command"])
+        elif record_type == "run_anchor_bound":
             anchor_node_id = record["anchor_node_id"]
             updated_at = float(record["bound_at"])
         elif record_type == "run_target_bound":
@@ -210,6 +212,17 @@ def project_run(
     }
 
 
+def is_prune_summary_run(records: Iterable[Mapping[str, Any]]) -> bool:
+    return any(
+        record.get("record_type") == "message_committed"
+        and (
+            record.get("subtype") == "prune_summary"
+            or (record.get("slash_command") or {}).get("name") == "prune-summary"
+        )
+        for record in records
+    )
+
+
 def terminal_result(
     records: list[dict[str, Any]], blobs: BlobStore | None
 ) -> dict[str, Any]:
@@ -219,6 +232,11 @@ def terminal_result(
     result: dict[str, Any] = {"status": str(terminal["status"])}
     if terminal.get("error"):
         result["error"] = str(terminal["error"])
+    if is_prune_summary_run(records):
+        for record in records:
+            if record.get("subtype") == "prune_summary":
+                result["content"] = resolve_text(record["content"], blobs)
+        return result
     for record in reversed(records[:-1]):
         record_type = str(record["record_type"])
         if record_type == "run_result":
@@ -238,6 +256,7 @@ __all__ = [
     "INLINE_TEXT_LIMIT",
     "TEXT_PREVIEW_LIMIT",
     "collect_blob_references",
+    "is_prune_summary_run",
     "load_node_run_records",
     "load_records_for_runs",
     "project_run",

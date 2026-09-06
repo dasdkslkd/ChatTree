@@ -112,7 +112,10 @@ def create_app() -> FastAPI:
     async def list_models() -> Dict[str, Any]:
         return {
             "object": "list",
-            "data": [{"id": "mock-model", "object": "model", "owned_by": "mock"}],
+            "data": [
+                {"id": model, "object": "model", "owned_by": "mock"}
+                for model in ("mock-model", "kimi-k2.6")
+            ],
         }
 
     @app.post("/v1/chat/completions")
@@ -278,6 +281,13 @@ async def _emit(line: str, state: MockState, delay: float) -> str:
     return line
 
 
+def _usage(finish: Finish, params: Dict[str, Any]) -> Dict[str, int]:
+    prompt = int(params.get("prompt_tokens", finish.prompt_tokens))
+    completion = int(params.get("completion_tokens", finish.completion_tokens))
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": prompt + completion}
+
+
 async def _stream_segments(
     segments: List[Any],
     params: Dict[str, Any],
@@ -334,11 +344,7 @@ async def _stream_segments(
                 if params.get("include_usage", True):
                     usage = {
                         "choices": [],
-                        "usage": {
-                            "prompt_tokens": 10,
-                            "completion_tokens": 5,
-                            "total_tokens": 15,
-                        },
+                        "usage": _usage(segment, params),
                     }
                     yield await _emit(
                         f"data: {json.dumps(usage, ensure_ascii=False)}\n\n",
@@ -360,7 +366,7 @@ def _non_stream_response(segments: List[Any], params: Dict[str, Any]) -> JSONRes
     """非流式响应：聚合所有段为单个 chat.completion JSON。"""
     content_parts: List[str] = []
     tool_calls: List[Dict[str, Any]] = []
-    finish_reason = "stop"
+    finish = Finish()
     tool_index = 0
     for segment in segments:
         if isinstance(segment, Content):
@@ -375,7 +381,7 @@ def _non_stream_response(segments: List[Any], params: Dict[str, Any]) -> JSONRes
             })
             tool_index += 1
         elif isinstance(segment, Finish):
-            finish_reason = segment.reason
+            finish = segment
     message: Dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
     if tool_calls:
         message["tool_calls"] = tool_calls
@@ -386,8 +392,9 @@ def _non_stream_response(segments: List[Any], params: Dict[str, Any]) -> JSONRes
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": finish_reason,
+            "finish_reason": finish.reason,
         }],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
     }
+    if params.get("include_usage", True):
+        payload["usage"] = _usage(finish, params)
     return JSONResponse(payload)

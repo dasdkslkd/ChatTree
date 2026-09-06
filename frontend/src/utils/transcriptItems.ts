@@ -5,6 +5,7 @@ export interface TranscriptState {
   conversationId: string | null;
   nodeId: string | null;
   revision: number;
+  nodeRevisions: Record<string, number>;
   items: TranscriptItem[];
 }
 
@@ -110,6 +111,7 @@ const TRANSCRIPT_ITEM_TYPES = new Set([
   'tool_approval',
   'task_notification',
   'compact',
+  'prune_summary',
   'run_status',
 ]);
 
@@ -126,6 +128,7 @@ export function stateFromTranscriptSnapshot(snapshot: TranscriptSnapshot): Trans
     conversationId: snapshot.conversation_id,
     nodeId: snapshot.node_id,
     revision: Number(snapshot.revision || 0),
+    nodeRevisions: {},
     items: normalizeTranscriptItems(snapshot.items || []),
   };
 }
@@ -133,24 +136,30 @@ export function stateFromTranscriptSnapshot(snapshot: TranscriptSnapshot): Trans
 export function applyTranscriptPatch(
   state: TranscriptState,
   patch: TranscriptPatch,
+  branchNodeIds?: ReadonlySet<string>,
 ): TranscriptPatchResult {
   if (state.conversationId !== patch.conversation_id) {
     return { status: 'snapshot_needed', state };
   }
 
-  if (state.nodeId !== patch.node_id) {
+  const isCurrentNode = state.nodeId === patch.node_id;
+  if (!isCurrentNode && (!patch.node_id || !branchNodeIds?.has(patch.node_id))) {
     return { status: 'snapshot_needed', state };
   }
 
-  if (patch.revision <= state.revision) {
+  // 祖先节点由独立订阅推送，不能拿它的修订号与当前叶节点比较。
+  const revision = isCurrentNode ? state.revision : state.nodeRevisions[patch.node_id!];
+  if (revision !== undefined && patch.revision <= revision) {
     return { status: 'ignored', state };
   }
 
-  if (patch.revision !== state.revision + 1) {
+  if (revision !== undefined && patch.revision !== revision + 1) {
     return { status: 'snapshot_needed', state };
   }
 
-  let nextItems = [...state.items];
+  let nextItems = patch.node_id === null
+    ? [...state.items]
+    : state.items.filter((item) => item.node_id === patch.node_id);
   for (const operation of patch.operations || []) {
     if (operation.op === 'remove') {
       nextItems = nextItems.filter((item) => item.id !== operation.id);
@@ -165,6 +174,13 @@ export function applyTranscriptPatch(
     const index = Number(operation.index);
     if (!item || !Number.isInteger(index) || index < 0) {
       return { status: 'snapshot_needed', state };
+    }
+    if (item.type === 'user_message') {
+      const previous = state.items.find((existing) => existing.id === item.id);
+      if (previous?.type === 'user_message' && previous.parent_node_id !== item.parent_node_id) {
+        // 节点重挂后，节点增量不包含新祖先（如压缩摘要）；必须重取完整分支。
+        return { status: 'snapshot_needed', state };
+      }
     }
     upserts.push({ item, index });
   }
@@ -181,11 +197,21 @@ export function applyTranscriptPatch(
     nextItems.splice(Math.min(index, nextItems.length), 0, item);
   }
 
+  if (patch.node_id !== null) {
+    const branch = [...(branchNodeIds ?? [])];
+    const descendants = new Set(branch.slice(0, branch.indexOf(patch.node_id)));
+    const otherItems = state.items.filter((item) => item.node_id !== patch.node_id);
+    const nextNodeIndex = otherItems.findIndex((item) => item.node_id && descendants.has(item.node_id));
+    const insertAt = nextNodeIndex < 0 ? otherItems.length : nextNodeIndex;
+    nextItems = [...otherItems.slice(0, insertAt), ...nextItems, ...otherItems.slice(insertAt)];
+  }
+
   return {
     status: 'applied',
     state: {
       ...state,
-      revision: patch.revision,
+      revision: isCurrentNode ? patch.revision : state.revision,
+      nodeRevisions: isCurrentNode ? state.nodeRevisions : { ...state.nodeRevisions, [patch.node_id!]: patch.revision },
       items: nextItems,
     },
   };

@@ -11,6 +11,9 @@ from backend.core.config.types import StreamChunk, StreamController, StreamStatu
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from model_route_support import fake_model_route
+from backend.core.persistence import ChatRepository, SQLiteRunRepository
+from backend.core.runs import RunManager
+from backend.tests.run_journal_support import stream_run
 
 
 class RaisingProvider:
@@ -99,11 +102,12 @@ async def _provider_exception_streams_and_persists_real_error(tmp_path):
         ChatStorage(storage_dir=str(tmp_path / "conversations")),
         PromptStorage(storage_dir=str(tmp_path / "prompts")),
     )
+    chat_manager.run_manager = RunManager(repository=SQLiteRunRepository(chat_manager.chat_repository.persistence))
     conversation = chat_manager.create_conversation("provider error")
 
     chunks = [
         chunk
-        async for chunk in chat_manager.send_message_stream(
+        async for chunk in stream_run(chat_manager,
             conversation.metadata["id"],
             "hello",
             model_id="fake-model",
@@ -122,7 +126,7 @@ async def _provider_exception_streams_and_persists_real_error(tmp_path):
     ).get(error_chunk["node_id"], [])
     assert not [
         message for message in messages
-        if message.get("role") == "assistant" and message.get("subtype") == "assistant_answer"
+        if message.get("role") == "assistant"
     ]
 
 
@@ -183,10 +187,11 @@ async def _abnormal_termination_persists_usage(tmp_path):
         ChatStorage(storage_dir=str(tmp_path / "conversations")),
         PromptStorage(storage_dir=str(tmp_path / "prompts")),
     )
+    chat_manager.run_manager = RunManager(repository=SQLiteRunRepository(chat_manager.chat_repository.persistence))
     conversation = chat_manager.create_conversation("usage on error")
 
     node_id = None
-    async for chunk in chat_manager.send_message_stream(
+    async for chunk in stream_run(chat_manager,
         conversation.metadata["id"],
         "hello",
         model_id="fake-model",
@@ -201,6 +206,15 @@ async def _abnormal_termination_persists_usage(tmp_path):
     assert turn_usage["total_tokens"] == 120
     assert turn_usage.get("cache_read_input_tokens") == 40
     assert node["usage"]["active_context_usage"]["total_tokens"] == 120
+    reloaded_repository = ChatRepository(chat_manager.chat_repository.persistence)
+    messages = messages_by_node(reloaded_repository, conversation.metadata["id"], [node_id])[node_id]
+    partial = next(message for message in messages if message["role"] == "assistant")
+    assert partial["content"] == "partial"
+    assert partial["generation_info"]["usage_info"]["total_tokens"] == 120
+    records = chat_manager.run_manager.read_records(partial["run_id"])
+    assert records[-1]["record_type"] == "run_finished"
+    assert records[-1]["status"] == "failed"
+    assert records[-1]["error"] == "connection lost"
 
 
 def test_abnormal_termination_persists_usage(tmp_path):
@@ -216,10 +230,11 @@ async def _continue_after_error_keeps_user_message_before_retry_answer(tmp_path)
         ChatStorage(storage_dir=str(tmp_path / "conversations")),
         PromptStorage(storage_dir=str(tmp_path / "prompts")),
     )
+    chat_manager.run_manager = RunManager(repository=SQLiteRunRepository(chat_manager.chat_repository.persistence))
     conversation = chat_manager.create_conversation("continue after error")
 
     errored_node = None
-    async for chunk in chat_manager.send_message_stream(
+    async for chunk in stream_run(chat_manager,
         conversation.metadata["id"],
         "first question",
         model_id="fake-model",
@@ -229,7 +244,7 @@ async def _continue_after_error_keeps_user_message_before_retry_answer(tmp_path)
             errored_node = chunk["node_id"]
     assert errored_node
 
-    async for _chunk in chat_manager.send_message_stream(
+    async for _chunk in stream_run(chat_manager,
         conversation.metadata["id"],
         "继续",
         model_id="fake-model",

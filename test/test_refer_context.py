@@ -43,7 +43,6 @@ def _messages_by_node(*nodes):
                 "id": f"{node['id']}:assistant",
                 "role": Role.ASSISTANT,
                 "content": assistant,
-                "subtype": "assistant_answer",
                 "timestamp": 1,
             })
         grouped[node["id"]] = messages
@@ -109,7 +108,7 @@ def test_refer_bundle_supports_compact_and_before_selectors():
     root_id = conv.current_node_id
     first = _node("first pre-compact turn", "first pre-compact result")
     conv.add_node(first, root_id)
-    compact = NodeManager.create_compact_node(
+    compact = NodeManager.create_node(
         parent_id=first["id"],
         model_id="fake-model",
     )
@@ -117,7 +116,7 @@ def test_refer_bundle_supports_compact_and_before_selectors():
     messages_by_node = _messages_by_node(first)
     messages_by_node[compact["id"]] = [{
         "id": f"{compact['id']}:summary",
-        "role": Role.ASSISTANT,
+        "role": Role.USER,
         "content": "Summary:\nfolded compact facts",
         "subtype": "compact_summary",
         "timestamp": 1,

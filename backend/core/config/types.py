@@ -104,7 +104,7 @@ class Message(TypedDict, total=False):
     tool_calls: Optional[List[Dict[str, Any]]]
     tool_call_id: Optional[str]
     reasoning: Optional[str]  # 推理/思考轨迹（未来推理模型填充）
-    timestamp: Required[int]
+    timestamp: Required[float]
     generation_info: Optional[GenerationInfo]  # 生成信息（仅助手消息有，可选）
     context_usage: Optional[NodeUsage]  # 所在节点的分层上下文 usage 快照
     compact_metadata: Optional[Dict[str, Any]]  # compact boundary 元数据
