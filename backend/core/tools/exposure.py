@@ -213,6 +213,8 @@ class ToolExposureResolver:
         visible -= self._hidden
         if context.run_kind != "chat" or context.permission_mode in {"plan", "plan_mode"}:
             visible.discard("memory")
+        if context.run_kind in {"agent", "subagent"}:
+            visible.discard("wait_command")
         return visible
 
     def mcp_visible(self, context: Optional[ToolExposureContext] = None) -> bool:

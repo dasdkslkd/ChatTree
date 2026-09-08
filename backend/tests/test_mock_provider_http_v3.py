@@ -1498,6 +1498,102 @@ def test_p0_16f_subagent_stop_during_tool_execution_closes_unknown_result(
     assert result["data"]["cause"] == "user_stop"
 
 
+@pytest.mark.parametrize(
+    ("scenario", "command_status", "exit_code", "output"),
+    [
+        ("test_command_stream", "completed", 0, "MOCK_STREAM_3"),
+        ("test_command_nonzero", "failed", 7, "MOCK_COMMAND_NONZERO"),
+        ("test_shell", "cancelled", None, None),
+    ],
+)
+def test_http_subagent_commands_stay_foreground(
+    http_v3_runtime,
+    scenario,
+    command_status,
+    exit_code,
+    output,
+):
+    runtime = http_v3_runtime
+    runtime.tool_manager._command_tools_config["shell_initial_wait_seconds"] = 0.01
+    runtime.chat_manager.capability_registry.add_agents([
+        AgentDefinition(name="implementer", tools=["*"]),
+    ])
+    conversation = _create_conversation(runtime, "子代理命令同步验收")
+    run = _start_run(
+        runtime,
+        conversation,
+        f"/fork {scenario}",
+        f"subagent-sync-{scenario}",
+        permission_mode="bypass_permissions",
+    )
+    command = _wait_value(
+        lambda: next(
+            (
+                child for child in runtime.run_manager.list_runs(conversation["id"])
+                if child["kind"] == "command" and child["created_by_run_id"] == run["run_id"]
+            ),
+            None,
+        )
+    )
+    if command_status == "cancelled":
+        _wait_value(lambda: any(
+            record["record_type"] == "command_started"
+            for record in _records(runtime, command["run_id"])
+        ))
+        time.sleep(0.05)
+        assert runtime.run_manager.get_run(run["run_id"])["status"] == "running"
+        assert runtime.mock_state.stream_request_count == 1
+        stopped = runtime.client.post(f"/api/v1/runs/{run['run_id']}/stop")
+        assert stopped.status_code == 200
+        records = _assert_cancelled_tool_run_closed(runtime, run, conversation["id"])
+    else:
+        assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+        records = _records(runtime, run["run_id"])
+
+    command = _wait_finished(runtime, command["run_id"])
+    assert command["status"] == command_status
+    assert command["cancellation_parent_run_id"] == run["run_id"]
+    assert not command["metadata"].get("shell_auto_backgrounded")
+    assert command["run_id"] not in runtime.app.state.command_executor._processes
+    calls = [
+        call["name"] for record in records if record["record_type"] == "message_committed"
+        for call in record.get("tool_calls") or []
+    ]
+    assert calls == ["shell"]
+    results = [record for record in records if record["record_type"] == "tool_result_committed"]
+    assert len(results) == 1
+    requests = [request for request in runtime.mock_state.snapshot()["requests"] if request["stream"]]
+    assert requests[0]["messages"][-1]["content"] == scenario
+    assert "shell" in {tool["function"]["name"] for tool in requests[0]["tools"]}
+    assert all(
+        tool["function"]["name"] != "wait_command"
+        for request in requests for tool in request["tools"]
+    )
+    assert runtime.mock_state.errors == 0
+    if command_status == "cancelled":
+        assert len(requests) == 1
+        assert results[0]["data"]["cause"] == "user_stop"
+        assert results[0]["data"]["outcome"] == "unknown"
+    else:
+        assert len(requests) == 2
+        assert requests[1]["time"] >= command["finished_at"]
+        assert results[0]["status"] == command_status
+        tool_messages = [message for message in requests[1]["messages"] if message["role"] == "tool"]
+        assert len(tool_messages) == 1
+        assert output in tool_messages[0]["content"]
+        assert "command_run_id" not in tool_messages[0]["content"]
+        snapshot = runtime.app.state.command_executor.snapshot(command["run_id"])
+        assert snapshot["exit_code"] == exit_code
+        assert command["metadata"]["result_observed_by_run_id"] == run["run_id"]
+
+    with runtime.persistence.connect() as connection:
+        for run_id in (run["run_id"], command["run_id"]):
+            stored = connection.execute("SELECT committed_at FROM runs WHERE id = ?", (run_id,)).fetchone()
+            assert stored[0] is not None
+            assert not runtime.run_manager.journal.path_for(conversation["id"], run_id).exists()
+            assert _records(runtime, run_id)[-1]["record_type"] == "run_finished"
+
+
 def test_p0_17_18_19_large_result_is_identical_active_and_completed_and_fails_closed(
     http_v3_runtime,
 ):

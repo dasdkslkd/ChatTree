@@ -162,6 +162,21 @@ def test_empty_agent_tools_means_no_tools_and_star_allows_all_tools():
     ]
 
 
+@pytest.mark.parametrize("allowed_tools", [None, ["*"], ["shell", "wait_command"]])
+def test_subagent_tools_exclude_background_command_waiting(tmp_path, allowed_tools):
+    executor, _ = make_executor(AgentDefinition(name="worker"), FakeProvider([]))
+    manager = ToolManager({
+        "tools": {"builtin": {"code": {"enabled": True, "workspace_roots": [str(tmp_path)]}}},
+    })
+    executor.chat_manager.tool_manager = manager
+
+    names = {tool["function"]["name"] for tool in executor._filter_tools(allowed_tools)}
+
+    assert "shell" in names
+    assert "wait_command" not in names
+    assert "wait_command" in manager.list_tools()
+
+
 def test_subagent_build_messages_uses_prompt_builder_for_agent_skills(tmp_path):
     skill_path = tmp_path / "review" / "SKILL.md"
     skill_path.parent.mkdir()

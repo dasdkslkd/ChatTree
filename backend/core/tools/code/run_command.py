@@ -21,10 +21,11 @@ class RunCommandTool(common._CodeTool):
     def description(self) -> str:
         profile = ShellProfileResolver().resolve()
         return (
-            "Run a synchronous-compatible development command in the code workspace. "
+            "Run a development command in the code workspace. "
             "Use this for tests, builds, scripts, git, package-manager commands, and environment probes. "
             "Do not use it for ordinary file listing, file reading, or text search; use glob, read, and grep instead. "
-            "When ChatTree runtime context is available, the command starts foreground, returns stdout/stderr/exit_code "
+            "Subagent commands wait for completion and never auto-background. "
+            "Outside subagents, when ChatTree runtime context is available, the command starts foreground, returns stdout/stderr/exit_code "
             f"if it finishes within the initial wait window ({self.config.shell_initial_wait_seconds:g}s, config tools.code.shell_initial_wait_seconds), "
             "and auto-backgrounds with a command_run_id if it keeps running. Commands do not time out on their own; stop them explicitly when needed. "
             "After auto-backgrounding, do not start another shell command to poll it. Use `wait_command` when the terminal result is required; its wait timeout never stops the command.\n\n"
@@ -130,7 +131,10 @@ class RunCommandTool(common._CodeTool):
 
         initial_wait = max(0.0, float(self.config.shell_initial_wait_seconds))
         try:
-            await command_executor.wait(run_id, timeout=initial_wait)
+            await command_executor.wait(
+                run_id,
+                timeout=None if runtime_context.get("run_kind") == "subagent" else initial_wait,
+            )
         except asyncio.TimeoutError:
             if hasattr(command_executor, "run_manager"):
                 await command_executor.run_manager.update_cancellation_parent(run_id, None)
