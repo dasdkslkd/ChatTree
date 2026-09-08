@@ -1413,7 +1413,7 @@ class TranscriptPatchSession:
                 if not item_id:
                     continue
                 serialized = json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-                if emitted.get(item_id) != serialized:
+                if force or emitted.get(item_id) != serialized:
                     operations.append({
                         "op": "upsert",
                         "item": item,

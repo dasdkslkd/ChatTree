@@ -4,6 +4,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -533,6 +534,102 @@ def test_run_event_stream_heartbeats_without_closing_subscription(tmp_path, monk
             async with asyncio.timeout(0.5):
                 while "[DONE]" not in await anext(stream):
                     pass
+        finally:
+            await stream.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_run_reconnect_sends_full_snapshot_then_only_new_events(tmp_path):
+    persistence, _repository, conversation_id, root_node_id, manager = _runtime(tmp_path)
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="chat",
+            target_node_id=root_node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "user-reconnect", "user", "question")],
+        )
+        await manager.append_events(run.run_id, [
+            {"event_type": "content_delta", "text": "字"} for _ in range(1000)
+        ])
+        child = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="subagent",
+            anchor_node_id=root_node_id,
+            created_by_run_id=run.run_id,
+            metadata=SUBAGENT_METADATA,
+            initial_records=[_message(manager, "child-input", "user", "child task")],
+        )
+        assembler = TranscriptAssembler(persistence)
+        previous_session = assembler.patch_session(run.to_dict())
+        previous_session.restore(manager.timeline_snapshot(run.run_id))
+        previous_session.restored_patch()
+        stream = runs_route._subscribe_sse(manager, assembler, run.run_id)
+        try:
+            discovery = json.loads((await anext(stream)).removeprefix("data: "))
+            assert discovery["type"] == "run_discovered"
+            assert discovery["run"]["run_id"] == child.run_id
+            snapshot = json.loads((await anext(stream)).removeprefix("data: "))
+            items = [op["item"] for op in snapshot["operations"] if op["op"] == "upsert"]
+            assert [item["type"] for item in items] == ["user_message", "assistant_process"]
+            assert items[1]["blocks"][0]["content"] == "字" * 1000
+
+            # 快照已经发出、订阅尚未登记时产生的增量也不能丢失。
+            await manager.append_event(run.run_id, {"event_type": "content_delta", "text": "末尾"})
+            async with asyncio.timeout(0.5):
+                patch = json.loads((await anext(stream)).removeprefix("data: "))
+            process = next(op["item"] for op in patch["operations"] if op["op"] == "upsert")
+            assert process["blocks"][0]["content"] == "字" * 1000 + "末尾"
+            assert patch["revision"] == snapshot["revision"] + 1
+        finally:
+            await stream.aclose()
+            await manager.finish_run(run.run_id, RunStatus.CANCELLED)
+            await manager.finish_run(child.run_id, RunStatus.CANCELLED)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [RunStatus.COMPLETED, RunStatus.CANCELLED])
+def test_run_reconnect_keeps_terminal_and_child_created_after_snapshot(tmp_path, status):
+    persistence, _repository, conversation_id, root_node_id, manager = _runtime(tmp_path)
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id,
+            kind="chat",
+            target_node_id=root_node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "user-terminal-race", "user", "question")],
+        )
+        assembler = TranscriptAssembler(persistence)
+        stream = runs_route._subscribe_sse(manager, assembler, run.run_id)
+        try:
+            initial = json.loads((await anext(stream)).removeprefix("data: "))
+            assert initial["type"] == "transcript_patch"
+            child = await manager.create_run(
+                conversation_id=conversation_id,
+                kind="subagent",
+                anchor_node_id=root_node_id,
+                created_by_run_id=run.run_id,
+                metadata=SUBAGENT_METADATA,
+                initial_records=[_message(manager, "child-terminal-race", "user", "child task")],
+            )
+            await manager.append_event(run.run_id, _message(
+                manager, "assistant-terminal-race", "assistant", "保存的回答", round_index=0,
+            ))
+            await manager.finish_run(run.run_id, status)
+            assert run.run_id not in manager._events
+            async with asyncio.timeout(0.5):
+                remaining = [json.loads(event.removeprefix("data: ")) async for event in stream if "[DONE]" not in event]
+            discoveries = [event["run"]["run_id"] for event in remaining if event["type"] == "run_discovered"]
+            assert discoveries == [child.run_id]
+            terminal_items = [op["item"] for op in remaining[-1]["operations"] if op["op"] == "upsert"]
+            assert next(item for item in terminal_items if item["type"] == "assistant_answer")["content"] == "保存的回答"
+            if status == RunStatus.CANCELLED:
+                assert next(item for item in terminal_items if item["type"] == "run_status")["status"] == "stopped"
+            await manager.finish_run(child.run_id, RunStatus.CANCELLED)
         finally:
             await stream.aclose()
 

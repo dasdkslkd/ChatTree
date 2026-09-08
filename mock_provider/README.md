@@ -39,6 +39,8 @@ python -m pytest backend/tests/test_mock_provider.py backend/tests/test_mock_pro
 | 无结束标记断流 | 发 `test10` | 先显示“test10 部分输出。”，随后失败；刷新正文仍在；上游不发送结束原因、用量或 `[DONE]` |
 | 输出后的真实超时与自动续写 | 设置 `script=test_stream_resume_tail`；将应用配置 `model_transport.stream_idle_timeout_seconds` 临时设为 `1`，发 `test8 stop_window=30` | 原运行因超时失败，随后创建同节点续写子运行；上游检查前半段和隐藏“继续”请求后，只返回“自动续写的后半段。”；不刷新即可看到两段各出现一次、旧错误状态消失，刷新后保持一致；验收后还原超时和默认场景 |
 | 输出中停止 | 发 `test8 stop_window=30`，出现前半段后点停止 | 未发送的后半段不出现；刷新仍保留前半段；末尾只有一个停止状态，运行不再活跃 |
+| 活动运行刷新与重连 | 发 `test8 stop_window=90`，出现前半段后刷新并重新打开该对话；另一次在运行仍活跃时中断浏览器的接收连接，等待自动重连 | 新连接先用一份快照恢复完整前半段，不逐字回放；随后只接收新输出，两段各出现一次。重连不创建新运行；重连后停止、再刷新，仍保留前半段及唯一末尾停止状态 |
+| 终态快照网络恢复 | 发 `test8 stop_window=90`，前半段出现后刷新并重开该对话；在浏览器开发者工具中临时阻断当前对话的 `/transcript?node_id=` 请求，等运行结束且出现历史刷新失败提示后，解除阻断，不刷新或重开对话 | 原有内容保持可见；即使活跃运行数已为 0，也会自动重试历史快照并补齐终态正文、消除错误提示。重试间隔为 1、2、5 秒，之后每 10 秒一次；成功或切换目标后停止。不可重试的接口错误不自动循环 |
 | 工具轮推理续接与重开 | 选择 `kimi-k2.6`，开启思考；工作区 `hello.txt` 内容为 `MOCK_FILE_SENTINEL_HELLO`；发 `test_reasoning_history`，完成后退出并重开应用，沿原节点发 `test_reasoning_replay` | 真实读取文件，工具续接成功；重开后的请求仍带两条助手消息的 `reasoning_content`，回复已读取两轮持久化推理 |
 | 技能跨轮继承及分支隔离 | 将本目录的 `skills/mock-history` 复制到开发数据目录的 `skills/mock-history`，重启应用并在项目中启用该技能；发 `test_skill_context $mock-history`；退出并重开后沿原节点发 `test_skill_context 继续`；再编辑首条用户消息为 `test_skill_isolation 继续` 并发送，建立根节点下的兄弟分支 | 前两轮均确认系统上下文包含技能正文，新分支确认不含正文，原分支保留；单独发 `test_skill_context` 不表示续作，不能据此要求继承 |
 | 审查命令展开 | 设置 `script=test_review_context`，发送 `/review MOCK_REVIEW_TARGET` | 回复已读取展开后的审查指令；请求最后一条用户消息是完整审查提示词，历史界面仍显示原命令 |

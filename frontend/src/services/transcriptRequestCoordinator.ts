@@ -1,4 +1,6 @@
 import type { TranscriptSnapshot } from '../types/transcript';
+import { ChatTreeApiError } from '../api/errors';
+import { waitForReconnect } from '../utils/streaming';
 
 export type TranscriptRequestTarget = {
   conversationId: string;
@@ -77,19 +79,32 @@ export function createTranscriptRequestCoordinator(
     active = current;
 
     current.promise = Promise.resolve()
-      .then(() => options.fetchSnapshot(
-        current.conversationId,
-        current.tipNodeId,
-        controller.signal,
-      ))
-      .then((snapshot) => {
-        if (!canCommit(current)) return;
-        if (
-          snapshot.conversation_id !== current.conversationId
-          || snapshot.node_id !== current.tipNodeId
-        ) return;
-        options.onSnapshot(snapshot);
-        if (canCommit(current)) options.onErrorChange(null);
+      .then(async () => {
+        let retryAttempt = 0;
+        while (canCommit(current)) {
+          let snapshot: TranscriptSnapshot;
+          try {
+            snapshot = await options.fetchSnapshot(
+              current.conversationId,
+              current.tipNodeId,
+              controller.signal,
+            );
+          } catch (error) {
+            if (!canCommit(current) || !(error instanceof ChatTreeApiError) || !error.retryable) throw error;
+            // 运行终态不会再触发活动轮询；当前快照请求负责完成自己的网络恢复。
+            options.onErrorChange(error);
+            await waitForReconnect(retryAttempt++, controller.signal);
+            continue;
+          }
+          if (!canCommit(current)) return;
+          if (
+            snapshot.conversation_id !== current.conversationId
+            || snapshot.node_id !== current.tipNodeId
+          ) return;
+          options.onSnapshot(snapshot);
+          if (canCommit(current)) options.onErrorChange(null);
+          return;
+        }
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || isCancellationError(error)) return;

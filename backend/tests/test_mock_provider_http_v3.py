@@ -909,7 +909,7 @@ def test_p0_08_09_http_disconnect_resumes_without_stopping_producer(
     assert [record["record_index"] for record in records] == list(range(len(records)))
 
 
-def test_p0_09_http_reconnect_from_zero_replays_then_continues_live(
+def test_p0_09_http_reconnect_from_zero_sends_snapshot_then_continues_live(
     http_v3_runtime,
 ):
     runtime = http_v3_runtime
@@ -917,16 +917,19 @@ def test_p0_09_http_reconnect_from_zero_replays_then_continues_live(
     run = _start_run(
         runtime,
         conversation,
-        "test8 stop_window=0.5",
+        "test8 stop_window=2",
         "p0-09-from-zero",
     )
 
+    _wait_value(lambda: "test8 前半段。" in json.dumps(
+        runtime.run_manager.timeline_snapshot(run["run_id"]), ensure_ascii=False,
+    ))
     status, first_body, _cursor = runtime.client.portal.call(
         _disconnect_http_stream,
         runtime.app,
         runtime.run_manager,
         run["run_id"],
-        2,
+        1,
     )
     assert status == 200
     assert b"data: [DONE]" not in first_body
@@ -938,6 +941,8 @@ def test_p0_09_http_reconnect_from_zero_replays_then_continues_live(
     ]
 
     reconnected = _stream_events(runtime, run["run_id"], from_revision=0)
+    first_patch = next(event for event in reconnected if event.get("type") == "transcript_patch")
+    assert "test8 前半段。" in json.dumps(first_patch, ensure_ascii=False)
     finished = _wait_finished(runtime, run["run_id"])
     assert finished["status"] == "completed"
     assert "test8 后半段。" in json.dumps(reconnected, ensure_ascii=False)

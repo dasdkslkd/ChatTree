@@ -989,6 +989,7 @@ export default function ChatPage() {
   useEffect(() => {
     const conversationId = currentConversation?.id;
     if (!conversationId || !selectedBranchTipId) {
+      transcriptRequestCoordinatorRef.current?.cancelActive();
       transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, nodeRevisions: {}, items: [] };
       setTranscriptItems([]);
       setTranscriptError(null);

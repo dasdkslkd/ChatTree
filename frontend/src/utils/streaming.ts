@@ -1,5 +1,25 @@
 export const ACTIVE_STREAM_VISIBLE_POLL_MS = 5000;
 
+const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000];
+
+export function waitForReconnect(attempt: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(handle);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
+    const handle = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delay);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function getActiveStreamPollingDelay(options: {
   activeStreamCount: number;
   documentHidden: boolean;

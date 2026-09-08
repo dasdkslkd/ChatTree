@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -557,11 +558,15 @@ def test_prune_summary_slash_stream_yields_only_semantic_content():
         )
         first = asyncio.create_task(anext(generator))
         await asyncio.wait_for(entered.wait(), timeout=5)
-        assert not first.done()
+        initial_snapshot = await asyncio.wait_for(first, timeout=5)
+        assert json.loads(initial_snapshot.removeprefix("data: "))["operations"] == []
+        next_event = asyncio.create_task(anext(generator))
+        await asyncio.sleep(0)
+        assert not next_event.done()
         release.set()
-        first_event = await asyncio.wait_for(first, timeout=5)
+        first_event = await asyncio.wait_for(next_event, timeout=5)
         assert '"type": "transcript_patch"' in first_event
-        return [first_event, *[event async for event in generator]]
+        return [initial_snapshot, first_event, *[event async for event in generator]]
 
     events = asyncio.run(collect())
     assert any('"type": "prune_summary"' in event and "完整摘要正文" in event for event in events)

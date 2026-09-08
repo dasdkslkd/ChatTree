@@ -9,8 +9,7 @@ import { ChatTreeApiError } from '../api/errors';
 import { slashRegistry } from './slashRegistry';
 import { flushPerfEvents } from '../perf/client';
 import { perfNow, recordMark, recordSpan } from '../perf/marks';
-
-const STREAM_RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000];
+import { waitForReconnect } from '../utils/streaming';
 
 export interface StreamState {
   runId: string;
@@ -65,23 +64,6 @@ function mapRunStatus(status: unknown): 'streaming' | 'waiting_approval' | 'stop
 
 function normalizeTaskContextMode(value: unknown): 'attached' | 'detached' | null {
   return value === 'attached' || value === 'detached' ? value : null;
-}
-
-function waitForReconnect(delay: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) {
-    return Promise.reject(new DOMException('Aborted', 'AbortError'));
-  }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      window.clearTimeout(handle);
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    const handle = window.setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, delay);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 function getTranscriptItemRunId(item: TranscriptItem): string | null {
@@ -662,11 +644,7 @@ export class StreamManager {
               throw err;
             }
           }
-          const delay = STREAM_RECONNECT_DELAYS_MS[
-            Math.min(reconnectAttempt, STREAM_RECONNECT_DELAYS_MS.length - 1)
-          ];
-          reconnectAttempt += 1;
-          await waitForReconnect(delay, signal);
+          await waitForReconnect(reconnectAttempt++, signal);
           streamFactory = () => runsApi.attach(runId, { signal });
         }
       }

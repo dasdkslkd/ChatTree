@@ -234,3 +234,17 @@ test('创建确认较晚或明确不聚焦时，不覆盖节点或对话选择',
     assert.deepEqual(app.snapshots, [], mode);
   }
 });
+
+test('离开对话或清空节点选择时取消等待中的历史校准', () => {
+  for (const currentConversation of [null, { id: 'conv-1' }]) {
+    let cancelled = 0;
+    loadHook('useEffect', 'const transcriptState = transcriptStateRef.current;', {
+      currentConversation,
+      selectedBranchTipId: null,
+      transcriptRequestCoordinatorRef: { current: { cancelActive() { cancelled += 1; } } },
+      transcriptStateRef: { current: {} },
+      setTranscriptItems() {}, setTranscriptError() {}, setTranscriptLoading() {},
+    })();
+    assert.equal(cancelled, 1);
+  }
+});

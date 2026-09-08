@@ -95,7 +95,6 @@ async def _subscribe_sse(
 ):
     profiler = get_profiler()
     emitted = 0
-    first_event = True
     run = run_manager.get_run(run_id)
     if run is None:
         return
@@ -120,54 +119,40 @@ async def _subscribe_sse(
             "run": public_run_dict(discovered_run),
         }
 
-    finished_status_values = {status.value for status in FINISHED_RUN_STATUSES}
-    finished = bool(run and run.get("status") in finished_status_values)
-    if finished:
-        for payload in run_manager.read_records(run_id, 0):
-            discovery = project_child(payload)
-            if discovery is not None:
-                emitted += 1
-                yield _format_sse_data(discovery)
-        snapshot = run_manager.timeline_snapshot(run_id)
-        patch_session.restore(snapshot)
-        patch = patch_session.restored_patch()
-        if patch is not None:
-            emitted += 1
-            yield _format_sse_data(patch)
-        profiler.mark("sse.done", run_id=run_id, route="runs", emitted_events=emitted)
-        yield _format_sse_data("[DONE]")
-        return
-
-    def project(payload: Dict[str, Any]) -> Dict[str, Any] | None:
+    # 捕获当前投影及其事件游标；历史文本只发送一次，不逐个重放旧分片。
+    snapshot = run_manager.timeline_snapshot(run_id)
+    records = run_manager.read_records(run_id, 0)
+    next_record = len(records)
+    cursor = max(0, int(from_revision or 0), int(run.get("stream_revision") or 0))
+    finished = run.get("status") in {status.value for status in FINISHED_RUN_STATUSES}
+    for payload in records:
         discovery = project_child(payload)
-        if discovery is None:
-            return patch_session.feed(payload)
-        return discovery
-
-    with profiler.span("sse.replay", run_id=run_id, from_revision=from_revision, route="runs"):
-        for payload in run_manager.read_events(run_id, 0):
-            if int(payload.get("stream_revision") or 0) >= max(0, int(from_revision or 0)):
-                break
-            event_type = str(payload.get("event_type") or "")
-            if event_type != "child_run_started":
-                patch_session.feed(payload, emit=False)
-    with profiler.span("sse.subscribe", run_id=run_id, from_revision=from_revision, route="runs"):
-        async for payload in _subscribed_run_events(run_manager, run_id, from_revision):
-            if payload is None:
-                yield ": keepalive\n\n"
-                continue
-            if first_event:
-                profiler.mark("sse.first_event", run_id=run_id, route="runs")
-                first_event = False
-            stream_event = project(payload)
-            if stream_event is None:
-                continue
+        if discovery is not None:
             emitted += 1
-            yield _format_sse_data(stream_event)
-    if first_event:
-        run = run_manager.get_run(run_id)
-        if run and run.get("status") in finished_status_values:
-            for payload in run_manager.read_records(run_id, 0):
+            yield _format_sse_data(discovery)
+    patch_session.restore(snapshot)
+    patch = patch_session.restored_patch()
+    if patch is not None:
+        profiler.mark("sse.first_event", run_id=run_id, route="runs")
+        emitted += 1
+        yield _format_sse_data(patch)
+
+    if not finished:
+        terminal_received = False
+        with profiler.span("sse.subscribe", run_id=run_id, from_revision=cursor, route="runs"):
+            async for payload in _subscribed_run_events(run_manager, run_id, cursor):
+                if payload is None:
+                    yield ": keepalive\n\n"
+                    continue
+                terminal_received = payload.get("event_type") == "run_finished"
+                discovery = project_child(payload)
+                stream_event = discovery if discovery is not None else patch_session.feed(payload)
+                if stream_event is not None:
+                    emitted += 1
+                    yield _format_sse_data(stream_event)
+        if not terminal_received:
+            # 快照发出后、订阅登记前已提交终态时，瞬态缓存可能已回收。
+            for payload in run_manager.read_records(run_id, next_record):
                 discovery = project_child(payload)
                 if discovery is not None:
                     emitted += 1

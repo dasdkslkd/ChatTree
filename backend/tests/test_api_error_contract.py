@@ -125,13 +125,16 @@ def test_production_success_response_has_canonical_request_id(monkeypatch):
 
 class _StreamingRunManager:
     def get_run(self, run_id: str):
-        return {"run_id": run_id}
+        return {"run_id": run_id, "status": "running", "stream_revision": 0}
 
-    def read_events(self, run_id: str, from_event: int):
+    def read_records(self, run_id: str, from_record: int):
         return []
 
+    def timeline_snapshot(self, run_id: str):
+        return {"run_id": run_id, "revision": 0, "state": {"status": "running"}}
+
     async def subscribe(self, run_id: str, from_event: int):
-        yield {"run_id": run_id, "sequence": from_event + 1}
+        yield {"run_id": run_id, "event_type": "run_finished", "status": "completed"}
 
 
 class _FinishedRunManager:
