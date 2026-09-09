@@ -58,7 +58,7 @@ import type {
   TaskContextMode,
 } from '../types/message';
 import type { ActiveTaskRecord } from '../types/task';
-import type { AssistantAnswerItem, PlanApprovalItem, PlanQuestionItem, ToolApprovalItem, TranscriptItem, TranscriptPatch, UserMessageItem, RunStatusItem } from '../types/transcript';
+import type { AssistantAnswerItem, PlanApprovalItem, PlanQuestionItem, ToolApprovalItem, TranscriptItem, TranscriptPatch, UserMessageItem } from '../types/transcript';
 import type { WorkspaceContext } from '../types/conversation';
 import type { ProjectCapabilityConfig } from '../types/model';
 import { useConversationStore } from '../store/conversationStore';
@@ -1541,25 +1541,6 @@ export default function ChatPage() {
       if (!visible || visible.conversationId !== patch.conversation_id) return;
       if (!shouldPatchRunIntoMainConversation(sourceRun)) return;
       if (!patch.node_id) return;
-      const statusItem = patch.operations
-        .filter(op => op.op === 'upsert')
-        .map(op => op.item)
-        .find(item => item.type === 'run_status') as RunStatusItem | undefined;
-      if (statusItem?.usage) {
-        const storeState = useConversationStore.getState();
-        if (storeState.treeData) {
-          useConversationStore.setState({
-            treeData: {
-              ...storeState.treeData,
-              nodes: storeState.treeData.nodes.map(n =>
-                n.id === patch.node_id
-                  ? { ...n, usage: { ...(n.usage ?? {}), active_context_usage: statusItem.usage } }
-                  : n
-              ),
-            },
-          });
-        }
-      }
       if (visible.tipNodeId !== patch.node_id) {
         const branchIds = getBranchNodeIds(useConversationStore.getState().treeData?.nodes ?? [], visible.tipNodeId);
         if (isPruneSummaryRun(sourceRun)) {
@@ -1580,8 +1561,7 @@ export default function ChatPage() {
           flushFrame = null;
         }
         useConversationStore.getState().setCurrentNodeIdLocal(patch.node_id);
-        // 发送消息瞬时状态：新节点尚未进入 treeData，立即重载树使新节点进入，
-        // 否则后续 run_status usage 无法写入 treeData，状态栏上下文用量/TPS 会一直为 0。
+        // 新节点落定后刷新分支结构。
         void useConversationStore.getState().loadTree(patch.conversation_id).catch(() => {});
         void (async () => {
           await loadTranscriptSnapshot(patch.conversation_id, patch.node_id);

@@ -9,6 +9,8 @@ import { SettingsPageView } from '../components/SettingsDialog'
 import { useNavigationStore } from '../store/navigationStore'
 import { useModelStore } from '../store/modelStore'
 import { useConversationStore } from '../store/conversationStore'
+import { useRunManager } from '../hooks/useRunManager'
+import { shouldPatchRunIntoMainConversation } from '../utils/runVisibility'
 import { flushPerfEventsSync, loadPerfConfig } from '../perf/client'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import type { NodeUsage, UsageInfo } from '../types/message'
@@ -46,8 +48,6 @@ export default function ServerSessionApp({
   const [errorHistoryOpen, setErrorHistoryOpen] = useState(false);
   const [errorHistory, setErrorHistory] = useState<readonly ErrorHistoryEntry[]>(getErrorHistory());
   const [tpsHovered, setTpsHovered] = useState(false);
-  const [tpsState, setTpsState] = useState<{ key: string; instant: number; low: number; peak: number; avg: number } | null>(null);
-  const tpsRef = useRef<{ key: string; time: number; output: number; low: number; peak: number; totalOutput: number; totalTime: number } | null>(null);
   const currentConversationId = currentConversation?.id ?? null;
 
   useEffect(() => {
@@ -110,18 +110,21 @@ export default function ServerSessionApp({
 
   const metadataContextLimit = getMetadata(currentProvider, currentModel)?.context_length ?? null;
   const tipNodeId = currentNodeId || currentConversation?.current_node_id || null;
+  const runs = useRunManager(currentConversationId);
+  const currentRun = useMemo(() => runs
+    .filter(run => shouldPatchRunIntoMainConversation(run) && (run.targetNodeId || run.nodeId) === tipNodeId)
+    .sort((left, right) => right.createdAt - left.createdAt)[0] ?? null, [runs, tipNodeId]);
   const tipNode = useMemo(
     () => (treeData && tipNodeId ? treeData.nodes.find((n) => n.id === tipNodeId) ?? null : null),
     [treeData, tipNodeId],
   );
   const tipNodeUsage: NodeUsage | null = tipNode?.usage ?? null;
-  // 流式期间 active_context_usage 由后端按当前 prompt 输入 + 已生成输出估算并实时覆盖，
-  // 直接以它作为上下文用量，避免与持久化值叠加重复计算。
+  // 实时用量属于运行；历史用量由会话树的规范记录投影提供。
   // 新节点尚未进入 treeData（发送消息瞬时状态）时，退回树当前节点的用量，避免窗口归零。
   const contextUsage = useMemo<{ used: number; usage: UsageInfo | null }>(() => {
-    const active = tipNodeUsage?.active_context_usage ?? null;
-    if (active?.total_tokens) {
-      return { used: active.total_tokens, usage: active };
+    const active = currentRun?.usage ?? tipNodeUsage?.active_context_usage ?? null;
+    if (active) {
+      return { used: active.total_tokens ?? 0, usage: active };
     }
     const fallbackNode = treeData
       ? treeData.nodes.find((n) => n.id === treeData.current_node_id)
@@ -131,7 +134,7 @@ export default function ServerSessionApp({
       return { used: fallback.total_tokens, usage: fallback };
     }
     return { used: 0, usage: null };
-  }, [tipNodeUsage, treeData]);
+  }, [currentRun?.usage, tipNodeUsage, treeData]);
   const configuredContextLimit = config?.context_window ?? null;
   const contextLimit = configuredContextLimit === null
     ? metadataContextLimit
@@ -148,14 +151,20 @@ export default function ServerSessionApp({
     ? `上下文用量加载失败：${treeError}`
     : `上下文用量：${formatTokens(contextUsed)} / ${formatTokens(contextLimit)}${contextLimit ? ` (${contextPercent.toFixed(1)}%)` : ''}`;
   const contextFree = Math.max(0, (contextLimit ?? 0) - contextUsed);
+  const inputBreakdown = contextUsage.usage?.input_breakdown;
+  const inputSources = [
+    ['history', '历史上下文'],
+    ['user_input', '本轮用户输入'],
+    ['system_prompt', '系统提示词'],
+    ['dynamic_prompt', '动态注入'],
+    ['tool_schema', '工具定义'],
+  ] as const;
   const contextSegments = useMemo(() => {
     const usage = contextUsage.usage;
-    const cache = (usage?.cached_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0);
     const segments = [
-      { key: 'input', label: '输入', tokens: Math.max(0, usage?.input_tokens ?? 0), color: 'var(--accent-green)' },
-      { key: 'output', label: '输出', tokens: Math.max(0, usage?.output_tokens ?? 0), color: 'var(--accent-green)' },
+      { key: 'input', label: '输入总量', tokens: (usage?.input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0), color: 'var(--accent-green)' },
+      { key: 'output', label: '输出', tokens: Math.max(0, (usage?.output_tokens ?? 0) - (usage?.reasoning_tokens ?? 0)), color: 'var(--accent-green)' },
       { key: 'reasoning', label: '推理', tokens: Math.max(0, usage?.reasoning_tokens ?? 0), color: 'color-mix(in srgb, var(--accent-green) 45%, transparent)' },
-      { key: 'cache', label: '缓存', tokens: Math.max(0, cache), color: 'var(--fg-tertiary)' },
     ].filter((segment) => segment.tokens > 0);
 
     if (segments.length === 0 && contextUsed > 0) {
@@ -180,32 +189,8 @@ export default function ServerSessionApp({
       ? { color: 'color-mix(in srgb, var(--accent-green) 45%, transparent)', background: 'color-mix(in srgb, var(--accent-green) 14%, transparent)' }
       : { color: 'var(--accent-green)', background: 'color-mix(in srgb, var(--accent-green) 14%, transparent)' };
 
-  // TPS 实时速率：仅统计当前会话当前分支，基于流式 active_context_usage 的输出 token 增量
-  // 与时间增量计算瞬时速率，并累计最低/峰值/平均值；分支切换即重置，不持久化。
-  const tpsBranchKey = `${currentConversationId ?? ''}:${currentNodeId ?? ''}`;
-  useEffect(() => {
-    const output = contextUsage.usage?.output_tokens ?? 0;
-    const now = Date.now();
-    const tracker = tpsRef.current;
-    if (!tracker || tracker.key !== tpsBranchKey) {
-      tpsRef.current = { key: tpsBranchKey, time: now, output, low: Infinity, peak: 0, totalOutput: 0, totalTime: 0 };
-      return;
-    }
-    if (output > tracker.output) {
-      const dt = now - tracker.time;
-      if (dt > 0) {
-        const instant = Math.round(((output - tracker.output) * 1000) / dt);
-        const low = Math.min(tracker.low, instant);
-        const peak = Math.max(tracker.peak, instant);
-        const totalOutput = tracker.totalOutput + (output - tracker.output);
-        const totalTime = tracker.totalTime + dt;
-        tpsRef.current = { ...tracker, time: now, output, low, peak, totalOutput, totalTime };
-        setTpsState({ key: tpsBranchKey, instant, low, peak, avg: totalTime > 0 ? Math.round((totalOutput * 1000) / totalTime) : 0 });
-      }
-    }
-  }, [contextUsage.usage, tpsBranchKey]);
-  // 分支切换后旧分支的样本不再匹配当前分支，展示层据此回到“无数据”状态。
-  const tpsDisplay = tpsState && tpsState.key === tpsBranchKey ? tpsState : null;
+  // 直接显示服务端采样结果；加载历史、重放事件和切换页面均不参与计时。
+  const tpsDisplay = currentRun?.generationRate ?? null;
 
   return (
     <TooltipProvider>
@@ -294,7 +279,7 @@ export default function ServerSessionApp({
             >
               <Gauge className="w-3 h-3" style={{ color: tpsDisplay ? 'var(--accent-green)' : 'var(--fg-tertiary)' }} />
               <span style={{ fontVariantNumeric: 'tabular-nums' }}>
-                {tpsDisplay ? `${formatTokens(tpsDisplay.instant)} · Avg ${formatTokens(tpsDisplay.avg)}` : '—'}
+                {tpsDisplay ? `${formatTokens(tpsDisplay.instant)} · 平均 ${formatTokens(tpsDisplay.avg)}` : '—'}
               </span>
               {tpsHovered && (
                 <div
@@ -335,7 +320,7 @@ export default function ServerSessionApp({
                       fontWeight: 600,
                     }}
                   >
-                    <span>TPS 实时速率</span>
+                    <span>生成速率（词元/秒，估算）</span>
                   </div>
                   {tpsDisplay ? (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
@@ -525,6 +510,32 @@ export default function ServerSessionApp({
                             }}
                           />
                         ))}
+                      </div>
+
+                      <div style={{ marginBottom: '12px', paddingBottom: '10px', borderBottom: '0.5px solid var(--border)' }}>
+                        <div style={{ marginBottom: '7px', color: 'var(--fg-secondary)', fontSize: 'var(--text-xs)' }}>
+                          输入来源（估算）
+                        </div>
+                        {inputBreakdown ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                            {inputSources.map(([key, label]) => (
+                              <div key={key} style={{
+                                display: 'flex', justifyContent: 'space-between', gap: '12px',
+                                color: key === 'history' ? 'var(--fg-85)' : 'var(--fg-secondary)',
+                                fontWeight: key === 'history' ? 600 : 400,
+                                fontSize: 'var(--text-xs)',
+                              }}>
+                                <span>{label}</span>
+                                <span style={{ fontVariantNumeric: 'tabular-nums' }}>{formatTokens(inputBreakdown[key])}</span>
+                              </div>
+                            ))}
+                            <div style={{ marginTop: '3px', color: 'var(--fg-tertiary)', fontSize: '10px', lineHeight: 1.5 }}>
+                              按请求内容估算，各项之和可能与输入总量不同。
+                            </div>
+                          </div>
+                        ) : (
+                          <div style={{ color: 'var(--fg-tertiary)', fontSize: 'var(--text-xs)' }}>来源明细未记录</div>
+                        )}
                       </div>
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>

@@ -414,6 +414,10 @@ class PromptBuilderFrameworkTests(unittest.TestCase):
         self.assertEqual(messages[1]["role"], "system")
         self.assertEqual(messages[1]["content"], "user selected system")
         self.assertEqual(messages[2]["role"], "user")
+        self.assertEqual(
+            [message["metadata"]["prompt_section"] for message in messages[:2]],
+            ["core_prompt", "custom_system_prompt"],
+        )
 
     def test_runtime_context_order_with_override_capabilities_skills_and_history(self):
         self.assertTrue(hasattr(prompt_types, "RuntimePromptContext"))
@@ -451,6 +455,10 @@ class PromptBuilderFrameworkTests(unittest.TestCase):
         self.assertIn("## Available Capabilities", messages[2]["content"])
         self.assertIn("<name>review</name>", messages[3]["content"])
         self.assertEqual(messages[4]["content"], "hello")
+        self.assertEqual(
+            [message["metadata"]["prompt_section"] for message in messages[:4]],
+            ["custom_system_prompt", "runtime_context:main", "available_capabilities", "skill_injections"],
+        )
         self.assertFalse(any("# ChatTree Core Prompt" in message.get("content", "") for message in messages))
 
     def test_runtime_context_order_with_append_custom_prompt(self):
@@ -739,6 +747,10 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sibling branches", runtime.content)
         self.assertEqual(len(runtime_messages), 1)
         self.assertEqual(runtime_messages[0]["content"], runtime.content)
+        self.assertEqual(
+            manager._input_token_breakdown(runtime_messages)["dynamic_prompt"],
+            manager._rough_token_count_for_messages(runtime_messages),
+        )
         self.assertIsNone(run_context["task_generation_id"])
         self.assertIsNone(run_context["task_revision"])
 

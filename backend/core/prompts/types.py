@@ -18,9 +18,8 @@ class PromptSection:
         message: dict[str, Any] = {
             "role": self.role,
             "content": self.content,
+            "metadata": {**self.metadata, "prompt_section": self.name},
         }
-        if self.metadata:
-            message["metadata"] = dict(self.metadata)
         return message
 
 

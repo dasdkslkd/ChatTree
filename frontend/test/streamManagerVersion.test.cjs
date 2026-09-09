@@ -380,10 +380,44 @@ function testTrackRunConsumesCanonicalCommandAndWorkflowProjections(StreamManage
   ]);
 }
 
+async function testUsageAndRateSurviveSnapshotReplay(StreamManager) {
+  const rate = { instant: 30, low: 20, peak: 40, avg: 25 };
+  const inputBreakdown = { history: 0, user_input: 5, system_prompt: 800, dynamic_prompt: 100, tool_schema: 50 };
+  let release;
+  runsApi.attach = async function* (runId) {
+    const patch = makePatch(runId, 'running', 1);
+    patch.operations[0].item.usage = { input_tokens: 1000, output_tokens: 30, total_tokens: 1030, input_breakdown: inputBreakdown };
+    patch.operations[0].item.generation_rate = rate;
+    yield patch;
+    yield { ...patch, revision: 2 };
+    await new Promise(resolve => { release = resolve; });
+    const corrected = makePatch(runId, 'running', 3);
+    corrected.operations[0].item.usage = { input_tokens: 3000, output_tokens: 1000, total_tokens: 4000, input_breakdown: inputBreakdown };
+    yield corrected;
+  };
+  const manager = new StreamManager();
+  const seen = [];
+  manager.subscribe(id => seen.push(manager.getConversationStates(id)[0]?.generationRate));
+  const task = manager.startStream('conv-1', { content: 'hello' }, 'hello');
+  await tick();
+  assert.deepEqual(manager.getConversationStates('conv-1')[0].generationRate, rate);
+  assert.deepEqual(manager.getConversationStates('conv-1')[0].usage.input_breakdown, inputBreakdown);
+  assert.ok(seen.includes(rate), '实时用量更新必须通知订阅者');
+  assert.deepEqual(manager.getConversationStates('other'), []);
+  release();
+  await task;
+  const state = manager.getConversationStates('conv-1')[0];
+  assert.equal(state.usage.total_tokens, 4000);
+  assert.deepEqual(state.usage.input_breakdown, inputBreakdown);
+  assert.deepEqual(state.generationRate, rate, '快照重放与最终用量校正不重新计算速度');
+  assert.equal(Object.hasOwn(state, 'tokensUsed'), false);
+}
+
 async function main() {
   try {
     const { StreamManager } = require(path.join(__dirname, '../src/services/streamManager.ts'));
     await testSnapshotCachedUntilVersionChanges(StreamManager);
+    await testUsageAndRateSurviveSnapshotReplay(StreamManager);
     await testStreamStateHasNoDurationField(StreamManager);
     await testSubscribeReceivesConversationId(StreamManager);
     await testForkRunIsVisibleWithoutAutomaticSubscription(StreamManager);

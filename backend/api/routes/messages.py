@@ -156,7 +156,7 @@ def build_run_event_data(
         usage_info = chunk.get("usage_info")
         if not isinstance(usage_info, dict):
             raise ValueError("usage_updated stream event requires usage_info")
-        return canonical_usage_event(usage_info)
+        return canonical_usage_event(usage_info, chunk.get("generation_rate"))
     if event_type == "permission_mode_changed":
         return canonical_run_event("permission_mode_changed", {
             "permission_mode": str(chunk.get("tool_permission_mode") or ""),

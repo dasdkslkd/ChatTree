@@ -1,4 +1,4 @@
-import type { UsageInfo } from './message';
+import type { GenerationRate, UsageInfo } from './message';
 
 export type TranscriptItemType =
   | 'user_message'
@@ -140,6 +140,7 @@ export interface RunStatusItem extends TranscriptItemBase {
   status: 'running' | 'stopping' | 'stopped' | 'error' | 'reconnecting';
   message?: string | null;
   usage?: UsageInfo;
+  generation_rate?: GenerationRate;
 }
 
 export interface PruneSummaryItem extends TranscriptItemBase {

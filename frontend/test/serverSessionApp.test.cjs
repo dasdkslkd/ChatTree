@@ -121,6 +121,7 @@ function findContextUsageText(value) {
 const hookRuntime = createHookRuntime();
 const ownerInstances = [];
 let conversationStoreState = { messages: [] };
+let runStates = [];
 class FakeInitializationOwner {
   constructor(options) {
     this.options = options;
@@ -152,6 +153,7 @@ function useModelStore() {
     currentProvider: null,
     currentModel: null,
     loadMetadata() {},
+    config: { context_window: 10000 },
     getMetadata() { return undefined; },
   };
 }
@@ -162,8 +164,8 @@ Module._load = function loadStub(request, parent, isMain) {
   if (request === 'react/jsx-runtime') {
     return {
       Fragment: Symbol('Fragment'),
-      jsx: (type, props) => ({ type, props }),
-      jsxs: (type, props) => ({ type, props }),
+      jsx: (type, props, key) => ({ type, props, key }),
+      jsxs: (type, props, key) => ({ type, props, key }),
     };
   }
   if (request === './serverSessionInitialization') {
@@ -191,6 +193,7 @@ Module._load = function loadStub(request, parent, isMain) {
   }
   if (request === '../store/modelStore') return { useModelStore };
   if (request === '../store/conversationStore') return { useConversationStore: () => conversationStoreState };
+  if (request === '../hooks/useRunManager') return { useRunManager: id => runStates.filter(run => run.conversationId === id) };
   if (request === '../components/SettingsDialog') return { SettingsPageView: genericComponent };
   if (request === 'lucide-react') return { Gauge: genericComponent, Share2: genericComponent, Wifi: genericComponent, WifiOff: genericComponent, Loader2: genericComponent, AlertCircle: genericComponent, History: genericComponent };
   if (request.startsWith('@/components/')) {
@@ -273,6 +276,93 @@ async function main() {
     const fallbackText = findContextUsageText(fallbackRendered);
     assert.ok(fallbackText, 'context usage text should render when the tip node is not in treeData');
     assert.match(fallbackText, /^100/, 'context usage falls back to the tree current node usage instead of 0');
+
+    const render = () => {
+      hookRuntime.beginRender();
+      const result = ServerSessionApp({ binding, connected: true });
+      hookRuntime.flushEffects();
+      return result;
+    };
+    const rateText = rendered => JSON.stringify(rendered).match(/"([^"\n]* · 平均 [^"\n]*)"/)?.[1] ?? null;
+    const select = (id, tree) => {
+      conversationStoreState = {
+        currentConversation: { id, current_node_id: 'node' }, currentNodeId: 'node',
+        treeData: tree, loadTree: async () => {},
+      };
+    };
+    const history = { current_node_id: 'node', nodes: [{
+      id: 'node', usage: { active_context_usage: { input_tokens: 2000, output_tokens: 1000, total_tokens: 3000 } },
+    }] };
+    select('history', null);
+    assert.equal(rateText(render()), null);
+    select('history', history);
+    assert.equal(rateText(render()), null, '加载历史用量不能产生生成速度');
+
+    const generationRate = { instant: 30, low: 20, peak: 40, avg: 25 };
+    runStates = [{
+      runId: 'run-live', conversationId: 'live', kind: 'chat', status: 'streaming',
+      nodeId: 'node', targetNodeId: 'node', createdAt: 1,
+      usage: { input_tokens: 1000, output_tokens: 100, total_tokens: 1100, cached_tokens: 800, reasoning_tokens: 40 },
+      generationRate,
+    }];
+    select('live', history);
+    assert.equal(rateText(render()), '30 · 平均 25');
+    assert.match(findContextUsageText(render()), /^1.1K/, '运行用量优先于旧树数据');
+    select('other', history);
+    assert.equal(rateText(render()), null, '其他会话不能继承速度');
+    select('live', history);
+    assert.equal(rateText(render()), '30 · 平均 25', '切回运行时读取原有采样结果');
+    runStates = [{ ...runStates[0], usage: { input_tokens: 5000, output_tokens: 3000, total_tokens: 8000 } }];
+    assert.equal(rateText(render()), '30 · 平均 25', '接口校正用量不会改变采样速度');
+    runStates = [{ ...runStates[0], runId: 'run-next', generationRate: null, usage: { total_tokens: 0 } }];
+    assert.equal(rateText(render()), null, '新运行不能沿用旧速度');
+    assert.match(findContextUsageText(render()), /^0/, '明确的零用量不能回退到其他节点');
+
+    // 缓存属于输入、推理属于输出，分段不能重复计算。
+    runStates = [];
+    history.nodes[0].usage.active_context_usage = {
+      input_tokens: 1000, output_tokens: 100, total_tokens: 1100, cached_tokens: 800, reasoning_tokens: 40,
+      input_breakdown: { history: 0, user_input: 5, system_prompt: 600, dynamic_prompt: 100, tool_schema: 200 },
+    };
+    const elements = [];
+    const visit = value => {
+      if (Array.isArray(value)) { value.forEach(visit); return; }
+      if (!value || typeof value !== 'object') return;
+      elements.push(value);
+      visit(value.props?.children);
+    };
+    visit(render());
+    elements.find(value => value.props?.onMouseEnter && findContextUsageText(value))?.props.onMouseEnter();
+    elements.length = 0;
+    visit(render());
+    const segments = elements.filter(value => ['input', 'output', 'reasoning', 'cache'].includes(value.key) && value.props?.style?.width);
+    assert.deepEqual(segments.map(value => [value.key, value.props.style.width]), [
+      ['input', '10%'], ['output', '0.6%'], ['reasoning', '0.4%'],
+    ]);
+    const textContent = value => {
+      if (Array.isArray(value)) return value.map(textContent).join('');
+      if (value === null || typeof value === 'boolean' || value === undefined) return '';
+      if (typeof value !== 'object') return String(value);
+      return textContent(value.props?.children);
+    };
+    assert.deepEqual(
+      elements.filter(value => ['history', 'user_input', 'system_prompt', 'dynamic_prompt', 'tool_schema'].includes(value.key)).map(textContent),
+      ['历史上下文0', '本轮用户输入5', '系统提示词600', '动态注入100', '工具定义200'],
+      '来源估算保留原值，不按供应商输入总量重新分摊；零历史也应明确显示',
+    );
+    assert.match(textContent(render()), /输入来源（估算）/);
+    assert.match(textContent(render()), /缓存命中率80\.0%/);
+    select('old', { current_node_id: 'node', nodes: [{ id: 'node', usage: { active_context_usage: { total_tokens: 50 } } }] });
+    assert.match(textContent(render()), /来源明细未记录/, '旧记录不虚构来源数据');
+    select('live', history);
+    assert.match(textContent(render()), /历史上下文0本轮用户输入5/);
+    runStates = [{
+      runId: 'run-new', conversationId: 'live', kind: 'chat', status: 'streaming',
+      nodeId: 'node', targetNodeId: 'node', createdAt: 2,
+      usage: { input_tokens: 1500, output_tokens: 10, total_tokens: 1510,
+        input_breakdown: { history: 500, user_input: 6, system_prompt: 600, dynamic_prompt: 120, tool_schema: 200 } },
+    }];
+    assert.match(textContent(render()), /历史上下文500本轮用户输入6/, '实时来源优先于历史快照');
 
     hookRuntime.unmount();
     assert.equal(ownerInstances[0].disposed, 1);

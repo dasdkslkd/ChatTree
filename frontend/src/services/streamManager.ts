@@ -1,5 +1,7 @@
 import type {
   SendMessageRequest,
+  GenerationRate,
+  UsageInfo,
 } from '../types/message';
 import type { TranscriptItem, TranscriptPatch } from '../types/transcript';
 import type { RunRecord, RunStreamEvent, RunTimelineProjection } from '../types/run';
@@ -26,7 +28,8 @@ export interface StreamState {
   summary: string;
   metadata: Record<string, unknown>;
   timeline: RunTimelineProjection | null;
-  tokensUsed: number;
+  usage: UsageInfo | null;
+  generationRate: GenerationRate | null;
   errorMessage: string | null;
   abortController: AbortController | null;
   pendingUserMessage: string | null;
@@ -264,6 +267,8 @@ export class StreamManager {
     const ownItems = renderedItems.filter((item) => getTranscriptItemRunId(item) === runId);
     const statusItem = ownItems.find((item) => item.type === 'run_status')
       ?? ownItems.find((item) => item.type === 'assistant_process');
+    const usage = statusItem?.type === 'run_status' ? statusItem.usage ?? state.usage : state.usage;
+    const generationRate = statusItem?.type === 'run_status' ? statusItem.generation_rate ?? state.generationRate : state.generationRate;
     const mappedStatus = mapRunStatus(statusItem?.status);
     const answerItem = renderedItems.find((item) => item.type === 'assistant_answer');
     const nextStatus = mappedStatus ?? state.status;
@@ -285,10 +290,14 @@ export class StreamManager {
       conversationId: patch.conversation_id || state.conversationId,
       errorMessage: nextErrorMessage,
       toolPermissionMode: nextToolPermissionMode,
+      usage,
+      generationRate,
     };
     this.streams.set(runId, nextState);
     this.notifyTranscriptPatch(patch, nextState);
-    const stateChanged = state.status !== nextStatus
+    const stateChanged = state.usage !== usage
+      || state.generationRate !== generationRate
+      || state.status !== nextStatus
       || state.errorMessage !== nextErrorMessage
       || state.toolPermissionMode !== nextToolPermissionMode
       || state.nodeId !== nodeId
@@ -323,7 +332,8 @@ export class StreamManager {
       summary: '',
       metadata: {},
       timeline: null,
-      tokensUsed: 0,
+      usage: null,
+      generationRate: null,
       errorMessage: null,
       abortController: controller,
       pendingUserMessage,

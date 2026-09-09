@@ -256,6 +256,7 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
           try {
             await conversationApi.switchNode(currentConversation.id, nodeId);
             const treeData = await conversationApi.getTree(currentConversation.id);
+            if (get().currentConversation?.id !== currentConversation.id) return;
 
             set((state) => ({
               treeData,
@@ -388,7 +389,9 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
           const request = (async () => {
             try {
               const data = await conversationApi.getTree(conversationId);
-              set({ treeData: data });
+              if (get().currentConversation?.id === conversationId) {
+                set({ treeData: data });
+              }
             } finally {
               loadTreeInFlight.delete(conversationId);
             }

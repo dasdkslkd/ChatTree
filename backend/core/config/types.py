@@ -63,6 +63,15 @@ class ProviderOutputItem(ModelStateItem, total=False):
     tool_call_ids: List[str]
     state_payload: Dict[str, Any]
 
+class InputTokenBreakdown(TypedDict):
+    """当前模型请求各输入来源的词元估算，不参与累计计费。"""
+    history: int
+    user_input: int
+    system_prompt: int
+    dynamic_prompt: int
+    tool_schema: int
+
+
 class UsageInfo(TypedDict, total=False):
     """Unified token usage; raw keeps provider-specific fields."""
     input_tokens: int
@@ -72,6 +81,7 @@ class UsageInfo(TypedDict, total=False):
     reasoning_tokens: int
     cache_creation_input_tokens: int
     cache_read_input_tokens: int
+    input_breakdown: InputTokenBreakdown
     source: str
     raw: Dict[str, Any]
 
@@ -238,6 +248,7 @@ class StreamChunk(TypedDict, total=False):
     output_item: Optional[ProviderOutputItem]
 
     usage_info: UsageInfo
+    generation_rate: Optional[Dict[str, float]]  # 服务端按实时输出采样得到的每秒词元数
 
 class StreamResult(TypedDict):
     """流最终结果"""

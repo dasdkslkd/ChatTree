@@ -717,6 +717,7 @@ class TranscriptAssembler:
                 raw_status,
                 error_message or ("正在生成剪枝摘要" if generating_prune else None),
                 stream_usage,
+                (stream or {}).get("generation_rate"),
             ))
         return items
 
@@ -1035,6 +1036,7 @@ class TranscriptAssembler:
         status: str,
         message: str | None,
         usage: dict[str, Any] | None = None,
+        generation_rate: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         item = {
             "type": "run_status",
@@ -1048,6 +1050,8 @@ class TranscriptAssembler:
             item["message"] = message
         if usage:
             item["usage"] = usage
+        if generation_rate is not None:
+            item["generation_rate"] = generation_rate
         return item
 
     def _plan_question_item(

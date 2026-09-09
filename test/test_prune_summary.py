@@ -468,6 +468,9 @@ def test_prune_summary_injects_for_new_and_covered_branches():
         messages = manager._prepare_messages_for_api_with_conversation(reloaded)
         contents = [str(message.get("content") or "") for message in messages]
         assert any("Durable fact from child branches" in content for content in contents)
+        sources = manager._input_token_breakdown(messages)
+        assert sources["history"] == manager._rough_token_count_for_messages(messages)
+        assert sources["system_prompt"] == sources["dynamic_prompt"] == sources["user_input"] == 0
 
         reloaded.switch_to_node(child_a["id"])
         covered_messages = manager._prepare_messages_for_api_with_conversation(reloaded)

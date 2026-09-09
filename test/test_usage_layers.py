@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 import tempfile
+import pytest
 
 sys.path.insert(0, ".")
 
@@ -14,7 +15,7 @@ from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from model_route_support import fake_model_route
 from backend.core.persistence import SQLiteRunRepository
-from backend.core.runs import RunManager
+from backend.core.runs import RunManager, canonical_usage_event
 from backend.tests.run_journal_support import stream_run
 
 
@@ -130,7 +131,7 @@ def test_streaming_updates_each_node_layered_usage_to_that_point():
         async def run():
             await drain(stream_run(cm,
                 cid,
-                "first",
+                "好",
                 model_id="fake-model",
                 parent_node_id=conv.root_node_id,
             ))
@@ -138,7 +139,7 @@ def test_streaming_updates_each_node_layered_usage_to_that_point():
             assert current is not None
             await drain(stream_run(cm,
                 cid,
-                "second",
+                "再",
                 model_id="fake-model",
                 parent_node_id=current.current_node_id,
             ))
@@ -162,6 +163,20 @@ def test_streaming_updates_each_node_layered_usage_to_that_point():
         assert second["usage"]["active_context_usage"]["total_tokens"] == 11
         assert second["total_tokens"] == 18
         assert second["branch_usage_info"]["total_tokens"] == 18
+
+        first_sources = first["usage"]["active_context_usage"]["input_breakdown"]
+        second_sources = second["usage"]["active_context_usage"]["input_breakdown"]
+        assert first_sources["history"] == 0
+        assert second_sources["history"] > 0
+        assert first_sources["user_input"] == second_sources["user_input"] == 5
+        assert first_sources["system_prompt"] > 1000
+        assert first_sources["dynamic_prompt"] > 0
+        for node in (first, second):
+            active = node["usage"]["active_context_usage"]
+            assert active["input_tokens"] == 3
+            assert sum(active["input_breakdown"].values()) > active["input_tokens"]
+            assert "input_breakdown" not in node["usage"]["turn_usage"]
+            assert "input_breakdown" not in node["usage"]["branch_usage"]
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -283,3 +298,135 @@ def test_failed_turn_inherits_ancestor_active_context():
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_live_usage_and_rate_follow_model_rounds(tmp_path, monkeypatch):
+    from backend.core.chat import chat_manager as chat_module
+    from test_stream_tool_approval import FakeOrchestrator, FakeStreamingToolManager, make_tool_call
+
+    clock = [100.0]
+    monkeypatch.setattr(chat_module, "perf_counter", lambda: clock[0])
+
+    class Provider:
+        calls = 0
+
+        async def generate_response_stream(self, model, messages, stream_controller=None, **kwargs):
+            self.calls += 1
+            clock[0] += 10  # 首包等待不计入生成采样。
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="首")
+            clock[0] += 1
+            yield StreamChunk(
+                status=StreamStatus.CONTENT,
+                event_type="content_delta" if self.calls == 1 else "reasoning_delta",
+                text="字" * (30 if self.calls == 1 else 60),
+            )
+            if self.calls == 1:
+                yield StreamChunk(status=StreamStatus.CONTENT, event_type="tool_calls_committed",
+                                  tool_calls=[make_tool_call("filesystem__read_file", {"path": "notes.txt"})])
+            clock[0] += 0.001  # 最终接口用量大幅校正，也不能制造速度尖峰。
+            yield StreamChunk(
+                status=StreamStatus.COMPLETE,
+                metadata={"finish_reason": "tool_calls" if self.calls == 1 else "stop"},
+                usage_info={"input_tokens": 1000, "output_tokens": 3000 if self.calls == 1 else 60,
+                            "total_tokens": 4000 if self.calls == 1 else 1060, "source": "api"},
+            )
+
+    class Orchestrator(FakeOrchestrator):
+        async def execute_tool_call(self, *args, **kwargs):
+            clock[0] += 60  # 工具执行不计入下一轮采样。
+            return await super().execute_tool_call(*args, **kwargs)
+
+    models = SequencedUsageModelManager()
+    models._provider = Provider()
+    manager = ChatManager(models, ChatStorage(storage_dir=str(tmp_path / "conversations")),
+                          PromptStorage(storage_dir=str(tmp_path / "prompts")), tool_manager=FakeStreamingToolManager())
+    manager.tool_orchestrator = Orchestrator()
+    manager.run_manager = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
+    conversation = manager.create_conversation("流式用量")
+
+    async def scenario():
+        try:
+            chunks = [chunk async for chunk in stream_run(manager, conversation.metadata["id"], "读", model_id="fake-model",
+                                                         parent_node_id=conversation.root_node_id)]
+            assert not [chunk for chunk in chunks if chunk.get("error")]
+            usage_events = [chunk for chunk in chunks if chunk.get("event_type") == "usage_updated"]
+            reported = [chunk["usage_info"]["total_tokens"] for chunk in usage_events if chunk["usage_info"]["source"] == "api"]
+            assert reported == [4000, 1060]
+            rates = [chunk["generation_rate"] for chunk in usage_events if chunk.get("generation_rate")]
+            assert rates[-1] == {"instant": 0.0, "low": 30.0, "peak": 60.0, "avg": 45.0}
+            assert any(rate["instant"] == 60.0 for rate in rates)
+            assert max(rate["peak"] for rate in rates) == 60
+            assert usage_events[0]["usage_info"]["input_tokens"] > 0
+            assert usage_events[0]["usage_info"]["output_tokens"] == 1
+            restored = manager.get_conversation(conversation.metadata["id"])
+            usage = restored.nodes[restored.current_node_id]["usage"]
+            assert usage["active_context_usage"]["total_tokens"] == 1060
+            assert usage["turn_usage"]["total_tokens"] == 5060
+            first_sources = usage_events[0]["usage_info"]["input_breakdown"]
+            last_sources = usage_events[-1]["usage_info"]["input_breakdown"]
+            assert first_sources["history"] == 0
+            assert last_sources["history"] > 0
+            assert first_sources["user_input"] == last_sources["user_input"] == 5
+            assert first_sources["tool_schema"] == last_sources["tool_schema"] > 0
+            assert usage["active_context_usage"]["input_breakdown"] == last_sources
+            assert "input_breakdown" not in usage["turn_usage"]
+            committed_usage = [
+                chunk["payload"]["usage"] for chunk in chunks
+                if chunk.get("event_type") == "message_committed" and chunk["payload"].get("usage")
+            ]
+            assert [item["input_breakdown"] for item in committed_usage] == [first_sources, last_sources]
+            for event in usage_events:
+                live_usage = event["usage_info"]
+                if live_usage["source"] == "estimate":
+                    assert sum(live_usage["input_breakdown"].values()) == live_usage["input_tokens"]
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_missing_provider_usage_preserves_prompt_context(tmp_path):
+    from backend.core.model.usage import estimated_usage
+
+    class Provider(SequencedUsageProvider):
+        async def generate_response_stream(self, *args, **kwargs):
+            async for chunk in super().generate_response_stream(*args, **kwargs):
+                if chunk.get("status") == StreamStatus.COMPLETE:
+                    chunk["usage_info"] = estimated_usage(1)
+                yield chunk
+
+    models = SequencedUsageModelManager()
+    models._provider = Provider([7])
+    manager = ChatManager(models, ChatStorage(storage_dir=str(tmp_path / "conversations")),
+                          PromptStorage(storage_dir=str(tmp_path / "prompts")))
+    manager.run_manager = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
+    conversation = manager.create_conversation("估算上下文")
+
+    async def scenario():
+        try:
+            chunks = [chunk async for chunk in stream_run(manager, conversation.metadata["id"], "短", model_id="fake-model",
+                                                         parent_node_id=conversation.root_node_id)]
+            events = [chunk["usage_info"] for chunk in chunks if chunk.get("event_type") == "usage_updated"]
+            assert events[-1]["input_tokens"] == events[0]["input_tokens"] > 1000
+            assert events[-1]["total_tokens"] > events[-1]["output_tokens"]
+            assert events[-1]["input_breakdown"] == events[0]["input_breakdown"]
+            assert events[-1]["input_breakdown"]["history"] == 0
+            assert events[-1]["input_breakdown"]["user_input"] == 5
+            restored = manager.get_conversation(conversation.metadata["id"])
+            assert restored.nodes[restored.current_node_id]["usage"]["active_context_usage"]["total_tokens"] == events[-1]["total_tokens"]
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", [{"history": -1}, {"history": 1.5}, {"unknown": 1}])
+def test_usage_rejects_invalid_input_sources(change):
+    sources = {"history": 0, "user_input": 5, "system_prompt": 1000, "dynamic_prompt": 20, "tool_schema": 0}
+    with pytest.raises(ValueError):
+        canonical_usage_event({"input_breakdown": {**sources, **change}})
+
+
+def test_usage_rejects_incomplete_input_sources():
+    with pytest.raises(ValueError):
+        canonical_usage_event({"input_breakdown": {"history": 0}})

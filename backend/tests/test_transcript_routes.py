@@ -17,7 +17,7 @@ from backend.core.config.config import cfg
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
-from backend.core.runs import RunManager, RunStatus, canonical_run_record
+from backend.core.runs import RunManager, RunStatus, canonical_run_record, canonical_usage_event
 from backend.core.transcript import TranscriptAssembler
 
 
@@ -554,6 +554,14 @@ def test_run_reconnect_sends_full_snapshot_then_only_new_events(tmp_path):
         await manager.append_events(run.run_id, [
             {"event_type": "content_delta", "text": "字"} for _ in range(1000)
         ])
+        rate = {"instant": 30.0, "low": 20.0, "peak": 40.0, "avg": 25.0}
+        usage = {
+            "input_tokens": 4000, "output_tokens": 1000, "total_tokens": 5000,
+            "input_breakdown": {
+                "history": 0, "user_input": 5, "system_prompt": 3000, "dynamic_prompt": 400, "tool_schema": 500,
+            },
+        }
+        await manager.append_event(run.run_id, canonical_usage_event(usage, rate))
         child = await manager.create_run(
             conversation_id=conversation_id,
             kind="subagent",
@@ -565,7 +573,7 @@ def test_run_reconnect_sends_full_snapshot_then_only_new_events(tmp_path):
         assembler = TranscriptAssembler(persistence)
         previous_session = assembler.patch_session(run.to_dict())
         previous_session.restore(manager.timeline_snapshot(run.run_id))
-        previous_session.restored_patch()
+        previous_patch = previous_session.restored_patch()
         stream = runs_route._subscribe_sse(manager, assembler, run.run_id)
         try:
             discovery = json.loads((await anext(stream)).removeprefix("data: "))
@@ -573,8 +581,12 @@ def test_run_reconnect_sends_full_snapshot_then_only_new_events(tmp_path):
             assert discovery["run"]["run_id"] == child.run_id
             snapshot = json.loads((await anext(stream)).removeprefix("data: "))
             items = [op["item"] for op in snapshot["operations"] if op["op"] == "upsert"]
-            assert [item["type"] for item in items] == ["user_message", "assistant_process"]
+            assert [item["type"] for item in items] == ["user_message", "assistant_process", "run_status"]
             assert items[1]["blocks"][0]["content"] == "字" * 1000
+            assert items[2]["usage"] == usage
+            assert items[2]["generation_rate"] == rate
+            assert previous_patch["operations"][-1]["item"]["generation_rate"] == rate
+            assert previous_patch["operations"][-1]["item"]["usage"] == usage
 
             # 快照已经发出、订阅尚未登记时产生的增量也不能丢失。
             await manager.append_event(run.run_id, {"event_type": "content_delta", "text": "末尾"})

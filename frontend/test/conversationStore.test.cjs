@@ -649,6 +649,25 @@ async function testDeleteConversationRejectsOnApiFailure() {
   }
 }
 
+async function testLateTreeDoesNotOverwriteSelectedConversation() {
+  const originalGetTree = conversationApi.getTree;
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const first = { current_node_id: 'first', nodes: [] };
+  const second = { current_node_id: 'second', nodes: [] };
+  conversationApi.getTree = async id => { if (id === 'first') { await pending; return first; } return second; };
+  try {
+    useConversationStore.setState({ currentConversation: { id: 'first' }, currentNodeId: 'first', treeData: null });
+    const firstRequest = useConversationStore.getState().loadTree('first');
+    useConversationStore.setState({ currentConversation: { id: 'second' }, currentNodeId: 'second', treeData: null });
+    await useConversationStore.getState().loadTree('second');
+    release();
+    await firstRequest;
+    assert.equal(useConversationStore.getState().treeData, second);
+    assert.equal(useConversationStore.getState().currentNodeId, 'second');
+  } finally { conversationApi.getTree = originalGetTree; }
+}
+
 async function main() {
   await testCreateConversationRejectsOnApiFailure();
   await testDeleteConversationRejectsOnApiFailure();
@@ -663,6 +682,7 @@ async function main() {
   await testSelectConversationSwitchesUiAndSyncsModel();
   await testRefreshMessagesBacksOffExponentially();
   await testLoadTreeDeduplicatesConcurrentRequests();
+  await testLateTreeDoesNotOverwriteSelectedConversation();
   console.log('conversationStore tests passed');
 }
 

@@ -67,6 +67,7 @@ USAGE_FIELDS = frozenset({
     "reasoning_tokens",
     "cache_creation_input_tokens",
     "cache_read_input_tokens",
+    "input_breakdown",
 })
 
 _RUN_KINDS = {kind.value for kind in RunKind}
@@ -325,12 +326,17 @@ def canonical_stream_text_event(event_type: str, text: str) -> dict[str, Any] | 
     return canonical_run_event(stream_type, {"text": text})
 
 
-def canonical_usage_event(usage: Mapping[str, Any]) -> dict[str, Any]:
+def canonical_usage_event(
+    usage: Mapping[str, Any],
+    generation_rate: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
     payload = {
         field_name: usage[field_name]
         for field_name in USAGE_FIELDS
         if field_name in usage
     }
+    if generation_rate is not None:
+        payload["generation_rate"] = dict(generation_rate)
     return canonical_run_event("usage_updated", payload)
 
 
@@ -451,7 +457,14 @@ def validate_transient_event(event_type: str, payload: Mapping[str, Any]) -> Non
         if "data" in data:
             _json_object(data["data"], "data")
     elif event_type == "usage_updated":
-        _validate_usage(data)
+        usage = dict(data)
+        rate = usage.pop("generation_rate", None)
+        _validate_usage(usage)
+        if rate is not None:
+            rate = _mapping(rate, "generation_rate")
+            _exact_fields(rate, {"instant", "low", "peak", "avg"}, set(), "generation_rate")
+            for name, value in rate.items():
+                _number(value, name, minimum=0)
     elif event_type == "assistant_message_bound":
         _exact_fields(data, {"assistant_message_id"}, set(), event_type)
         _string(data["assistant_message_id"], "assistant_message_id")
@@ -1008,7 +1021,18 @@ def _validate_usage(data: Mapping[str, Any]) -> None:
     if not data:
         raise ValueError("usage must not be empty")
     for field_name, value in data.items():
-        _non_negative_integer(value, field_name)
+        if field_name == "input_breakdown":
+            breakdown = _mapping(value, field_name)
+            _exact_fields(
+                breakdown,
+                {"history", "user_input", "system_prompt", "dynamic_prompt", "tool_schema"},
+                set(),
+                field_name,
+            )
+            for source, tokens in breakdown.items():
+                _non_negative_integer(tokens, f"input_breakdown.{source}")
+        else:
+            _non_negative_integer(value, field_name)
 
 
 def _stored_text_has_content(value: Any) -> bool:

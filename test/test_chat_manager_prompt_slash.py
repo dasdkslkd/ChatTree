@@ -172,6 +172,10 @@ def test_refer_prompt_injects_history_without_persisting_expanded_context(tmp_pa
         assert any("missing C:\\Users\\xyz\\.chattree\\config.json" in content for content in sent_contents)
         assert model_manager.provider.kwargs["tools"]
 
+        sources = stored.nodes[new_nodes[0]["id"]]["usage"]["active_context_usage"]["input_breakdown"]
+        assert sources["history"] == manager._rough_token_count_for_messages([model_manager.provider.messages[refer_index]])
+        assert sources["user_input"] == manager._rough_token_count_for_messages([model_manager.provider.messages[prompt_index]])
+
     asyncio.run(scenario())
 
 
@@ -534,6 +538,27 @@ def test_send_message_stream_expands_review_slash_prompt(tmp_path: Path):
     assert "Review target: focus on auth" in next(
         message["content"] for message in replayed if message["role"] == "user"
     )
+    sources = current["usage"]["active_context_usage"]["input_breakdown"]
+    assert sources["history"] == 0
+    assert sources["user_input"] in (8, 9)
+    expanded = manager._input_token_breakdown(sent_user_messages)
+    assert expanded["user_input"] == sources["user_input"]
+    assert sources["dynamic_prompt"] >= expanded["dynamic_prompt"] > 100
+    assert sum(expanded.values()) == manager._rough_token_count_for_messages(sent_user_messages)
+
+
+def test_init_template_is_dynamic_input_without_user_arguments(tmp_path: Path):
+    manager, model_manager = make_stream_manager(tmp_path)
+    conversation = manager.create_conversation("init sources")
+    chunks = asyncio.run(collect_chunks(stream_run(
+        manager, conversation.metadata["id"], "/init", model_id="fake-model",
+        parent_node_id=conversation.current_node_id,
+    )))
+    assert chunks[-1]["status"] == StreamStatus.COMPLETE
+    expanded = [message for message in model_manager.provider.messages if message["role"] == "user"]
+    sources = manager._input_token_breakdown(expanded)
+    assert sources["dynamic_prompt"] == manager._rough_token_count_for_messages(expanded) > 100
+    assert sources["user_input"] == sources["history"] == 0
 
 
 def test_send_message_stream_enter_plan_mode_blocks_same_round_edit(tmp_path: Path):

@@ -22,8 +22,6 @@ from .canonical_reader import (
     prune_summaries_by_node,
     tool_context_by_node,
     tool_history_by_node,
-    turn_usage_for_node,
-    usage_from_message,
 )
 from .compact import (
     COMPACT_MAX_OUTPUT_TOKENS,
@@ -59,6 +57,7 @@ from .tool_result_format import (
 )
 from ..config.types import (
     GenerationInfo,
+    InputTokenBreakdown,
     Message,
     ModelRoute,
     Role,
@@ -1155,7 +1154,6 @@ class ChatManager:
                     provider_id=target_provider,
                     model_id=target_model,
                 )
-                self._update_branch_usage_for_node(conversation, new_node["id"])
                 self.chat_repository.save(conversation)
                 return {
                     "conversation": conversation,
@@ -1220,19 +1218,12 @@ class ChatManager:
                     model_id=target_model,
                 )
                 self._update_token_stats_for_conversation(latest, target_provider, tokens_used)
-                self._update_branch_usage_for_node(latest, new_node["id"])
                 latest.metadata["updated_at"] = max(
                     int(latest.metadata.get("updated_at") or 0),
                     completion_timestamp,
                 )
                 self.chat_repository.save(latest)
             else:
-                new_node["total_tokens"] = usage_total(usage_info, tokens_used)
-                new_node["branch_usage_info"] = usage_info
-                new_node["usage"] = self._node_usage_snapshot(
-                    turn_usage=usage_info,
-                    branch_usage=usage_info,
-                )
                 self._set_conversation_model_metadata(
                     conversation,
                     provider_id=target_provider,
@@ -1474,7 +1465,9 @@ class ChatManager:
         total_reasoning = ""
         tokens_used = 0
         usage_info = None
-        last_emitted_usage_info: dict[str, Any] | None = None
+        generation_rate: dict[str, float] | None = None
+        sampled_output_tokens = 0
+        sampled_seconds = 0.0
         start_time = time()  # 记录开始时间
         generation_status = "completed"  # 默认状态
         error_message = None
@@ -1521,12 +1514,9 @@ class ChatManager:
                 round_status = "completed"
                 round_finish_reason = None
                 complete_chunk = None
-                round_tokens_used = 0
                 round_usage_info = None
                 round_tool_calls: List[Dict[str, Any]] = []
                 round_output_items: List[Dict[str, Any]] = []
-                # provider usage 以单次请求为边界；轮次结束后再统一累加为 run usage。
-                live_context_input_tokens = self._rough_token_count_for_messages(messages)
                 defer_round_content = await self._needs_plan_mode_nudge(
                     conversation_id,
                     new_node.get("tool_permission_mode"),
@@ -1561,6 +1551,10 @@ class ChatManager:
                 provider_tool_call_chunks = 0
                 first_provider_chunk = True
                 provider_started = perf_counter()
+                input_breakdown = self._input_token_breakdown(messages, tools)
+                live_context_input_tokens = sum(input_breakdown.values())
+                rate_sample_started: float | None = None
+                rate_sample_output = 0
                 first_chunk_latency_ms: float | None = None
                 first_token_latency_ms: float | None = None
                 first_reasoning_latency_ms: float | None = None
@@ -1675,6 +1669,35 @@ class ChatManager:
                             provider_content_chars += len(str(data))
                             total_content += data
                             round_content += data
+                        if event_type in {"content_delta", "reasoning_delta"} and chunk.get("text"):
+                            now = perf_counter()
+                            if rate_sample_started is None or now - rate_sample_started >= 0.5:
+                                reasoning_output = _estimate_stream_tokens(round_reasoning)
+                                output = _estimate_stream_tokens(round_content) + reasoning_output
+                                if rate_sample_started is not None:
+                                    # 首块只建立基线；半秒采样使用生产端单调时钟，不计首包、工具等待或用量校正。
+                                    seconds = now - rate_sample_started
+                                    delta = output - rate_sample_output
+                                    sampled_output_tokens += delta
+                                    sampled_seconds += seconds
+                                    instant = delta / seconds
+                                    generation_rate = {
+                                        "instant": round(instant, 1),
+                                        "low": round(min(generation_rate["low"], instant) if generation_rate else instant, 1),
+                                        "peak": round(max(generation_rate["peak"], instant) if generation_rate else instant, 1),
+                                        "avg": round(sampled_output_tokens / sampled_seconds, 1),
+                                    }
+                                rate_sample_started, rate_sample_output = now, output
+                                live_usage = estimated_usage(live_context_input_tokens + output, output)
+                                live_usage["reasoning_tokens"] = reasoning_output
+                                live_usage["input_breakdown"] = input_breakdown
+                                yield StreamChunk(
+                                    status=StreamStatus.CONTENT, content=None,
+                                    node_id=new_node["id"], target_node_id=new_node["id"],
+                                    conversation_id=conversation_id, run_id=run_id,
+                                    error=None, tokens_used=0, event_type="usage_updated",
+                                    usage_info=live_usage, generation_rate=generation_rate,
+                                )
                         if chunk.get("tool_calls"):
                             if event_type != "tool_calls_committed":
                                 raise RuntimeError(
@@ -1698,7 +1721,6 @@ class ChatManager:
                         if chunk_status == StreamStatus.START:
                             continue
                         if chunk_status in {StreamStatus.ERROR, StreamStatus.STOPPED, StreamStatus.COMPLETE}:
-                            round_tokens_used = chunk.get("tokens_used") or round_tokens_used
                             round_usage_info = chunk.get("usage_info") or round_usage_info
                         if chunk_status == StreamStatus.ERROR:
                             generation_status = "error"
@@ -1813,30 +1835,25 @@ class ChatManager:
                 completed_rounds.append(round_record)
                 model_round_index += 1
 
-                if round_usage_info is None or usage_total(round_usage_info) == 0:
-                    estimated_total = round_tokens_used or (
-                        live_context_input_tokens + provider_estimated_output_tokens
-                    )
+                if not round_usage_info or round_usage_info.get("source") == "estimate" or usage_total(round_usage_info) == 0:
                     round_usage_info = estimated_usage(
-                        estimated_total,
-                        min(provider_estimated_output_tokens, estimated_total),
+                        live_context_input_tokens + provider_estimated_output_tokens,
+                        provider_estimated_output_tokens,
                     )
+                    round_usage_info["reasoning_tokens"] = provider_reasoning_tokens
+                round_usage_info["input_breakdown"] = input_breakdown
                 usage_info = add_usage(usage_info, round_usage_info)
                 tokens_used = usage_total(usage_info)
-                if usage_info != last_emitted_usage_info:
-                    last_emitted_usage_info = dict(usage_info)
-                    yield StreamChunk(
-                        status=StreamStatus.CONTENT,
-                        content=None,
-                        node_id=new_node["id"],
-                        target_node_id=new_node["id"],
-                        conversation_id=conversation_id,
-                        run_id=run_id,
-                        error=None,
-                        tokens_used=0,
-                        event_type="usage_updated",
-                        usage_info=usage_info,
-                    )
+                if generation_rate is not None:
+                    generation_rate = {**generation_rate, "instant": 0.0}
+                # 上下文是当前请求用量；任务累计消耗只用于成本统计。
+                yield StreamChunk(
+                    status=StreamStatus.CONTENT, content=None,
+                    node_id=new_node["id"], target_node_id=new_node["id"],
+                    conversation_id=conversation_id, run_id=run_id,
+                    error=None, tokens_used=0, event_type="usage_updated",
+                    usage_info=round_usage_info, generation_rate=generation_rate,
+                )
 
                 if round_status != "completed":
                     final_content = round_content
@@ -1895,6 +1912,7 @@ class ChatManager:
                         messages.append({
                             "role": "system",
                             "content": self._plan_mode_nudge(attempt=plan_guard_nudge_count),
+                            "metadata": {"input_source": "dynamic_prompt"},
                         })
                         continue
                     if needs_plan_nudge:
@@ -2362,20 +2380,6 @@ class ChatManager:
                 append_to_existing_node=append_to_existing_node,
             )
 
-        final_usage_info = usage_info or estimated_usage(tokens_used)
-        if final_usage_info != last_emitted_usage_info:
-            yield StreamChunk(
-                status=StreamStatus.CONTENT,
-                content=None,
-                node_id=new_node["id"],
-                target_node_id=new_node["id"],
-                conversation_id=conversation_id,
-                run_id=run_id,
-                error=None,
-                tokens_used=0,
-                event_type="usage_updated",
-                usage_info=final_usage_info,
-            )
         for terminal_chunk in pending_terminal_chunks:
             yield terminal_chunk
 
@@ -2777,13 +2781,43 @@ class ChatManager:
 
         return target_model, target_provider
 
-    def _rough_token_count_for_messages(self, messages: List[Dict[str, Any]]) -> int:
+    def _rough_token_count_for_messages(
+        self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> int:
+        if tools:
+            messages = [*messages, {"content": json.dumps(tools, ensure_ascii=False)}]
         total_tokens = 0
         for message in messages:
             content = str(message.get("content") or "")
             cjk = sum(1 for c in content if '\u4e00' <= c <= '\u9fff' or '\u3400' <= c <= '\u4dbf' or '\uf900' <= c <= '\ufaff')
             total_tokens += cjk + (len(content) - cjk) // 3 + 4
         return max(total_tokens, len(messages))
+
+    def _input_token_breakdown(
+        self, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> InputTokenBreakdown:
+        breakdown = InputTokenBreakdown(
+            history=0, user_input=0, system_prompt=0, dynamic_prompt=0,
+            tool_schema=self._rough_token_count_for_messages([], tools),
+        )
+        for message in messages:
+            metadata = message.get("metadata") or {}
+            section = metadata.get("prompt_section")
+            if section:
+                source = "system_prompt" if section in {"core_prompt", "custom_system_prompt"} else "dynamic_prompt"
+            else:
+                # 未注入的消息是已发生的模型对话；本轮用户消息在组装时显式标记。
+                source = metadata.get("input_source", "history")
+            tokens = self._rough_token_count_for_messages([message])
+            if "dynamic_prompt_text" in metadata:
+                # 命令模板与用户参数共用一条消息，消息封装开销只计算一次。
+                dynamic_tokens = self._rough_token_count_for_messages([
+                    {"content": metadata["dynamic_prompt_text"]},
+                ]) - 4
+                breakdown["dynamic_prompt"] += dynamic_tokens
+                tokens -= dynamic_tokens
+            breakdown[source] += tokens
+        return breakdown
 
     def _restore_import_file_context(
         self,
@@ -3504,7 +3538,7 @@ class ChatManager:
         """准备API调用的消息列表。历史事实只读 canonical SQLite。"""
         msg_dict = []
 
-        def append_message(msg: Optional[Message]):
+        def append_message(msg: Optional[Message], input_source: str = "history"):
             if not msg:
                 return
             if msg.get("subtype") == "compact_boundary":
@@ -3513,6 +3547,7 @@ class ChatManager:
             if role == "notify":
                 role = "user"
             content = msg.get("content") or ""
+            metadata = {"input_source": input_source}
             if role == "user" and msg.get("slash_command"):
                 slash = self._dispatch_slash_content(content)
                 content = (
@@ -3520,6 +3555,12 @@ class ChatManager:
                     if slash.kind == SlashDispatchKind.REFER_PROMPT
                     else slash.model_input or content
                 )
+                if slash.model_input is not None and slash.kind != SlashDispatchKind.REFER_PROMPT:
+                    args = slash.args.strip()
+                    if args:
+                        metadata["dynamic_prompt_text"] = content.replace(args, "", 1)
+                    else:
+                        metadata["input_source"] = "dynamic_prompt"
             if role == "tool" and msg.get("model_visible_content") is not None:
                 content = str(msg.get("model_visible_content") or "")
             if role == "user" and msg.get("image_refs"):
@@ -3531,6 +3572,7 @@ class ChatManager:
             out: Dict[str, Any] = {
                 "role": role,
                 "content": content,
+                "metadata": metadata,
             }
             if msg.get("tool_calls"):
                 out["tool_calls"] = msg["tool_calls"]
@@ -3613,14 +3655,16 @@ class ChatManager:
                 if str(message.get("audience") or "") not in {"both", "model"}:
                     continue
                 if role == Role.USER.value:
-                    append_message(message)
+                    input_source = "user_input" if node_id == conversation.current_node_id else "history"
+                    append_message(message, input_source)
                     import_files = message.get("import_files") or []
                     if import_files:
                         append_message(
                             self._format_import_file_context_message(
                                 conversation.metadata["id"],
                                 import_files,
-                            )
+                            ),
+                            input_source,
                         )
                 elif role == Role.ASSISTANT.value:
                     assistant = Message(dict(message))
@@ -4142,69 +4186,11 @@ class ChatManager:
             conversation.metadata["total_tokens"][provider] = 0
         conversation.metadata["total_tokens"][provider] += tokens
 
-    def _node_usage_snapshot(
-        self,
-        *,
-        turn_usage,
-        branch_usage,
-        active_context_usage=None,
-    ) -> Dict[str, Any]:
-        """分离本轮调用、分支累计成本和当前有效上下文。"""
-        return {
-            "turn_usage": turn_usage or estimated_usage(0),
-            "branch_usage": branch_usage or estimated_usage(0),
-            "active_context_usage": active_context_usage or turn_usage or estimated_usage(0),
-        }
-
     def _effective_context_window(self, model_limit: Optional[int]) -> Optional[int]:
         configured_limit = cfg.data.get("context_window")
         if configured_limit is None:
             return model_limit
         return min(configured_limit, model_limit) if model_limit else configured_limit
-
-    def _branch_usage_for_node(self, conversation: Conversation, node_id: str):
-        usage = None
-        for node in conversation.get_node_chain(node_id):
-            usage = add_usage(
-                usage,
-                turn_usage_for_node(self.chat_repository,conversation.metadata["id"], str(node.get("id") or "")),
-            )
-        return usage or estimated_usage(0)
-
-    def _update_branch_usage_for_node(
-        self,
-        conversation: Conversation,
-        node_id: str,
-    ):
-        node = conversation.nodes.get(node_id)
-        if not node:
-            return
-        turn_usage = turn_usage_for_node(self.chat_repository,conversation.metadata["id"], node_id) or estimated_usage(0)
-        branch_usage = self._branch_usage_for_node(conversation, node_id)
-        # 本轮未产生真实用量（如连接超时）但分支已有累计时，继承最近祖先节点的有效上下文，避免用量显示归零
-        active_context_usage = None
-        if not usage_total(turn_usage) and usage_total(branch_usage):
-            for ancestor in reversed(conversation.get_node_chain(node_id)[:-1]):
-                inherited = (ancestor.get("usage") or {}).get("active_context_usage")
-                if usage_total(inherited):
-                    active_context_usage = inherited
-                    break
-        if active_context_usage is None and not usage_total(turn_usage):
-            # 兜底：provider 未返回真实用量（错误/重试/新对话）时，基于当前 prompt 估算，避免显示归零
-            probe = Conversation.from_dict(conversation.to_dict())
-            probe.switch_to_node(node_id)
-            active_context_usage = estimated_usage(
-                self._rough_token_count_for_messages(
-                    self._prepare_messages_for_api_with_conversation(probe)
-                )
-            )
-        node["branch_usage_info"] = branch_usage
-        node["total_tokens"] = usage_total(branch_usage)
-        node["usage"] = self._node_usage_snapshot(
-            turn_usage=turn_usage,
-            branch_usage=branch_usage,
-            active_context_usage=active_context_usage,
-        )
 
     def get_conversation_history(self) -> List[Message]:
         """获取当前分支 canonical 历史，供旧调试入口使用。"""

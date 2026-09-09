@@ -217,6 +217,11 @@ def test_model_context_starts_at_latest_compact_summary():
     assert "old question" not in contents
     assert "old answer" not in contents
     assert "Conversation compacted" not in contents
+    sources = manager._input_token_breakdown(messages)
+    assert sources["history"] > 0
+    assert sources["user_input"] == manager._rough_token_count_for_messages([messages[-1]])
+    assert sources["system_prompt"] == sources["dynamic_prompt"] == 0
+    assert sum(sources.values()) == manager._rough_token_count_for_messages(messages)
 
 
 def test_manual_compact_saves_boundary_summary_and_moves_current_node():
@@ -291,6 +296,9 @@ def test_compact_restores_recent_import_file_context_after_summary():
         assert "notes.txt" in contents[restored_index]
         assert "important file facts" in contents[restored_index]
         assert "stale inline copy" not in contents[restored_index]
+        sources = manager._input_token_breakdown(messages)
+        assert sources["history"] == manager._rough_token_count_for_messages(messages)
+        assert sources["user_input"] == sources["system_prompt"] == sources["dynamic_prompt"] == 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -316,6 +324,9 @@ def test_import_file_references_are_injected_as_model_context_without_mutating_u
         assert messages[-1]["role"] == "system"
         assert "User attached file `notes with space.txt`" in messages[-1]["content"]
         assert "important file facts" in messages[-1]["content"]
+        sources = manager._input_token_breakdown(messages)
+        assert sources["user_input"] == manager._rough_token_count_for_messages(messages)
+        assert sources["history"] == sources["system_prompt"] == sources["dynamic_prompt"] == 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

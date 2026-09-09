@@ -5,7 +5,6 @@ import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config.types import Message, Role
-from ..model.usage import add_usage, estimated_usage
 from ..persistence.blob_store import BlobStore
 from ..runs.projector import is_prune_summary_run, load_node_run_records, resolve_text
 
@@ -38,17 +37,6 @@ def has_blocking_plan_participation_result(messages: List[Dict[str, Any]]) -> bo
         }:
             return True
     return False
-
-
-def usage_from_message(msg: Optional[Message]) -> Optional[Any]:
-    if not msg:
-        return None
-    generation_info = msg.get("generation_info") or {}
-    usage_info = generation_info.get("usage_info")
-    if usage_info:
-        return usage_info
-    tokens = generation_info.get("tokens_used")
-    return estimated_usage(tokens) if tokens else None
 
 
 def _node_records(chat_repository: Any, conversation_id: str, node_ids: List[str]):
@@ -333,13 +321,3 @@ def tool_context_by_node(
             chat_repository, conversation_id, node_ids
         ).items()
     }
-
-
-def turn_usage_for_node(chat_repository: Any, conversation_id: str, node_id: str):
-    usage = None
-    for message in messages_by_node(
-        chat_repository, conversation_id, [node_id]
-    ).get(node_id, []):
-        if message.get("role") == Role.ASSISTANT:
-            usage = add_usage(usage, usage_from_message(message))
-    return usage

@@ -63,6 +63,7 @@ class RunTimelineReducer:
         self.answer = ""
         self.error_message = ""
         self.usage_info: dict[str, Any] | None = None
+        self.generation_rate: dict[str, float] | None = None
         self.command_output = {"stdout": "", "stderr": ""}
         self.workflow_phases: list[dict[str, Any]] = []
         self.workflow_logs: list[dict[str, Any]] = []
@@ -96,6 +97,9 @@ class RunTimelineReducer:
         elif event_type == "message_committed":
             self._apply_message(payload)
         elif event_type == "usage_updated":
+            rate = payload.pop("generation_rate", None)
+            if rate is not None:
+                self.generation_rate = dict(rate)
             self.usage_info = dict(payload)
         elif event_type == "reasoning_delta":
             self._append_text("reasoning", str(payload["text"]))
@@ -159,6 +163,7 @@ class RunTimelineReducer:
             "answer": self.answer,
             "error_message": self.error_message or None,
             "usage_info": deepcopy(self.usage_info),
+            "generation_rate": deepcopy(self.generation_rate),
             "command_output": dict(self.command_output),
             "workflow_phases": deepcopy(self.workflow_phases),
             "workflow_logs": deepcopy(self.workflow_logs),
@@ -205,6 +210,7 @@ class RunTimelineReducer:
         reducer.answer = str(state.get("answer") or "")
         reducer.error_message = str(state.get("error_message") or "")
         reducer.usage_info = deepcopy(state.get("usage_info"))
+        reducer.generation_rate = deepcopy(state.get("generation_rate"))
         reducer.command_output = deepcopy(state.get("command_output") or {"stdout": "", "stderr": ""})
         reducer.workflow_phases = deepcopy(state.get("workflow_phases") or [])
         reducer.workflow_logs = deepcopy(state.get("workflow_logs") or [])

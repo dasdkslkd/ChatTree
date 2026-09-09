@@ -11,6 +11,14 @@ export interface GenerationInfo {
 
 export type TaskContextMode = 'attached' | 'detached';
 
+export interface InputTokenBreakdown {
+  history: number;
+  user_input: number;
+  system_prompt: number;
+  dynamic_prompt: number;
+  tool_schema: number;
+}
+
 export interface UsageInfo {
   input_tokens?: number;
   output_tokens?: number;
@@ -19,8 +27,16 @@ export interface UsageInfo {
   reasoning_tokens?: number;
   cache_creation_input_tokens?: number;
   cache_read_input_tokens?: number;
+  input_breakdown?: InputTokenBreakdown;
   source?: string;
   raw?: Record<string, unknown>;
+}
+
+export interface GenerationRate {
+  instant: number;
+  low: number;
+  peak: number;
+  avg: number;
 }
 
 export interface NodeUsage {
