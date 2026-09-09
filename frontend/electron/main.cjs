@@ -513,6 +513,10 @@ async function createShellWindow() {
   shellWindow.webContents.on("before-input-event", (event, input) =>
     handleShortcut(event, input, shellWindow.webContents),
   );
+  // 窗口重新激活时将焦点交回当前页面，保留页内输入控件及选区。
+  shellWindow.on("focus", () => {
+    tabs[activeTabId]?.view?.webContents.focus();
+  });
   shellWindow.on("resize", layoutActiveTab);
   shellWindow.on("closed", () => {
     shellWindow = null;

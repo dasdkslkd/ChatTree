@@ -1,6 +1,9 @@
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../electron/main.cjs'), 'utf8');
 const preloadSource = fs.readFileSync(path.join(__dirname, '../electron/preload.cjs'), 'utf8');
@@ -189,3 +192,44 @@ assert.match(
   /before-input-event", \(event, input\) =>\s*handleShortcut\(event, input, (view|shellWindow)\.webContents\)/,
   'Shortcut listeners should pass the owning web contents explicitly (before-input-event has no event.sender)',
 );
+
+test('窗口重新激活时聚焦当前页面，导航页和连接中页面保持壳层焦点', async () => {
+  const focused = [];
+  const shellWindow = new EventEmitter();
+  shellWindow.webContents = new EventEmitter();
+  shellWindow.loadFile = async () => {};
+  const context = {
+    BrowserWindow: function () { return shellWindow; },
+    path,
+    __dirname: path.join(__dirname, '../electron'),
+    shellWindow: null,
+    tabs: {
+      local: { view: { webContents: { focus: () => focused.push('local') } } },
+      remote: { view: { webContents: { focus: () => focused.push('remote') } } },
+      connecting: { view: null },
+    },
+    activeTabId: 'local',
+    handleShortcut() {},
+    layoutActiveTab() {},
+  };
+  vm.runInNewContext(source.slice(
+    source.indexOf('async function createShellWindow()'),
+    source.indexOf('// ── 外观主题持久化'),
+  ), context);
+  await context.createShellWindow();
+
+  shellWindow.emit('focus');
+  assert.deepEqual(focused, ['local']);
+
+  context.activeTabId = 'remote';
+  shellWindow.emit('focus');
+  assert.deepEqual(focused, ['local', 'remote']);
+
+  context.activeTabId = null;
+  shellWindow.emit('focus');
+  assert.deepEqual(focused, ['local', 'remote']);
+
+  context.activeTabId = 'connecting';
+  shellWindow.emit('focus');
+  assert.deepEqual(focused, ['local', 'remote']);
+});
