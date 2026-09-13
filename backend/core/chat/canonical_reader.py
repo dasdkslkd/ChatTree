@@ -79,6 +79,7 @@ def messages_by_node(
                     "timestamp": float(record["created_at"]),
                     "node_id": node_id,
                     "run_id": run_id,
+                    "record_index": int(record["record_index"]),
                     "audience": audience,
                 })
                 if audience in {"model", "internal"}:
@@ -170,7 +171,7 @@ def compact_metadata_by_node(
     for node_id, messages in messages_by_node(
         chat_repository, conversation_id, node_ids
     ).items():
-        for message in messages:
+        for message in reversed(messages):
             if message.get("subtype") != "compact_boundary":
                 continue
             compact[node_id] = {
@@ -183,6 +184,7 @@ def compact_metadata_by_node(
                     "timestamp",
                     "node_id",
                     "run_id",
+                    "record_index",
                     "audience",
                     "subtype",
                     "is_hidden_from_transcript",
@@ -255,7 +257,7 @@ def tool_history_by_node(
     for node_id, runs in records_by_node.items():
         pairs: List[Tuple[Message, Message]] = []
         for run_id, records in runs:
-            calls: dict[int, tuple[str, dict[str, Any], float]] = {}
+            calls: dict[int, tuple[str, dict[str, Any], float, int]] = {}
             results: dict[int, dict[str, Any]] = {}
             for record in records:
                 if record.get("record_type") == "message_committed":
@@ -264,10 +266,11 @@ def tool_history_by_node(
                             str(record["message_id"]),
                             call,
                             float(record["created_at"]),
+                            int(record["record_index"]),
                         )
                 elif record.get("record_type") == "tool_result_committed":
                     results[int(record["ref"])] = record
-            for ref, (assistant_id, call, created_at) in calls.items():
+            for ref, (assistant_id, call, created_at, record_index) in calls.items():
                 result = results.get(ref)
                 if result is None:
                     continue
@@ -278,6 +281,7 @@ def tool_history_by_node(
                     Message({
                         "id": assistant_id,
                         "assistant_message_id": assistant_id,
+                        "record_index": record_index,
                         "run_id": run_id,
                         "node_id": node_id,
                         "role": Role.ASSISTANT,

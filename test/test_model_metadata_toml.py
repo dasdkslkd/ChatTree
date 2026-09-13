@@ -144,6 +144,17 @@ def test_aggregate_reasoning_aliases_preserve_chat_reasoning():
     assert k3["thinking"] is None
 
 
+@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-ai/DeepSeek-V4.1-Flash"])
+def test_deepseek_flash_resolves_current_capabilities(model):
+    meta = resolve_metadata(resolve_route("ustc", model))
+    assert meta["protocol"] == "openai_chat_completions"
+    assert meta["context_length"] == 1_000_000
+    assert meta["supports_vision"] is True
+    assert meta["reasoning_effort"] == {"levels": ["low", "high", "max"], "default": "high"}
+    assert meta["thinking"] == {"toggleable": True, "default_enabled": True}
+    assert meta["reasoning_profile"]["history_policy"] == "all_assistant_messages"
+
+
 def test_unknown_model_falls_back_to_plain_chat_completions():
     route = resolve_route("gateway", "unlisted-model")
     meta = resolve_metadata(route)

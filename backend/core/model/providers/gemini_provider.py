@@ -11,7 +11,7 @@ from typing import List, Dict, Any, Optional, AsyncIterator, Tuple
 from ..base import BaseProvider, logger
 from ..usage import estimated_usage, usage_from_gemini, usage_total
 from ...config.types import Message, ModelRoute, StreamChunk, StreamStatus, StreamController
-from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry
+from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry, report_provider_status
 from .sse import StreamStopped, iter_sse_lines
 from .multimodal import to_gemini_parts
 
@@ -59,7 +59,7 @@ class GeminiProvider(BaseProvider):
             url += "?" + urllib.parse.urlencode(query)
         return url
 
-    def _request_json(self, path: str, body: Dict[str, Any], timeout: int = 120) -> Dict[str, Any]:
+    def _request_json(self, path: str, body: Dict[str, Any], timeout: int = 1200) -> Dict[str, Any]:
         req = urllib.request.Request(
             self._url(path),
             data=json.dumps(self._clean_payload(body)).encode("utf-8"),
@@ -296,6 +296,7 @@ class GeminiProvider(BaseProvider):
         usage_info = usage_from_gemini(result.get("usageMetadata"))
         return self._extract_text(result), usage_total(usage_info, 0)
 
+    @report_provider_status
     async def generate_response_stream(
         self,
         model: str,
@@ -460,12 +461,11 @@ class GeminiProvider(BaseProvider):
                     ):
                         raise
                     retry_failures += 1
-                    delay = await sleep_before_retry(retry_failures, stream_policy, decision)
-                    logger.warning(
-                        f"Gemini stream failed before output; retrying "
-                        f"{retry_failures}/{stream_policy.max_retries(stream=True)} "
-                        f"in {delay:.2f}s: {exc}"
-                    )
+                    async for retry_chunk in sleep_before_retry(
+                        retry_failures, stream_policy, decision,
+                        label=f"{self.route['provider_id']} {model}",
+                    ):
+                        yield retry_chunk
 
             if usage_info is None:
                 usage_info = estimated_usage(total_tokens)
@@ -565,6 +565,7 @@ class GeminiProvider(BaseProvider):
             )
         except Exception as e:
             logger.error(f"Gemini stream error: {e}")
+            decision = classify_retry_error(e)
             yield StreamChunk(
                 status=StreamStatus.ERROR,
                 content=None,
@@ -573,7 +574,10 @@ class GeminiProvider(BaseProvider):
                 error=str(e) or e.__class__.__name__,
                 tokens_used=total_tokens,
                 usage_info=usage_info,
-                metadata={"retryable": classify_retry_error(e).retryable},
+                metadata={
+                    "retryable": decision.retryable,
+                    "error_code": decision.code,
+                },
             )
 
     async def _iter_sse_events(

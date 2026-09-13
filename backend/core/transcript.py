@@ -301,6 +301,7 @@ class TranscriptAssembler:
                         "args_inline": arguments,
                         "args_preview": arguments[:4096],
                         "call_index": int(call["ref"]),
+                        "record_index": int(record["record_index"]),
                         "created_at": record["created_at"],
                         "status": "running",
                     }
@@ -493,8 +494,7 @@ class TranscriptAssembler:
     ) -> list[dict[str, Any]]:
         node_id = str(node["id"] if isinstance(node, dict) else node["id"])
         tool_calls = [call for call in tool_calls if not is_housekeeping_tool(str(call.get("name") or ""))]
-        compact = self._compact_item(conversation_id, node, messages)
-        items: list[dict[str, Any]] = [compact] if compact else []
+        items: list[dict[str, Any]] = []
         items.extend(
             self._user_item(conversation_id, node, message)
             for message in messages
@@ -522,12 +522,13 @@ class TranscriptAssembler:
         stream_run_id = str((stream or {}).get("run_id") or "") or None
         latest_run = (node_own_runs or runs)[-1] if runs else {}
         latest_run_metadata = latest_run.get("metadata") if isinstance(latest_run.get("metadata"), dict) else {}
+        provider_status = (stream if stream is not None else latest_run_metadata).get("provider_status")
+        provider_waiting = raw_status == "running" and provider_status is not None and provider_status["phase"] in {"waiting", "retry_wait"}
         generating_prune = raw_status == "running" and (
             latest_run_metadata.get("slash_command") or {}
         ).get("name") == "prune-summary"
         error_message = str(
-            (stream or {}).get("error_message")
-            or latest_run_metadata.get("error")
+            (stream.get("error_message") if stream is not None else latest_run_metadata.get("error"))
             or ""
         ).strip() or None
         process_run_id: str | None = None
@@ -597,7 +598,17 @@ class TranscriptAssembler:
             if isinstance(message.get("metadata"), dict)
             and (message.get("metadata") or {}).get("order") is not None
         }
+        messages_by_id = {message["id"]: message for message in messages}
         for message in messages:
+            if message.get("subtype") == "compact_summary":
+                metadata = message["metadata"]
+                if use_live_stream and str(metadata.get("run_id") or "") == stream_run_id:
+                    continue
+                boundary = messages_by_id[metadata["boundary_message_id"]]
+                timeline.append((
+                    self._message_sort_key(message, run_time_by_id), "compact",
+                    self._compact_item(conversation_id, node, boundary, message),
+                ))
             if (
                 message.get("role") == "assistant"
                 and str(message.get("subtype") or "") in PROCESS_MESSAGE_BLOCKS
@@ -631,6 +642,8 @@ class TranscriptAssembler:
                     timeline.append(((float("inf"), float(index), 0.0, 0), "stream_block", dict(entry["block"])))
                 elif entry.get("type") == "tool_call" and isinstance(entry.get("call"), dict):
                     timeline.append(((float("inf"), float(index), 1.0, 0), "tool_call", dict(entry["call"])))
+                elif entry.get("type") == "compact":
+                    timeline.append(((float("inf"), float(index), 0.0, 0), "compact", dict(entry)))
         timeline.sort(key=lambda entry: entry[0])
         for _, kind, payload in timeline:
             if kind == "process_message":
@@ -644,6 +657,9 @@ class TranscriptAssembler:
                 }, str(metadata.get("run_id") or "") or None)
             elif kind == "stream_block":
                 append_process_block(payload, stream_run_id)
+            elif kind == "compact":
+                append_process_item()
+                items.append(payload)
             else:
                 call = payload
                 append_tool_call(call)
@@ -651,13 +667,11 @@ class TranscriptAssembler:
         for notification in task_notifications:
             items.append(self._task_notification_item(conversation_id, notification))
         live_assistant_message_id = str((stream or {}).get("assistant_message_id") or "")
+        visible_answers = [message for message in messages if self._is_visible_assistant_answer(message)]
+        answer_items = [self._assistant_answer_item(conversation_id, message, run_by_id) for message in visible_answers]
         has_canonical_answer = any(
-            self._is_visible_assistant_answer(message)
-            and (
-                not live_assistant_message_id
-                or str(message.get("id") or "") == live_assistant_message_id
-            )
-            for message in messages
+            not live_assistant_message_id or str(message.get("id") or "") == live_assistant_message_id
+            for message in visible_answers
         )
         if (
             stream
@@ -666,7 +680,7 @@ class TranscriptAssembler:
             and str(stream.get("answer") or "").strip()
             and not has_canonical_answer
         ):
-            items.append({
+            answer_items.append({
                 "type": "assistant_answer",
                 "id": f"message:{live_assistant_message_id}",
                 "conversation_id": conversation_id,
@@ -676,22 +690,15 @@ class TranscriptAssembler:
                 "status": self._assistant_answer_status(raw_status),
                 "created_at": None,
             })
-        visible_answers = [
-            message
-            for message in messages
-            if self._is_visible_assistant_answer(message)
-        ]
-        continued_content = "".join(
-            str(message.get("content") or "")
-            for message in messages
-            if message.get("role") == "assistant"
-            and message.get("subtype") == "assistant_continuation"
-        )
-        for message in visible_answers:
-            item = self._assistant_answer_item(conversation_id, message, run_by_id)
-            if message is visible_answers[-1] and continued_content:
-                item["content"] = continued_content + str(item.get("content") or "")
-            items.append(item)
+        if answer_items:
+            # 同节点续写共用一个可见回答；保留末次生成的标识和段尾信息。
+            item = {**answer_items[-1], "content": "".join(answer["content"] for answer in answer_items)}
+            message_order = {message["id"]: index for index, message in enumerate(messages)}
+            answer_order = message_order.get(item["message_id"], len(messages))
+            insert_at = next((index for index, entry in enumerate(items)
+                              if entry["type"] == "compact"
+                              and message_order[entry["summary_message_id"]] > answer_order), len(items))
+            items.insert(insert_at, item)
         summaries = [message for message in messages if message.get("subtype") == "prune_summary"]
         live_summary = (stream or {}).get("prune_summary")
         if raw_status == "complete" and live_summary and not any(
@@ -707,7 +714,7 @@ class TranscriptAssembler:
             len(run_order),
         ))
         stream_usage = (stream or {}).get("usage_info")
-        if generating_prune or raw_status in {"stopping", "stopped", "error"} or (
+        if provider_waiting or generating_prune or raw_status in {"stopping", "stopped", "error"} or (
             stream and stream_usage and raw_status == "running"
         ):
             items.append(self._run_status_item(
@@ -718,6 +725,7 @@ class TranscriptAssembler:
                 error_message or ("正在生成剪枝摘要" if generating_prune else None),
                 stream_usage,
                 (stream or {}).get("generation_rate"),
+                provider_status if provider_waiting or raw_status == "error" else None,
             ))
         return items
 
@@ -782,7 +790,7 @@ class TranscriptAssembler:
                     "generation_info": item.get("generation_info") or {},
                     "import_files": item.get("import_files") or [],
                     "image_refs": item.get("image_refs") or [],
-                    "order": item.get("model_round_index"),
+                    "order": item["record_index"],
                 }
                 metadata.update({
                     key: value
@@ -846,6 +854,7 @@ class TranscriptAssembler:
                     "args_inline": arguments,
                     "args_preview": arguments[:4096],
                     "call_index": call_index,
+                    "record_index": call_message["record_index"],
                     "created_at": call_message.get("timestamp"),
                     "status": "complete",
                 })
@@ -1037,6 +1046,7 @@ class TranscriptAssembler:
         message: str | None,
         usage: dict[str, Any] | None = None,
         generation_rate: dict[str, float] | None = None,
+        provider_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         item = {
             "type": "run_status",
@@ -1052,6 +1062,8 @@ class TranscriptAssembler:
             item["usage"] = usage
         if generation_rate is not None:
             item["generation_rate"] = generation_rate
+        if provider_status is not None:
+            item["provider_status"] = provider_status
         return item
 
     def _plan_question_item(
@@ -1152,29 +1164,21 @@ class TranscriptAssembler:
             "created_at": notification.get("created_at"),
         }
 
-    def _compact_item(self, conversation_id: str, node: Any, messages: list[dict[str, Any]]) -> dict[str, Any] | None:
-        boundary = next(
-            (message for message in messages if message.get("role") == "system" and message.get("subtype") == "compact_boundary"),
-            None,
-        )
-        if boundary is None:
-            return None
-        summary = next(
-            (message for message in messages if message.get("role") == "user" and message.get("subtype") == "compact_summary"),
-            None,
-        )
+    def _compact_item(
+        self, conversation_id: str, node: Any, boundary: dict[str, Any], summary: dict[str, Any],
+    ) -> dict[str, Any]:
         metadata = boundary.get("metadata") if isinstance(boundary.get("metadata"), dict) else {}
         return {
             "type": "compact",
-            "id": f"compact:{node['id']}",
+            "id": f"compact:{boundary['id']}",
             "conversation_id": conversation_id,
             "node_id": node["id"],
-            "summary_message_id": summary.get("id") if summary else None,
-            "content": (summary or boundary).get("content") or "",
+            "summary_message_id": summary["id"],
+            "content": summary.get("content") or "",
             "trigger": metadata.get("trigger") or "manual",
             "pre_tokens": metadata.get("pre_tokens"),
             "messages_to_keep": metadata.get("messages_to_keep"),
-            "created_at": node["created_at"],
+            "created_at": boundary["created_at"],
         }
 
     def _is_visible_assistant_answer(self, message: dict[str, Any]) -> bool:
@@ -1292,7 +1296,7 @@ class TranscriptAssembler:
         if run_id in ordered_process_run_ids:
             return (
                 run_time_by_id.get(run_id, 0.0) if run_id else 0.0,
-                self._order_number(call.get("call_index"), 0.0),
+                self._order_number(call["record_index"], 0.0),
                 1.0,
                 0,
             )

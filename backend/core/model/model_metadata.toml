@@ -48,6 +48,12 @@ history_policy = "tool_assistant_messages"
 strict = true
 controls = { thinking_style = "type", effort_field = "reasoning_effort" }
 
+[reasoning_profiles.deepseek_preserved_all]
+carrier = "chat_reasoning_content"
+history_policy = "all_assistant_messages"
+strict = true
+controls = { thinking_style = "type", effort_field = "reasoning_effort" }
+
 [reasoning_profiles.mimo_tool_reasoning]
 carrier = "chat_reasoning_content"
 history_policy = "tool_assistant_messages"
@@ -249,6 +255,17 @@ endpoint = "/chat/completions"
 reasoning_profile = "mimo_tool_reasoning"
 context_length = 262144
 supports_vision = false
+thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
+id = "deepseek-v4.1-flash"
+name_patterns = ["^deepseek-flash$", "^deepseek-v4\\.1-flash(?:-.+)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "deepseek_preserved_all"
+context_length = 1000000
+supports_vision = true
+reasoning_effort = { levels = ["low", "high", "max"], default = "high" }
 thinking = { toggleable = true, default_enabled = true }
 
 [[rules]]

@@ -258,6 +258,31 @@ def test_subagent_timeout_seconds_fails_run():
     asyncio.run(run())
 
 
+def test_subagent_records_provider_status_without_including_it_in_answer():
+    status = {"phase": "waiting", "started_at": 123.0, "retry_count": 2, "error_code": "503"}
+    provider = FakeProvider([[
+        {"status": "content", "event_type": "provider_status", "payload": status},
+        {"status": "content", "event_type": "provider_status", "payload": {**status, "phase": "active", "error_code": None}},
+        {"status": "content", "event_type": "content_delta", "text": "继续输出"},
+        {"status": "complete"},
+    ]])
+    executor, run_manager = make_executor(AgentDefinition(name="worker"), provider)
+
+    async def scenario():
+        run = await executor.start(conversation_id="conv", agent_name="worker", input_data="继续")
+        state, records = await wait_terminal(run_manager, "conv", run["run_id"])
+        assert state["status"] == "completed"
+        statuses = [record for record in records if record["record_type"] == "provider_status"]
+        assert [record["phase"] for record in statuses] == ["waiting", "active"]
+        assert statuses[0]["retry_count"] == 2
+        assert statuses[0]["error_code"] == "503"
+        snapshot = run_manager.timeline_snapshot(run["run_id"])["state"]
+        assert snapshot["answer"] == "继续输出"
+        assert snapshot["provider_status"] is None
+
+    asyncio.run(scenario())
+
+
 def test_subagent_max_turns_limits_model_rounds():
     agent = AgentDefinition(name="limited", max_turns=1, tools=["read"])
     provider = FakeProvider([

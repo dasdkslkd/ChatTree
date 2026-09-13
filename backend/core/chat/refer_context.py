@@ -264,7 +264,7 @@ def _node_packet(
         None,
     )
     compact_summary = next(
-        (message for message in node_messages if message.get("subtype") == "compact_summary"),
+        (message for message in reversed(node_messages) if message.get("subtype") == "compact_summary"),
         None,
     )
     user_lines, user_truncated = _message_section("User", user_message, REFER_MAX_CONTENT_CHARS)

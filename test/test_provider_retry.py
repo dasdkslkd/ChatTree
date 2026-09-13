@@ -5,7 +5,9 @@ import urllib.error
 import urllib.request
 from unittest.mock import MagicMock
 
-from backend.core.config.types import ModelRoute, StreamStatus
+import pytest
+
+from backend.core.config.types import ModelRoute, StreamController, StreamStatus
 from backend.core.model.providers.anthropic_provider import AnthropicHTTPError, AnthropicProvider
 from backend.core.model.providers.gemini_provider import GeminiHTTPError, GeminiProvider
 from backend.core.model.providers.openai_compatible import OpenAICompatibleProvider, ProviderHTTPError
@@ -250,12 +252,17 @@ def test_openai_stream_retries_before_any_output(monkeypatch):
     chunks = asyncio.run(run())
 
     assert len(calls) == 2
-    assert [chunk["status"] for chunk in chunks] == [
+    statuses = [chunk["payload"] for chunk in chunks if chunk.get("event_type") == "provider_status"]
+    assert [(item["phase"], item["retry_count"], item["error_code"]) for item in statuses] == [
+        ("retry_wait", 0, "503"), ("retrying", 1, "503"), ("active", 1, None),
+    ]
+    output = [chunk for chunk in chunks if chunk.get("event_type") != "provider_status"]
+    assert [chunk["status"] for chunk in output] == [
         StreamStatus.CONTENT,
         StreamStatus.COMPLETE,
     ]
-    assert chunks[0]["event_type"] == "content_delta"
-    assert chunks[0]["text"] == "ok"
+    assert output[0]["event_type"] == "content_delta"
+    assert output[0]["text"] == "ok"
 
 
 def test_openai_stream_does_not_retry_after_output(monkeypatch):
@@ -313,9 +320,83 @@ def test_openai_responses_stream_retries_before_any_output(monkeypatch):
     chunks = asyncio.run(run())
 
     assert len(calls) == 2
-    assert chunks[0]["event_type"] == "content_delta"
-    assert chunks[0]["text"] == "responses ok"
+    assert [chunk["payload"]["phase"] for chunk in chunks if chunk.get("event_type") == "provider_status"] == ["retry_wait", "retrying", "active"]
+    assert next(chunk["text"] for chunk in chunks if chunk.get("event_type") == "content_delta") == "responses ok"
     assert chunks[-1]["status"] == StreamStatus.COMPLETE
+
+
+@pytest.mark.parametrize("provider_class,protocol,output_event", [
+    (OpenAICompatibleProvider, "openai_chat_completions", {"choices": [{"delta": {"content": "续接内容"}, "finish_reason": "stop"}]}),
+    (OpenAICompatibleProvider, "openai_responses", {"type": "response.output_text.delta", "delta": "续接内容"}),
+    (AnthropicProvider, "anthropic_messages", {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "续接内容"}}),
+    (GeminiProvider, "gemini_generate_content", {"candidates": [{"content": {"parts": [{"text": "续接内容"}]}, "finishReason": "STOP"}]}),
+])
+def test_provider_reports_silence_retry_and_resume(monkeypatch, provider_class, protocol, output_event):
+    provider = provider_class(_retry_config(), _route(protocol))
+
+    async def scenario():
+        release_first = asyncio.Event()
+        release_retry = asyncio.Event()
+        calls = 0
+
+        async def upstream(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await release_first.wait()
+                raise ProviderHTTPError(503, "供应商繁忙")
+            await release_retry.wait()
+            yield output_event
+
+        monkeypatch.setattr(provider, "_iter_sse_events", upstream)
+        controller = StreamController("node", "conversation")
+        controller.retry_count = 2
+        stream = provider.generate_response_stream("demo", [{"role": "user", "content": "继续"}], controller)
+        try:
+            waiting = (await asyncio.wait_for(anext(stream), 2))["payload"]
+            assert waiting["phase"] == "waiting"
+            assert waiting["retry_count"] == 2
+            assert waiting["error_code"] is None
+            release_first.set()
+            failed = (await anext(stream))["payload"]
+            assert failed == {**waiting, "phase": "retry_wait", "error_code": "503"}
+            retrying = (await anext(stream))["payload"]
+            assert retrying["phase"] == "retrying"
+            assert retrying["retry_count"] == 3
+            assert retrying["started_at"] > waiting["started_at"]
+            waiting_again = (await asyncio.wait_for(anext(stream), 2))["payload"]
+            assert waiting_again == {**retrying, "phase": "waiting"}
+            release_retry.set()
+            resumed = await anext(stream)
+            assert resumed["payload"]["phase"] == "active"
+            chunks = [chunk async for chunk in stream]
+            assert "".join(chunk.get("text", "") for chunk in chunks) == "续接内容"
+            assert chunks[-1]["status"] == StreamStatus.COMPLETE
+            assert controller.retry_count == 3
+        finally:
+            await stream.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure,code", [(TimeoutError("等待超时"), "TIMEOUT"), (ProviderHTTPError(503, "繁忙"), "503")])
+def test_exhausted_provider_retry_keeps_error_code_and_count(monkeypatch, failure, code):
+    provider = OpenAICompatibleProvider(_retry_config(), _route("openai_chat_completions"))
+
+    async def upstream(*_args, **_kwargs):
+        raise failure
+        yield
+
+    monkeypatch.setattr(provider, "_iter_sse_events", upstream)
+
+    async def scenario():
+        return [chunk async for chunk in provider.generate_response_stream("demo", [{"role": "user", "content": "继续"}])]
+
+    chunks = asyncio.run(scenario())
+    assert chunks[-1]["status"] == StreamStatus.ERROR
+    assert chunks[-2]["payload"]["phase"] == "error"
+    assert chunks[-2]["payload"]["error_code"] == code
+    assert chunks[-2]["payload"]["retry_count"] == 1
 
 
 def test_gemini_non_stream_uses_shared_retry_policy(monkeypatch):
@@ -363,3 +444,27 @@ def test_anthropic_non_stream_uses_shared_retry_policy(monkeypatch):
     assert content == "anthropic ok"
     assert tokens == 3
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("provider_class,protocol,payload", [
+    (OpenAICompatibleProvider, "openai_chat_completions", {"choices": [{"message": {"content": "summary"}}]}),
+    (OpenAICompatibleProvider, "openai_responses", {"output": [{"type": "message", "content": [{"type": "output_text", "text": "summary"}]}]}),
+    (AnthropicProvider, "anthropic_messages", {"content": [{"type": "text", "text": "summary"}]}),
+    (GeminiProvider, "gemini_generate_content", {"candidates": [{"content": {"parts": [{"text": "summary"}]}}]}),
+])
+def test_sync_summary_waits_1200_seconds(monkeypatch, provider_class, protocol, payload):
+    provider = provider_class(
+        {**_retry_config(), "base_url": "https://example.test/v1"}, _route(protocol)
+    )
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = json.dumps(payload).encode("utf-8")
+    request = MagicMock(return_value=response)
+    monkeypatch.setattr(urllib.request, "urlopen", request)
+
+    content, _ = provider.generate_response("model", [{"role": "user", "content": "summarize"}])
+
+    assert content == "summary"
+    assert request.call_count == 1
+    assert request.call_args.kwargs["timeout"] == 1200
+    assert "timeout" not in json.loads(request.call_args.args[0].data)

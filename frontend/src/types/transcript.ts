@@ -141,6 +141,12 @@ export interface RunStatusItem extends TranscriptItemBase {
   message?: string | null;
   usage?: UsageInfo;
   generation_rate?: GenerationRate;
+  provider_status?: {
+    phase: 'waiting' | 'retry_wait' | 'retrying' | 'active' | 'error';
+    started_at: number;
+    retry_count: number;
+    error_code: string | null;
+  };
 }
 
 export interface PruneSummaryItem extends TranscriptItemBase {

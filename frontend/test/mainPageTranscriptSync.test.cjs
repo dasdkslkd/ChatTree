@@ -42,6 +42,7 @@ function harness(run, tip = 'node-old') {
   const ended = new Promise((resolve) => { endStart = resolve; });
   const requests = [];
   const snapshots = [];
+  const renders = [];
   const store = {
     currentConversation: { id: 'conv-1' }, currentNodeId: tip, treeData: null,
     setCurrentNodeIdLocal(nodeId) { this.currentNodeId = nodeId; },
@@ -67,7 +68,7 @@ function harness(run, tip = 'node-old') {
     currentConversationIdRef: { current: 'conv-1' },
     transcriptStateRef, shouldPatchRunIntoMainConversation, isPruneSummaryRun, getBranchNodeIds, applyTranscriptPatch,
     shouldRenderRunDraft: () => false,
-    setTranscriptItems(items) { transcriptStateRef.current.items = items; },
+    setTranscriptItems(items) { renders.push(items); },
     requestAnimationFrame(callback) { frame = callback; return 1; },
     cancelAnimationFrame() { frame = null; },
     async loadTranscriptSnapshot(conversationId, nodeId) {
@@ -84,15 +85,21 @@ function harness(run, tip = 'node-old') {
     async refreshTaskNotifications() {}, async sendNextQueuedMessage() {},
   };
   bindings.scheduleConversationSyncRef = { current: bindings.scheduleConversationSync };
-  loadHook('useEffect', 'streamManager.onTranscriptPatch(', bindings)();
+  const dispose = loadHook('useEffect', 'streamManager.onTranscriptPatch(', bindings)();
   loadHook('useEffect', "reason: 'stream-finished-task-state'", bindings)();
   const startStreaming = loadHook('useCallback', 'streamManager.startStream(', bindings);
   return {
-    store, requests, snapshots, transcriptStateRef,
+    store, requests, snapshots, renders, transcriptStateRef, dispose,
     acceptStart, endStart,
     start: (request) => startStreaming('conv-1', request, request.content, undefined, tip),
     patch: (patch) => patchListener(patch, run),
-    flush: async () => { await new Promise(setImmediate); frame?.(); await new Promise(setImmediate); },
+    flush: async () => {
+      await new Promise(setImmediate);
+      const callback = frame;
+      frame = null;
+      callback?.();
+      await new Promise(setImmediate);
+    },
     finish: (overrides = {}) => finishListener({
       conversationId: 'conv-1', runId: run.runId, drained: true,
       nodeId: run.nodeId, targetNodeId: run.targetNodeId, controller: null, ...overrides,
@@ -108,6 +115,96 @@ function landedPatch(parentNodeId) {
     } }],
   };
 }
+
+test('动画帧暂停时持续归并上万条补丁，恢复后只绘制最新状态', async () => {
+  const app = harness({ runId: 'chat', kind: 'chat', targetNodeId: 'leaf' }, 'leaf');
+  for (let revision = 1; revision <= 10_000; revision += 1) {
+    app.patch({
+      type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'leaf', revision,
+      operations: [{ op: 'upsert', index: 0, item: {
+        id: 'answer', type: 'assistant_answer', node_id: 'leaf', content: `回复 ${revision}`,
+      } }],
+    });
+  }
+  assert.equal(app.transcriptStateRef.current.revision, 10_000);
+  assert.equal(app.transcriptStateRef.current.items.length, 1);
+  assert.equal(app.transcriptStateRef.current.items[0].content, '回复 10000');
+  assert.deepEqual(app.renders, []);
+  assert.deepEqual(app.requests, []);
+
+  await app.flush();
+  assert.equal(app.renders.length, 1);
+  assert.equal(app.renders[0], app.transcriptStateRef.current.items);
+  await app.flush();
+  assert.equal(app.renders.length, 1);
+});
+
+test('暂停绘制期间按序保留不同项更新，重复补丁不影响状态', async () => {
+  const app = harness({ runId: 'chat', kind: 'chat', targetNodeId: 'leaf' }, 'leaf');
+  const first = {
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'leaf', revision: 1,
+    operations: [{ op: 'upsert', index: 0, item: {
+      id: 'first', type: 'assistant_answer', node_id: 'leaf', content: '第一项',
+    } }],
+  };
+  app.patch(first);
+  app.patch({ ...first, revision: 2, operations: [{ op: 'upsert', index: 1, item: {
+    id: 'second', type: 'assistant_answer', node_id: 'leaf', content: '第二项',
+  } }] });
+  app.patch({ ...first, revision: 3, operations: [{ op: 'remove', id: 'first' }] });
+  app.patch(first);
+  assert.equal(app.transcriptStateRef.current.revision, 3);
+  assert.deepEqual(app.transcriptStateRef.current.items.map(item => item.id), ['second']);
+  assert.deepEqual(app.requests, []);
+  await app.flush();
+  assert.deepEqual(app.renders.map(items => items.map(item => item.id)), [['second']]);
+
+  app.patch({ ...first, revision: 4, operations: [{ op: 'remove', id: 'second' }] });
+  await app.flush();
+  assert.deepEqual(app.renders[1], []);
+  app.patch({ ...first, revision: 5 });
+  app.dispose();
+  await app.flush();
+  assert.equal(app.renders.length, 2, '卸载后取消尚未提交的绘制');
+});
+
+test('暂停绘制期间切换到新快照，恢复时不提交旧分支状态', async () => {
+  const app = harness({ runId: 'chat', kind: 'chat', targetNodeId: 'leaf' }, 'leaf');
+  app.patch({
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'leaf', revision: 1,
+    operations: [{ op: 'upsert', index: 0, item: {
+      id: 'old-answer', type: 'assistant_answer', node_id: 'leaf', content: '旧分支',
+    } }],
+  });
+  app.store.currentNodeId = 'other';
+  const snapshot = stateFromTranscriptSnapshot({
+    conversation_id: 'conv-1', node_id: 'other', revision: 20,
+    items: [{ id: 'new-answer', type: 'assistant_answer', node_id: 'other', content: '新分支' }],
+  });
+  app.transcriptStateRef.current = snapshot;
+  await app.flush();
+  assert.equal(app.transcriptStateRef.current, snapshot);
+  assert.deepEqual(app.renders, [snapshot.items]);
+  assert.deepEqual(app.requests, []);
+});
+
+test('动画帧暂停时修订号缺口立即校准，后续补丁继续归并', async () => {
+  const app = harness({ runId: 'chat', kind: 'chat', targetNodeId: 'leaf' }, 'leaf');
+  const patch = {
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'leaf', revision: 2,
+    operations: [{ op: 'upsert', index: 1, item: {
+      id: 'answer', type: 'assistant_answer', node_id: 'leaf', content: '恢复更新',
+    } }],
+  };
+  app.patch(patch);
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.requests[0].reason, 'transcript-patch-calibration');
+  assert.deepEqual(app.snapshots, ['leaf']);
+  app.patch(patch);
+  assert.equal(app.transcriptStateRef.current.revision, 2);
+  await app.flush();
+  assert.deepEqual(app.renders[0].map(item => item.id), ['compact', 'answer']);
+});
 
 test('压缩重挂后，仍跟随从当前节点发起的消息并读取完整祖先链', async () => {
   const app = harness({ runId: 'chat', kind: 'chat', anchorNodeId: 'node-old', targetNodeId: 'node-new' });

@@ -17,6 +17,7 @@ from backend.core.config.types import Message, Role, StreamChunk, StreamControll
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.api.routes import conversations as conversation_routes
+from backend.api.routes.run_control import stop_run_tree
 from model_route_support import fake_model_route
 from backend.core.persistence import SQLiteRunRepository
 from backend.core.runs import RunManager, RunStatus, canonical_usage_event
@@ -28,26 +29,6 @@ class CompactProvider:
         self.calls = []
         self.stream_calls = []
 
-    def generate_response(self, model, messages, max_tokens=None, temperature=None, tools=None, tool_choice=None, **kwargs):
-        self.calls.append(
-            {
-                "model": model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-                "tools": tools,
-                "tool_choice": tool_choice,
-            }
-        )
-        return (
-            "<analysis>draft notes</analysis>\n"
-            "<summary>\n"
-            "1. Primary Request and Intent:\n"
-            "   Continue the current task.\n"
-            "</summary>",
-            42,
-        )
-
     async def generate_response_stream(
         self,
         model,
@@ -55,7 +36,13 @@ class CompactProvider:
         stream_controller: StreamController = None,
         **kwargs,
     ):
-        self.stream_calls.append({"model": model, "messages": messages, **kwargs})
+        call = {"model": model, "messages": messages, **kwargs}
+        self.stream_calls.append(call)
+        compact = kwargs.get("max_tokens") == 20000
+        if compact:
+            self.calls.append(call)
+        text = "<summary>Current task: continue the current task.</summary>" if compact else "streamed answer"
+        total = 42 if compact else 9
         yield StreamChunk(
             status=StreamStatus.START,
             content=None,
@@ -68,7 +55,7 @@ class CompactProvider:
             status=StreamStatus.CONTENT,
             content=None,
             event_type="content_delta",
-            text="streamed answer",
+            text=text,
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,
@@ -81,13 +68,13 @@ class CompactProvider:
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,
-            tokens_used=9,
+            tokens_used=total,
             usage_info={
-                "input_tokens": 7,
+                "input_tokens": total - 2,
                 "output_tokens": 2,
-                "total_tokens": 9,
+                "total_tokens": total,
                 "source": "api",
-                "raw": {"total_tokens": 9},
+                "raw": {"total_tokens": total},
             },
         )
 
@@ -248,14 +235,14 @@ def test_manual_compact_saves_boundary_summary_and_moves_current_node():
         assert summary["role"] == Role.USER
         assert summary["audience"] == "both"
         assert summary["boundary_message_id"] == boundary["id"]
-        assert "Primary Request and Intent" in summary["content"]
+        assert "continue the current task" in summary["content"]
         assert "<analysis>" not in summary["content"]
 
         compact_call = manager.model_manager.provider.calls[-1]
         assert compact_call["tools"] is None
         assert compact_call["tool_choice"] is None
         assert compact_call["max_tokens"] == 20000
-        assert compact_call["temperature"] == 0
+        assert "temperature" not in compact_call
         assert compact_call["messages"][-1]["role"] == "user"
         assert "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools." in compact_call["messages"][-1]["content"]
     finally:
@@ -536,9 +523,371 @@ def test_compact_route_delegates_to_chat_manager():
     asyncio.run(run())
 
 
+def test_compact_wait_keeps_other_conversations_responsive(tmp_path):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class WaitingProvider(CompactProvider):
+        async def generate_response_stream(self, *args, **kwargs):
+            async for chunk in super().generate_response_stream(*args, **kwargs):
+                yield chunk
+                if kwargs.get("max_tokens") == 20000 and chunk.get("event_type") == "content_delta":
+                    entered.set()
+                    await release.wait()
+
+    manager = _manager(str(tmp_path))
+    manager.model_manager.provider = WaitingProvider()
+    conv = manager.create_conversation("waiting compact")
+    other = manager.create_conversation("other conversation")
+    for item in [conv, other]:
+        item.metadata.update(provider_id="fake", model_id="fake-model")
+        _add_turn(manager, item, "old question", "old answer")
+
+    async def run():
+        compact = asyncio.create_task(manager.compact_conversation(conv.metadata["id"]))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(_drain(stream_run(
+                manager, other.metadata["id"], "new question", parent_node_id=other.current_node_id,
+            )), 2)
+            assert not compact.done()
+            run = next(r for r in manager.run_manager.list_runs(conv.metadata["id"]) if r["kind"] == "direct_response")
+            events = manager.run_manager.read_events(run["run_id"])
+            assert any(event["event_type"] == "process_content_delta" for event in events)
+        finally:
+            release.set()
+        await compact
+        await manager.run_manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("stop_parent", [False, True])
+def test_compact_stop_closes_stream_without_committing_boundary(tmp_path, partial, stop_parent):
+    entered, closed = asyncio.Event(), asyncio.Event()
+
+    class WaitingProvider(CompactProvider):
+        async def generate_response_stream(self, *args, **kwargs):
+            try:
+                if partial:
+                    yield {"status": StreamStatus.CONTENT, "event_type": "content_delta", "text": "unfinished summary"}
+                entered.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    manager = _manager(str(tmp_path))
+    manager.model_manager.provider = WaitingProvider()
+    conv = manager.create_conversation("cancel compact")
+    conv.metadata.update(provider_id="fake", model_id="fake-model")
+    _add_turn(manager, conv, "original evidence", "original answer")
+
+    async def run():
+        parent = None
+        if stop_parent:
+            parent = await manager.run_manager.create_run(
+                conversation_id=conv.metadata["id"], kind="chat", target_node_id=conv.current_node_id,
+                metadata={"provider_id": "fake", "model_id": "fake-model", "permission_mode": "default", "task_context_mode": "attached"},
+            )
+        task = asyncio.create_task(manager.compact_conversation(
+            conv.metadata["id"], trigger="auto" if parent else "manual",
+            created_by_run_id=parent.run_id if parent else None,
+        ))
+        await asyncio.wait_for(entered.wait(), 2)
+        run = next(r for r in manager.run_manager.list_runs(conv.metadata["id"]) if r["kind"] == "direct_response")
+        assert run["cancellation_parent_run_id"] == (parent.run_id if parent else None)
+        await stop_run_tree(parent.run_id if parent else run["run_id"], run_manager=manager.run_manager, chat_manager=manager)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert closed.is_set()
+        assert not manager._active_controllers
+        records = manager.run_manager.read_records(run["run_id"])
+        assert records[-1]["status"] == "cancelled"
+        assert sum(r["record_type"] == "run_finished" for r in records) == 1
+        assert not any(r.get("subtype") in {"compact_boundary", "compact_summary"} for r in records)
+        assert manager.run_manager.repository.get_run(run["run_id"])["committed_at"] is not None
+        assert manager.run_manager.producer_registry.task_for(run["run_id"]) is None
+        context = manager._prepare_messages_for_api_with_conversation(manager.get_conversation(conv.metadata["id"]))
+        assert "original evidence" in [m["content"] for m in context]
+        if parent:
+            await manager.run_manager.finish_run(parent.run_id, RunStatus.CANCELLED)
+        await manager.run_manager.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", ["error", "length", "eof", "empty"])
+def test_incomplete_compact_never_becomes_model_context(tmp_path, ending):
+    class IncompleteProvider(CompactProvider):
+        async def generate_response_stream(self, *args, **kwargs):
+            if ending != "empty":
+                yield {"status": StreamStatus.CONTENT, "event_type": "content_delta", "text": "unfinished summary"}
+            if ending == "error":
+                yield {"status": StreamStatus.ERROR, "error": "provider failed"}
+            elif ending != "eof":
+                yield {"status": StreamStatus.COMPLETE, "metadata": {"finish_reason": "length" if ending == "length" else "stop"}}
+
+    manager = _manager(str(tmp_path))
+    manager.model_manager.provider = IncompleteProvider()
+    conv = manager.create_conversation("incomplete compact")
+    conv.metadata.update(provider_id="fake", model_id="fake-model")
+    _add_turn(manager, conv, "original evidence", "original answer")
+
+    async def run():
+        with pytest.raises(RuntimeError):
+            await manager.compact_conversation(conv.metadata["id"])
+        run = next(r for r in manager.run_manager.list_runs(conv.metadata["id"]) if r["kind"] == "direct_response")
+        records = manager.run_manager.read_records(run["run_id"])
+        assert records[-1]["status"] == "failed"
+        assert not any(r.get("subtype") in {"compact_boundary", "compact_summary"} for r in records)
+        assert manager.run_manager.repository.get_run(run["run_id"])["committed_at"] is not None
+        assert not manager._active_controllers
+        context = manager._prepare_messages_for_api_with_conversation(manager.get_conversation(conv.metadata["id"]))
+        assert "original evidence" in [m["content"] for m in context]
+        assert "unfinished summary" not in [m["content"] for m in context]
+        await manager.run_manager.close()
+
+    asyncio.run(run())
+
+
 def test_auto_compact_threshold_uses_90_percent_of_current_model_window():
     assert get_auto_compact_threshold(200000) == 180000
     assert get_auto_compact_threshold(32000) == 28800
+
+
+@pytest.mark.parametrize("last_usage", [9, 180_200])
+def test_agent_loop_compacts_multiple_times_in_same_node(tmp_path, monkeypatch, last_usage):
+    from copy import deepcopy
+    from backend.core.transcript import TranscriptAssembler
+    from backend.core.chat.canonical_reader import compact_metadata_by_node
+    from backend.core.chat.prune_summary import build_prune_packets
+    from test_stream_tool_approval import FakeStreamingToolManager, make_tool_call
+
+    manager = _manager(str(tmp_path))
+    manager.tool_manager = FakeStreamingToolManager()
+    monkeypatch.setitem(cfg.data, "context_window", 200_000)
+    conversation = manager.create_conversation("同一运行多次压缩")
+    cid = conversation.metadata["id"]
+    assembler = TranscriptAssembler(manager.chat_repository.persistence)
+
+    class Provider(CompactProvider):
+        requests = []
+        summaries = []
+        live_items = []
+
+        async def generate_response_stream(self, model, messages, stream_controller=None, **kwargs):
+            if kwargs.get("max_tokens") == 20000:
+                records = manager.run_manager.read_records(stream_controller.run_id)
+                calls = {call["ref"] for record in records for call in record.get("tool_calls", [])}
+                results = {record["ref"] for record in records if record["record_type"] == "tool_result_committed"}
+                assert calls == results  # 压缩只发生在所有工具结果提交之后。
+                self.summaries.append(deepcopy(messages))
+                text = f"<summary>摘要第{len(self.summaries)}次：继续原任务。</summary>"
+                yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text=text)
+                yield StreamChunk(status=StreamStatus.COMPLETE, tokens_used=42, metadata={"finish_reason": "stop"})
+                return
+            self.requests.append(deepcopy(messages))
+            index = len(self.requests)
+            if index > 1:
+                run = manager.run_manager.get_run(stream_controller.run_id)
+                self.live_items.append(assembler.run_snapshot(
+                    run, manager.run_manager.read_events(stream_controller.run_id),
+                )["items"])
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text=f"第{index}轮答复")
+            if index < 3:
+                call = make_tool_call("filesystem__read_file", {"path": f"{index}.txt"})
+                call["id"] = f"call-{index}"
+                yield StreamChunk(status=StreamStatus.CONTENT, event_type="tool_calls_committed", tool_calls=[call])
+            total = [180_000, 180_100, last_usage][index - 1]
+            yield StreamChunk(status=StreamStatus.COMPLETE, usage_info={
+                "input_tokens": total - 2, "output_tokens": 2, "total_tokens": total, "source": "api",
+            }, metadata={"finish_reason": "tool_calls" if index < 3 else "stop"})
+
+    provider = Provider()
+    manager.model_manager.provider = provider
+
+    async def scenario():
+        try:
+            chunks = [chunk async for chunk in stream_run(
+                manager, cid, "原始用户请求", model_id="fake-model", parent_node_id=conversation.root_node_id,
+            )]
+            assert not [chunk for chunk in chunks if chunk.get("error")]
+            run_id, node_id = chunks[-1]["run_id"], chunks[-1]["target_node_id"]
+            records = manager.run_manager.read_records(run_id)
+            boundaries = [record for record in records if record.get("subtype") == "compact_boundary"]
+            summaries = [record for record in records if record.get("subtype") == "compact_summary"]
+            count = 2 if last_usage == 9 else 3
+            assert len(boundaries) == len(summaries) == len(provider.summaries) == count
+            assert len(provider.requests) == 3
+            for index in range(1, 3):
+                contents = [message["content"] for message in provider.requests[index]]
+                assert any(f"摘要第{index}次" in content for content in contents)
+                assert "原始用户请求" not in contents
+                assert not any(message.get("tool_calls") or message.get("role") == "tool" for message in provider.requests[index])
+                compact_items = [item for item in provider.live_items[index - 1] if item["type"] == "compact"]
+                assert len(compact_items) == index
+            assert any(message.get("role") == "tool" for message in provider.summaries[0])
+            assert any(message.get("content") == "原始用户请求" for message in provider.summaries[0])
+            reloaded = manager.get_conversation(cid)
+            assert reloaded.current_node_id == node_id
+            assert len(reloaded.nodes) == 2
+            assert all(record["messages_to_keep"] == 0 for record in (b["data"] for b in boundaries))
+            assert [s["data"]["boundary_message_id"] for s in summaries] == [b["message_id"] for b in boundaries]
+            context = manager._prepare_messages_for_api_with_conversation(reloaded)
+            assert any(f"摘要第{count}次" in message["content"] for message in context)
+            assert not any("原始用户请求" in message["content"] or "摘要第1次" in message["content"] for message in context)
+            assert (context[-1]["content"] == "第3轮答复") == (last_usage == 9)
+            compact_metadata = compact_metadata_by_node(manager.chat_repository, cid, [node_id])
+            assert compact_metadata[node_id]["last_pre_compact_message_id"] == boundaries[-1]["data"]["last_pre_compact_message_id"]
+            packets = build_prune_packets(
+                reloaded, reloaded.root_node_id,
+                {node_id: _messages_for_node(manager, cid, node_id)},
+                compact_metadata_by_node=compact_metadata,
+            )
+            segments = packets["branch_packets"][0]["segments"]
+            assert f"摘要第{count}次" in segments[0]["content"]
+            if last_usage == 9:
+                assert segments[1]["turns"][0]["assistant"]["content"] == "第3轮答复"
+            else:
+                assert len(segments) == 1
+            usage = reloaded.nodes[node_id]["usage"]
+            assert usage["turn_usage"]["total_tokens"] == 180_000 + 180_100 + last_usage + 42 * count
+            expected_active = last_usage if last_usage == 9 else summaries[-1]["usage"]["total_tokens"]
+            assert usage["active_context_usage"]["total_tokens"] == expected_active
+            state = manager.run_manager.timeline_snapshot(run_id)["state"]
+            assert state["usage_info"]["total_tokens"] == expected_active
+            assert state["answer"] == "第3轮答复"
+            items = assembler.snapshot(cid, node_id)["items"]
+            expected_types = ["user_message", "assistant_process", "compact", "assistant_process", "compact", "assistant_answer"]
+            if count == 3:
+                expected_types.append("compact")
+            assert [item["type"] for item in items] == expected_types
+            assert len([item for item in items if item["type"] == "compact"]) == count
+            assert len({item["id"] for item in items}) == len(items)
+            assert [item["content"] for item in items if item["type"] == "user_message"] == ["原始用户请求"]
+            assert [item["content"] for item in items if item["type"] == "assistant_answer"] == ["第3轮答复"]
+            assert sum(record["record_type"] == "tool_result_committed" for record in records) == 2
+            assert manager.run_manager.repository.get_run(run_id)["committed_at"] is not None
+            assert not manager._active_controllers
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_tool", [False, True])
+@pytest.mark.parametrize("ending", ["error", "length", "empty"])
+def test_failed_in_run_compaction_keeps_original_context(tmp_path, monkeypatch, with_tool, ending):
+    from test_stream_tool_approval import FakeStreamingToolManager, make_tool_call
+
+    manager = _manager(str(tmp_path))
+    manager.tool_manager = FakeStreamingToolManager()
+    monkeypatch.setitem(cfg.data, "context_window", 200_000)
+    conversation = manager.create_conversation("压缩失败保留历史")
+    cid = conversation.metadata["id"]
+
+    class Provider(CompactProvider):
+        closed = False
+
+        async def generate_response_stream(self, model, messages, **kwargs):
+            if kwargs.get("max_tokens") == 20000:
+                try:
+                    if ending != "empty":
+                        yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="未完成的摘要")
+                    if ending == "error":
+                        yield StreamChunk(status=StreamStatus.ERROR, error="摘要生成失败")
+                    else:
+                        yield StreamChunk(status=StreamStatus.COMPLETE, metadata={"finish_reason": "length" if ending == "length" else "stop"})
+                finally:
+                    self.closed = True
+                return
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="原始答复")
+            if with_tool:
+                yield StreamChunk(status=StreamStatus.CONTENT, event_type="tool_calls_committed",
+                                  tool_calls=[make_tool_call("filesystem__read_file", {"path": "1.txt"})])
+            yield StreamChunk(status=StreamStatus.COMPLETE,
+                              usage_info={"input_tokens": 179_998, "output_tokens": 2, "total_tokens": 180_000, "source": "api"},
+                              metadata={"finish_reason": "tool_calls" if with_tool else "stop"})
+
+    provider = Provider()
+    manager.model_manager.provider = provider
+
+    async def scenario():
+        try:
+            chunks = [chunk async for chunk in stream_run(manager, cid, "原始请求", model_id="fake-model", parent_node_id=conversation.root_node_id)]
+            terminals = [chunk for chunk in chunks if chunk["status"] in {StreamStatus.COMPLETE, StreamStatus.ERROR, StreamStatus.STOPPED}]
+            assert len(terminals) == 1 and terminals[0]["status"] == StreamStatus.ERROR
+            run_id = terminals[0]["run_id"]
+            records = manager.run_manager.read_records(run_id)
+            assert not any(record.get("subtype") in {"compact_boundary", "compact_summary"} for record in records)
+            assert sum(record["record_type"] == "tool_result_committed" for record in records) == int(with_tool)
+            assert records[-1]["status"] == "failed"
+            assert manager.run_manager.repository.get_run(run_id)["committed_at"] is not None
+            context = manager._prepare_messages_for_api_with_conversation(manager.get_conversation(cid))
+            assert "原始请求" in [message["content"] for message in context]
+            assert provider.closed and not manager._active_controllers
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_stop_during_in_run_compaction_closes_parent_producer(tmp_path, monkeypatch):
+    from uuid import uuid4
+    from backend.api.routes.messages import SendMessageRequest, _produce_chat_run
+    from backend.core.runs.producer_registry import ProducerRegistry
+
+    entered, closed = asyncio.Event(), asyncio.Event()
+    manager = _manager(str(tmp_path))
+    monkeypatch.setitem(cfg.data, "context_window", 200_000)
+    conversation = manager.create_conversation("压缩期间停止原运行")
+    cid = conversation.metadata["id"]
+
+    class Provider(CompactProvider):
+        async def generate_response_stream(self, model, messages, **kwargs):
+            if kwargs.get("max_tokens") == 20000:
+                try:
+                    yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="未完成的摘要")
+                    entered.set()
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+                return
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="原始答复")
+            yield StreamChunk(status=StreamStatus.COMPLETE,
+                              usage_info={"input_tokens": 179_998, "output_tokens": 2, "total_tokens": 180_000, "source": "api"},
+                              metadata={"finish_reason": "stop"})
+
+    manager.model_manager.provider = Provider()
+
+    async def scenario():
+        try:
+            run = await manager.run_manager.create_run(
+                conversation_id=cid, kind="chat", anchor_node_id=conversation.root_node_id,
+                target_node_id=str(uuid4()), create_target_node=True, focus_target_node=True,
+                metadata={"provider_id": "fake", "model_id": "fake-model", "permission_mode": "default", "task_context_mode": "attached"},
+                initial_records=[message_record("user", "原始请求")],
+            )
+            producer = ProducerRegistry.for_run_manager(manager.run_manager).create(run.run_id, _produce_chat_run(
+                run=run, conversation_id=cid,
+                request=SendMessageRequest(content="原始请求", model_id="fake-model", provider_id="fake", parent_node_id=conversation.root_node_id),
+                chat_manager=manager, run_manager=manager.run_manager,
+            ), name="test-stop-compact")
+            await asyncio.wait_for(entered.wait(), 2)
+            assert manager._active_controllers[run.target_node_id].run_id == run.run_id
+            await stop_run_tree(run.run_id, run_manager=manager.run_manager, chat_manager=manager)
+            await asyncio.wait_for(producer, 2)
+            records = manager.run_manager.read_records(run.run_id)
+            assert records[-1]["status"] == "cancelled"
+            assert sum(record["record_type"] == "run_finished" for record in records) == 1
+            assert not any(record.get("subtype") in {"compact_boundary", "compact_summary"} for record in records)
+            assert manager.run_manager.repository.get_run(run.run_id)["committed_at"] is not None
+            assert manager.run_manager.producer_registry.task_for(run.run_id) is None
+            assert closed.is_set() and not manager._active_controllers
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
 
 
 def test_context_window_setting_caps_model_limit(monkeypatch):

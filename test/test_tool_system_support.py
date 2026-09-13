@@ -340,7 +340,7 @@ def test_full_builtin_exposure_does_not_make_mcp_visible_by_default():
 
 def test_agent_runtime_tools_expose_single_canonical_agent_tool():
     class FakeAgentRuntime:
-        pass
+        default_wait_timeout_seconds = 900.0
 
     manager = ToolManager({
         "tools": {
@@ -360,6 +360,11 @@ def test_agent_runtime_tools_expose_single_canonical_agent_tool():
     assert "workflow" in properties["action"]["enum"]
     assert properties["context_mode"]["enum"] == ["fresh", "fork"]
     assert properties["delivery"]["enum"] == ["auto", "notify", "silent"]
+    assert all(parameter["description"] for parameter in properties.values())
+    assert "requires agent_name and task" in properties["action"]["description"]
+    assert "an array even for one run" in properties["action"]["description"]
+    assert "Available Capabilities" in properties["agent_name"]["description"]
+    assert "900" in properties["timeout_seconds"]["description"]
 
 
 def test_tool_manager_builtin_enabled_false_hides_builtin_runtime_tools():

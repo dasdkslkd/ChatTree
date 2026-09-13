@@ -362,11 +362,13 @@ class ChatRepository:
                     task_context_mode = context.get("task_context_mode") or task_context_mode
                 elif record_type == "permission_mode_changed":
                     permission_mode = payload["permission_mode"]
-                elif record_type == "message_committed" and payload.get("role") == "assistant":
+                elif record_type == "message_committed":
                     usage = payload.get("usage")
                     if isinstance(usage, dict) and usage:
-                        turn_usage = add_usage(turn_usage, usage)
-                        active_context_usage = dict(usage)
+                        if payload.get("role") == "assistant" or payload.get("subtype") == "compact_boundary":
+                            turn_usage = add_usage(turn_usage, usage)
+                        if payload.get("subtype") != "compact_boundary":
+                            active_context_usage = dict(usage)
             parent_key = str(node.get("parent_id") or "")
             parent = projected.get(parent_key)
             branch_usage = add_usage(

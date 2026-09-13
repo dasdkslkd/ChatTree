@@ -110,7 +110,7 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
   }
   assert.doesNotMatch(html, /msg-action|复制消息|编辑消息|processed-fold|已处理/);
   imports['./TranscriptItemRenderer'] = renderer;
-  const list = compile(fs.readFileSync(path.join(__dirname, '../src/components/transcript/TranscriptList.tsx'), 'utf8'), '\nexports.groupTranscriptItems = groupTranscriptItems;');
+  const list = compile(fs.readFileSync(path.join(__dirname, '../src/components/transcript/TranscriptList.tsx'), 'utf8'), '\nexports.groupTranscriptItems = groupTranscriptItems; exports.ProcessedItemsFold = ProcessedItemsFold;');
   const groups = list.groupTranscriptItems([
     { id: 'process-before', type: 'assistant_process', node_id: item.node_id, run_id: item.run_id },
     item,
@@ -118,11 +118,82 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
   ], []);
   assert.deepEqual(groups.map(group => group.kind), ['process', 'single', 'process']);
   assert.equal(groups[1].item, item, '摘要必须切断过程折叠分组');
+  const compactItems = ['auto', 'manual'].map((trigger, index) => ({
+    id: `compact:boundary-${index}`, type: 'compact', node_id: item.node_id,
+    summary_message_id: `summary-${index}`, content: `第 ${index + 1} 次压缩摘要`,
+    trigger, created_at: item.created_at + index,
+  }));
+  for (const compact of compactItems) {
+    const markup = renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item: compact }));
+    assert.match(markup, /class="transcript-compact/);
+    assert.match(markup, /<details[^>]*><summary/);
+    assert.ok(markup.includes(compact.trigger === 'auto' ? '上下文已自动压缩' : '上下文已手动压缩'));
+    assert.ok(markup.includes(compact.content));
+    assert.doesNotMatch(markup, /processed-fold|已处理|来源节点/);
+  }
+  const compactGroups = list.groupTranscriptItems([
+    { id: 'first-process', type: 'assistant_process', node_id: item.node_id, run_id: item.run_id, duration_ms: 12000 },
+    compactItems[0],
+    { id: 'second-process', type: 'assistant_process', node_id: item.node_id, run_id: item.run_id, duration_ms: 12000 },
+    compactItems[1],
+    { id: 'final-answer', type: 'assistant_answer', node_id: item.node_id },
+  ], []);
+  assert.deepEqual(compactGroups.map(group => group.kind), ['process', 'single']);
+  assert.equal(compactGroups[0].duration, 12000, '同一运行的耗时不能因压缩分段而重复累加');
+  assert.deepEqual(compactGroups[0].items.filter(entry => entry.type === 'compact').map(entry => entry.id),
+    compactItems.map(compact => compact.id), '同一节点的多次压缩必须保持独立边界');
+  const folded = renderToStaticMarkup(React.createElement(list.ProcessedItemsFold, {
+    items: compactGroups[0].items, totalDuration: compactGroups[0].duration,
+    renderInner: entry => React.createElement(renderer.TranscriptItemRenderer, { item: entry }),
+  }));
+  assert.equal((folded.match(/class="processed-fold-button"/g) ?? []).length, 1);
+  assert.equal((folded.match(/class="processed-blocks-shell"/g) ?? []).length, 1,
+    '同一运行的过程和压缩边界必须共用一个折叠容器');
+  assert.equal((folded.match(/class="transcript-compact/g) ?? []).length, 2);
+  assert.ok(folded.indexOf('processed-blocks-inner') < folded.indexOf('transcript-compact'));
+  assert.match(folded, /<\/details><\/div><\/div><\/div><\/div>$/,
+    '最后一条压缩边界也必须处于折叠容器内');
+  for (const compact of compactItems) assert.ok(folded.includes(compact.content));
+  const distinctRuns = list.groupTranscriptItems([
+    ...compactGroups[0].items,
+    { id: 'next-run-process', type: 'assistant_process', node_id: item.node_id, run_id: 'another-run' },
+  ], []);
+  assert.equal(distinctRuns.length, 2, '同节点的不同运行不能合并');
   const progress = renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, {
     item: { type: 'run_status', status: 'running', message: '正在生成剪枝摘要' },
   }));
   assert.match(progress, /正在生成剪枝摘要/);
   assert.match(progress, /animate-spin/);
+
+  const originalNow = Date.now;
+  let now = 132_000;
+  Date.now = () => now;
+  try {
+    const statusItem = {
+      type: 'run_status', status: 'running',
+      provider_status: { phase: 'retry_wait', started_at: 100, retry_count: 2, error_code: '503' },
+    };
+    const renderStatus = (item) => renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item }));
+    const waiting = renderStatus(statusItem);
+    for (const text of ['等待重试', '已等待 32 秒', '错误码 503', '已重试 2 次']) assert.ok(waiting.includes(text), text);
+    now = 135_000;
+    assert.ok(renderStatus(statusItem).includes('已等待 35 秒'), '等待时长必须使用服务端起点，重新挂载不能归零');
+    const retrying = { ...statusItem, provider_status: { ...statusItem.provider_status, phase: 'retrying', retry_count: 3, started_at: 135 } };
+    assert.equal(renderStatus(retrying), '', '发起重试后立即收起卡片');
+    now = 140_000;
+    const waitingAgain = renderStatus({ ...retrying, provider_status: { ...retrying.provider_status, phase: 'waiting' } });
+    for (const text of ['供应商无响应', '已等待 5 秒', '已重试 3 次']) assert.ok(waitingAgain.includes(text), text);
+    assert.equal(renderStatus({ ...retrying, provider_status: { ...retrying.provider_status, phase: 'active' } }), '');
+    const failed = renderStatus({
+      ...statusItem, status: 'error', message: '供应商响应超时',
+      provider_status: { ...statusItem.provider_status, phase: 'error', error_code: 'TIMEOUT' },
+    });
+    assert.ok(failed.includes('错误码 TIMEOUT'));
+    assert.ok(failed.includes('已重试 2 次'));
+    assert.doesNotMatch(failed, /已等待|animate-spin/);
+  } finally {
+    Date.now = originalNow;
+  }
 }
 
 testAssistantProcessUsesTypedBlocksOnly();

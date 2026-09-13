@@ -122,7 +122,9 @@ export default function ServerSessionApp({
   // 实时用量属于运行；历史用量由会话树的规范记录投影提供。
   // 新节点尚未进入 treeData（发送消息瞬时状态）时，退回树当前节点的用量，避免窗口归零。
   const contextUsage = useMemo<{ used: number; usage: UsageInfo | null }>(() => {
-    const active = currentRun?.usage ?? tipNodeUsage?.active_context_usage ?? null;
+    const liveUsage = currentRun && ['streaming', 'waiting_approval', 'stopping'].includes(currentRun.status)
+      ? currentRun.usage : null;
+    const active = liveUsage ?? tipNodeUsage?.active_context_usage ?? null;
     if (active) {
       return { used: active.total_tokens ?? 0, usage: active };
     }
@@ -134,7 +136,7 @@ export default function ServerSessionApp({
       return { used: fallback.total_tokens, usage: fallback };
     }
     return { used: 0, usage: null };
-  }, [currentRun?.usage, tipNodeUsage, treeData]);
+  }, [currentRun, tipNodeUsage, treeData]);
   const configuredContextLimit = config?.context_window ?? null;
   const contextLimit = configuredContextLimit === null
     ? metadataContextLimit

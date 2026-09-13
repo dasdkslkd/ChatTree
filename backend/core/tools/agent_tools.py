@@ -87,7 +87,9 @@ class AgentTool(AgentRuntimeTool):
         return (
             "Manage delegated ChatTree agent and workflow runs. The wait action accepts agent/workflow run ids only; "
             "it cannot wait for shell command runs. Use this for explicit subagent, agent, forked-agent, or workflow "
-            "requests instead of simulating delegation with shell, file tools, or prose."
+            "requests instead of simulating delegation with shell, file tools, or prose. "
+            "spawn returns a run_id immediately. Spawn independent tasks before waiting for their results together. "
+            "A wait timeout only ends this wait call; it does not mean the delegated run failed."
         )
 
     def parameters_schema(self) -> Dict[str, Any]:
@@ -98,20 +100,22 @@ class AgentTool(AgentRuntimeTool):
                 "action": {
                     "type": "string",
                     "enum": ["spawn", "wait", "list", "message", "input", "followup", "resume", "close", "interrupt", "workflow"],
+                    "description": (
+                        "spawn: create a subagent; requires agent_name and task. "
+                        "wait: read delegated results; requires run_ids (an array even for one run). "
+                        "list: list existing runs in this conversation, not available agent roles. "
+                        "message: requires run_id and message. input: requires run_id and input. "
+                        "followup: requires run_id and task. resume, close, interrupt: require run_id. "
+                        "workflow: start a JavaScript workflow; requires script, with optional args."
+                    ),
                 },
-                "agent_name": {"type": "string"},
-                "task": {"type": "string"},
-                "context_mode": {"type": "string", "enum": ["fresh", "fork"]},
-                "delivery": {"type": "string", "enum": ["auto", "notify", "silent"]},
-                "run_id": {"type": "string"},
-                "run_ids": {"type": "array", "items": {"type": "string"}},
-                "timeout_seconds": {"type": "number"},
-                "message": {"type": "string"},
-                "input": {"type": "object"},
-                "include_completed": {"type": "boolean"},
-                "script": {"type": "string"},
-                "args": {"type": "object"},
-                "step": task_step_parameter_schema(),
+                **SpawnAgentTool(agent_runtime=self._agent_runtime).parameters_schema()["properties"],
+                **WaitAgentTool(agent_runtime=self._agent_runtime).parameters_schema()["properties"],
+                **ListAgentsTool(agent_runtime=self._agent_runtime).parameters_schema()["properties"],
+                **SendMessageTool(agent_runtime=self._agent_runtime).parameters_schema()["properties"],
+                **SendInputTool(agent_runtime=self._agent_runtime).parameters_schema()["properties"],
+                "script": {"type": "string", "description": "Required for workflow: JavaScript workflow source."},
+                "args": {"type": "object", "description": "Optional input arguments for workflow."},
             },
             "required": ["action"],
         }
@@ -180,13 +184,13 @@ class SpawnAgentTool(AgentRuntimeTool):
                 "agent_name": {
                     "type": "string",
                     "description": (
-                        "Agent role to spawn. Common roles: explorer, planner, implementer, reviewer, verifier, workflow-worker. "
-                        "Project or plugin agents may also be accepted."
+                        "Required for spawn: exact registered role name from the Agents list in Available Capabilities. "
+                        "Use the agent_name field to select the role."
                     ),
                 },
                 "task": {
                     "type": "string",
-                    "description": "Complete delegated task brief including deliverable and constraints.",
+                    "description": "Required for spawn and followup: complete task brief including deliverable and constraints.",
                 },
                 "context_mode": {
                     "type": "string",
@@ -207,13 +211,16 @@ class SpawnAgentTool(AgentRuntimeTool):
         context = self._context(kwargs)
         if context is None:
             return _missing_context_error()
+        agent_name = str(kwargs.get("agent_name") or "").strip()
+        if not agent_name:
+            return _invalid_arguments("agent_name is required for spawn; use an exact registered agent name")
         task = str(kwargs.get("task") or "").strip()
         if not task:
             return _invalid_arguments("task is required")
         try:
             result = await self._agent_runtime.spawn_agent(
                 source=self._source(context),
-                agent_name=str(kwargs.get("agent_name") or "implementer"),
+                agent_name=agent_name,
                 task=task,
                 context_mode=str(kwargs.get("context_mode") or "fresh"),
                 delivery_policy=str(kwargs.get("delivery") or "auto"),
@@ -256,7 +263,7 @@ class WaitAgentTool(AgentRuntimeTool):
                 "run_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Agent run ids to wait for.",
+                    "description": "Required for wait: array of run_id values returned by spawn or workflow, even for one run.",
                 },
                 "timeout_seconds": {
                     "type": "number",

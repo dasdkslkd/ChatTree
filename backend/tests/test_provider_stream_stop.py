@@ -79,6 +79,32 @@ def test_openai_chat_stream_stop_does_not_wait_for_network_timeout(monkeypatch):
     asyncio.run(_assert_stops_while_waiting_for_provider_queue(provider))
 
 
+def test_closing_wait_status_stream_releases_pending_provider_request(monkeypatch):
+    released = []
+
+    class Client(_HangingClient):
+        async def send(self, *_args, **_kwargs):
+            try:
+                await asyncio.sleep(3600)
+            finally:
+                released.append(True)
+
+    monkeypatch.setattr("backend.core.model.providers.sse.httpx.AsyncClient", Client)
+    provider = OpenAICompatibleProvider({
+        "api_key": "test-key", "base_url": "http://127.0.0.1:9/v1",
+        "model_transport": DEFAULT_MODEL_TRANSPORT,
+    }, _route("openai_chat_completions"))
+
+    async def scenario():
+        stream = provider.generate_response_stream("test-model", [_message()])
+        waiting = await asyncio.wait_for(anext(stream), 2)
+        assert waiting["payload"]["phase"] == "waiting"
+        await asyncio.wait_for(stream.aclose(), 0.5)
+        assert released == [True]
+
+    asyncio.run(scenario())
+
+
 def test_openai_responses_stream_stop_does_not_wait_for_network_timeout(monkeypatch):
     monkeypatch.setattr("backend.core.model.providers.sse.httpx.AsyncClient", _HangingClient)
     provider = OpenAICompatibleProvider({

@@ -1874,12 +1874,13 @@ def test_http_prune_summary_stop_cancels_provider_and_discards_summary(http_v3_r
 @pytest.mark.parametrize("focus_new_node", [False, True])
 def test_http_auto_compact_uses_reported_usage_and_reparents_reserved_node(http_v3_runtime, focus_new_node):
     runtime = http_v3_runtime
-    response = runtime.client.put("/api/v1/config", json={"context_window": 200_000})
-    assert response.status_code == 200
     runtime.mock_state.config["script"] = "test_compact_summary"
     conversation = _create_conversation(runtime, "真实上游用量触发压缩")
     first = _start_run(runtime, conversation, "test_auto_compact", "compact-first")
     assert _wait_finished(runtime, first["run_id"])["status"] == "completed"
+    # 首轮后再启用阈值，专门覆盖新消息开始前的压缩与预留节点重挂。
+    response = runtime.client.put("/api/v1/config", json={"context_window": 200_000})
+    assert response.status_code == 200
     other = _start_run(runtime, conversation, "echo:无关分支", "compact-other")
     assert _wait_finished(runtime, other["run_id"])["status"] == "completed"
     second = _start_run(runtime, conversation, "test_after_compact", "compact-second",
@@ -1912,9 +1913,73 @@ def test_http_auto_compact_uses_reported_usage_and_reparents_reserved_node(http_
                        parent_node_id=second["target_node_id"])
     assert _wait_finished(runtime, third["run_id"])["status"] == "completed"
     requests = runtime.mock_state.snapshot()["requests"]
-    assert len([request for request in requests if not request["stream"]]) == 1
+    assert all(request["stream"] for request in requests)
+    assert sum("Extract a durable memory record" in str(request["messages"][-1].get("content"))
+               for request in requests) == 1
     assert "MOCK_COMPACT_MEMORY" in json.dumps(requests[-1]["messages"], ensure_ascii=False)
     assert "仅用于生成摘要的草稿" not in json.dumps(requests[-1]["messages"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("scenario,compact_count", [("test_auto_compact", 1), ("test_compact_loop", 2)])
+def test_http_auto_compact_stays_in_original_run_and_node(http_v3_runtime, scenario, compact_count):
+    runtime = http_v3_runtime
+    assert runtime.client.put("/api/v1/config", json={"context_window": 200_000}).status_code == 200
+    runtime.mock_state.config["script"] = "test_compact_summary" if compact_count == 1 else scenario
+    runtime.mock_state.config["first_token_delay_ms"] = 50
+    for name, sentinel in [("first", "FIRST"), ("second", "SECOND")]:
+        (runtime.home / f"compact-loop-{name}.txt").write_text(f"MOCK_LOOP_FILE_{sentinel}", encoding="utf-8")
+    conversation = _create_conversation(runtime, "运行内压缩与记录边界")
+    run = _start_run(runtime, conversation, scenario, "compact-in-run")
+    events = _stream_events(runtime, run["run_id"])
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    status_items = [operation["item"] for event in events if event["type"] == "transcript_patch"
+                    for operation in event["operations"] if operation["op"] == "upsert"
+                    and operation["item"]["type"] == "run_status"]
+    assert status_items
+    assert all(item.get("usage", {}).get("total_tokens") != 42 for item in status_items)
+    if compact_count == 2:
+        live_markers = set()
+        for event in events:
+            if event["type"] != "transcript_patch":
+                continue
+            for operation in event["operations"]:
+                if operation["op"] != "upsert":
+                    continue
+                item = operation["item"]
+                if item["type"] == "compact":
+                    live_markers.add(item["id"])
+                if item["type"] == "assistant_answer":
+                    assert len(live_markers) == compact_count, "两次压缩边界必须在最终回答前实时送达"
+        assert len(live_markers) == compact_count
+    records = _records(runtime, run["run_id"])
+    boundaries = [record for record in records if record.get("subtype") == "compact_boundary"]
+    summaries = [record for record in records if record.get("subtype") == "compact_summary"]
+    assert len(boundaries) == len(summaries) == compact_count
+    assert not any(record["record_type"] == "child_run_started" for record in records)
+    assert records[0]["target_node_id"] == run["target_node_id"]
+    for boundary, summary in zip(boundaries, summaries):
+        assert summary["data"]["boundary_message_id"] == boundary["message_id"]
+        assert boundary["usage"]["total_tokens"] == 42
+        before = records[:records.index(boundary)]
+        declared = {call["ref"] for record in before for call in record.get("tool_calls", [])}
+        committed = {record["ref"] for record in before if record["record_type"] == "tool_result_committed"}
+        assert declared == committed
+    restored = runtime.chat_manager.get_conversation(conversation["id"])
+    assert len(restored.nodes) == 2
+    usage = restored.nodes[run["target_node_id"]]["usage"]
+    assert usage["branch_usage"]["total_tokens"] == 180_042 * compact_count + (15 if compact_count == 2 else 0)
+    assert usage["active_context_usage"]["total_tokens"] < 180_000
+    if compact_count == 2:
+        assert usage["active_context_usage"]["total_tokens"] == 15
+    transcript = runtime.client.get(f"/api/v1/conversations/{conversation['id']}/transcript",
+                                    params={"node_id": run["target_node_id"]}).json()["items"]
+    markers = [item for item in transcript if item["type"] == "compact"]
+    assert len(markers) == compact_count
+    assert len({item["id"] for item in markers}) == compact_count
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == compact_count * 2 + (1 if compact_count == 2 else 0)
+    assert all(request["stream"] for request in requests)
+    assert runtime.mock_state.errors == 0
 
 
 def test_http_manual_compact_keeps_reported_summary_usage(http_v3_runtime):
@@ -2235,9 +2300,10 @@ def test_p1_08_same_node_continuation_orders_runs_and_hides_model_only_message(
     ]
     assert continued_records[1]["record_type"] == "message_committed"
     assert continued_records[1]["audience"] == "model"
-    assert visible_after["items"][:len(visible_before["items"])] == visible_before["items"]
-    assert visible_after["items"][-1]["type"] == "assistant_answer"
-    assert visible_after["items"][-1]["content"] == "续写回答"
+    assert visible_after["items"][0] == visible_before["items"][0]
+    assert [item["content"] for item in visible_after["items"] if item["type"] == "assistant_answer"] == [
+        visible_before["items"][-1]["content"] + "续写回答",
+    ]
     assert "Continue from where you left off." not in json.dumps(
         visible_after["items"], ensure_ascii=False
     )

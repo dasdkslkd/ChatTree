@@ -318,6 +318,15 @@ async function main() {
     assert.equal(rateText(render()), null, '新运行不能沿用旧速度');
     assert.match(findContextUsageText(render()), /^0/, '明确的零用量不能回退到其他节点');
 
+    select('live', { current_node_id: 'node', nodes: [{
+      id: 'node', usage: { active_context_usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } },
+    }] });
+    for (const status of ['completed', 'error', 'stopped']) {
+      runStates = [{ ...runStates[0], status, usage: { total_tokens: 9116 } }];
+      assert.match(findContextUsageText(render()), /^15/, '运行结束后必须读取已落盘用量，不能保留流式估算');
+    }
+    select('live', history);
+
     // 缓存属于输入、推理属于输出，分段不能重复计算。
     runStates = [];
     history.nodes[0].usage.active_context_usage = {

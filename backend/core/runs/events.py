@@ -33,6 +33,7 @@ RECORD_TYPES = frozenset({
     "run_target_bound",
     "run_cancellation_parent_updated",
     "run_status_changed",
+    "provider_status",
     "run_stop_requested",
     "permission_mode_changed",
     "child_run_started",
@@ -403,6 +404,12 @@ def validate_record_payload(record_type: str, payload: Mapping[str, Any]) -> Non
         _exact_fields(data, {"status", "changed_at"}, set(), record_type)
         _enum(data["status"], _NON_TERMINAL_STATUSES, "status")
         _number(data["changed_at"], "changed_at", minimum=0)
+    elif record_type == "provider_status":
+        _exact_fields(data, {"phase", "started_at", "retry_count", "error_code"}, set(), record_type)
+        _enum(data["phase"], {"waiting", "retry_wait", "retrying", "active", "error"}, "phase")
+        _number(data["started_at"], "started_at", minimum=0)
+        _non_negative_integer(data["retry_count"], "retry_count")
+        _nullable_string(data["error_code"], "error_code")
     elif record_type == "run_stop_requested":
         _exact_fields(data, {"requested_at"}, set(), record_type)
         _number(data["requested_at"], "requested_at", minimum=0)
@@ -736,6 +743,8 @@ def _validate_message_committed(data: Mapping[str, Any]) -> None:
         }
     elif role != "system":
         raise ValueError(f"unsupported message role: {role!r}")
+    if data.get("subtype") in {"compact_boundary", "compact_summary"}:
+        optional.add("usage")
     _exact_fields(data, common, optional, "message_committed")
     _string(data["message_id"], "message_id")
     _enum(data["role"], {"user", "assistant", "system"}, "role")

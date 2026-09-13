@@ -179,6 +179,10 @@ def project_run(
         elif record_type == "run_status_changed":
             status = str(record["status"])
             updated_at = float(record["changed_at"])
+        elif record_type == "provider_status":
+            metadata["provider_status"] = {
+                key: record[key] for key in ("phase", "started_at", "retry_count", "error_code")
+            }
         elif record_type == "permission_mode_changed":
             permission_mode = str(record["permission_mode"])
             metadata["permission_mode"] = permission_mode
@@ -189,6 +193,8 @@ def project_run(
             updated_at = finished_at
             if record.get("error"):
                 metadata["error"] = str(record["error"])
+            if status != "failed":
+                metadata.pop("provider_status", None)
     return {
         "id": run_id,
         "run_id": run_id,

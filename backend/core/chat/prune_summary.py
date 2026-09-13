@@ -170,7 +170,7 @@ def _compact_segment(
 ) -> Dict[str, Any]:
     summary_message = next(
         (
-            message for message in messages or []
+            message for message in reversed(messages or [])
             if message.get("subtype") == "compact_summary"
         ),
         {},
@@ -271,6 +271,7 @@ def build_prune_packets(
             node = conversation.nodes[node_id]
             covered_node_ids.append(node_id)
             node_messages = (messages_by_node or {}).get(node_id) or []
+            node_tools = (tool_history_by_node or {}).get(node_id) or []
             if is_compact_boundary_node(node, compact_metadata_by_node):
                 folded = set(_ancestor_ids_until(conversation, node_id, parent_node_id))
                 if folded:
@@ -290,11 +291,17 @@ def build_prune_packets(
                 compact_node_ids.append(node_id)
                 if segment.get("truncated"):
                     truncated_node_ids.append(node_id)
-                continue
+                summary_index = next(index for index in range(len(node_messages) - 1, -1, -1)
+                                     if node_messages[index].get("subtype") == "compact_summary")
+                node_messages = node_messages[summary_index + 1:]
+                if not any(not message.get("is_hidden_from_transcript") for message in node_messages):
+                    continue
+                remaining_calls = {call["id"] for message in node_messages for call in message.get("tool_calls") or []}
+                node_tools = [item for item in node_tools if item["tool_call"]["id"] in remaining_calls]
             turn, truncated = _raw_turn_packet(
                 node,
                 node_messages,
-                (tool_history_by_node or {}).get(node_id) or [],
+                node_tools,
             )
             raw_turns.append(turn)
             if truncated:

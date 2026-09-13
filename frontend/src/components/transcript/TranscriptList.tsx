@@ -113,9 +113,9 @@ function groupTranscriptItems(
   let pending: TranscriptItem[] = [];
   const flush = () => {
     if (pending.length === 0) return;
-    const duration = pending.reduce((sum, item) => {
+    const duration = pending.reduce((duration, item) => {
       const value = (item as { duration_ms?: number | null }).duration_ms;
-      return sum + (typeof value === 'number' ? value : 0);
+      return Math.max(duration, typeof value === 'number' ? value : 0);
     }, 0);
     groups.push({ kind: 'process', items: pending, duration });
     pending = [];
@@ -123,6 +123,11 @@ function groupTranscriptItems(
   const groupKey = (item: TranscriptItem) =>
     `${(item as { node_id?: string | null }).node_id ?? ''}:${(item as { run_id?: string | null }).run_id ?? ''}`;
   for (const item of items) {
+    // 压缩只标记原节点内的上下文边界，不结束当前运行的过程分组。
+    if (item.type === 'compact' && pending.length > 0 && item.node_id === pending[0].node_id) {
+      pending.push(item);
+      continue;
+    }
     const isProcess = PROCESS_ITEM_TYPES.has(item.type);
     if (isProcess && (pending.length === 0 || groupKey(item) === groupKey(pending[0]))) {
       pending.push(item);              // 过程类且与组首同 run/node → 并入当前组

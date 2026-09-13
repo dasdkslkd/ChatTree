@@ -88,6 +88,21 @@ class FakeAgentRunManager:
 
 
 class ToolInternalTaskFieldTests(unittest.IsolatedAsyncioTestCase):
+    async def test_spawn_rejects_missing_name_before_starting_default_role(self):
+        runtime = FakeAgentRuntime()
+        for arguments in ({"agent_type": "worker"}, {"agent_name": ""}, {"agent_name": " "}):
+            with self.subTest(arguments=arguments):
+                output = await AgentTool(agent_runtime=runtime).execute(
+                    action="spawn",
+                    task="计算指定文件中的总和",
+                    _runtime_context={"conversation_id": "conv_1", "run_id": "parent_run_1"},
+                    **arguments,
+                )
+                error = json.loads(output)["error"]
+                self.assertEqual(error["type"], "invalid_arguments")
+                self.assertIn("agent_name is required", error["message"])
+                self.assertIsNone(runtime.spawned)
+
     def test_background_run_schemas_expose_step_but_no_internal_task_fields(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config = CodeToolConfig.from_dict({"workspace_roots": [tmpdir]})

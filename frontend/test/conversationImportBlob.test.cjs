@@ -92,7 +92,20 @@ async function testFetchImportBlobPreservesModernErrorEnvelope() {
   );
 }
 
+async function testCompactWaitsForSlowSummary() {
+  let requestArgs;
+  const data = { model_id: 'deepseek-v4-pro', provider_id: 'ustc' };
+  const result = { conversation_id: 'conv-1', node_id: 'summary-1' };
+  require(clientPath).apiClient.post = async (...args) => {
+    requestArgs = args;
+    return { data: result };
+  };
+  assert.deepEqual(await conversationApi.compact('conv-1', data), result);
+  assert.deepEqual(requestArgs, ['/conversations/conv-1/compact', data, { timeout: 1200000 }]);
+}
+
 (async () => {
+  await testCompactWaitsForSlowSummary();
   await testFetchImportBlobUsesLeaseFetchAndCallerSignal();
   await testFetchImportBlobPreservesModernErrorEnvelope();
   console.log('conversationImportBlob tests passed');

@@ -140,6 +140,110 @@ def test_conversation_transcript_includes_active_transient_buffer(tmp_path):
     assert process["blocks"][0]["content"] == "正在回答"
 
 
+def test_provider_wait_status_survives_snapshot_and_is_removed_before_retry_output(tmp_path):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+    assembler = TranscriptAssembler(persistence)
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "question", "user", "继续回答")],
+        )
+        session = assembler.patch_session(run.to_dict())
+        await manager.append_event(run.run_id, {"event_type": "process_content_delta", "text": "已有内容"})
+        status = {"phase": "retry_wait", "started_at": 123.0, "retry_count": 2, "error_code": "503"}
+        event = await manager.append_event(run.run_id, {"event_type": "provider_status", **status})
+        for previous in manager.read_events(run.run_id, 0)[:-1]:
+            session.feed(previous)
+        patch = session.feed(event)
+        card = next(op["item"] for op in patch["operations"] if op["op"] == "upsert" and op["item"]["type"] == "run_status")
+        assert card["provider_status"] == status
+
+        restored = assembler.patch_session(run.to_dict())
+        restored.restore(manager.timeline_snapshot(run.run_id))
+        snapshot_patch = restored.restored_patch()
+        assert any(op.get("item", {}).get("provider_status") == status for op in snapshot_patch["operations"])
+        with _client(persistence, manager) as client:
+            items = client.get(f"/conversations/{conversation_id}/transcript", params={"node_id": node_id}).json()["items"]
+        assert next(item for item in items if item["type"] == "run_status")["provider_status"] == status
+
+        event = await manager.append_event(run.run_id, {
+            "event_type": "provider_status", **status,
+            "phase": "retrying", "started_at": 130.0, "retry_count": 3,
+        })
+        retry_patch = session.feed(event)
+        assert {"op": "remove", "id": card["id"]} in retry_patch["operations"]
+        event = await manager.append_event(run.run_id, {"event_type": "process_content_delta", "text": "，继续输出"})
+        output_patch = session.feed(event)
+        process = next(op["item"] for op in output_patch["operations"] if op["op"] == "upsert" and op["item"]["type"] == "assistant_process")
+        assert "".join(block["content"] for block in process["blocks"]) == "已有内容，继续输出"
+        assert not any(op.get("item", {}).get("type") == "run_status" for op in output_patch["operations"])
+        await manager.append_event(run.run_id, _message(manager, "answer", "assistant", "已有内容，继续输出"))
+        await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+        assert manager.timeline_snapshot(run.run_id)["state"]["provider_status"] is None
+
+    asyncio.run(scenario())
+
+
+def test_provider_error_is_persisted_but_cleared_when_continuation_starts(tmp_path):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+    assembler = TranscriptAssembler(persistence)
+
+    async def scenario():
+        parent = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id, metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "question", "user", "继续回答")],
+        )
+        status = {"phase": "error", "started_at": 123.0, "retry_count": 2, "error_code": "TIMEOUT"}
+        await manager.append_event(parent.run_id, _message(manager, "parent-partial", "assistant", "前半段"))
+        await manager.append_event(parent.run_id, {"event_type": "provider_status", **status})
+        await manager.finish_run(parent.run_id, RunStatus.FAILED, "供应商响应超时")
+        snapshot = TranscriptAssembler(persistence).snapshot(conversation_id, node_id)
+        card = next(item for item in snapshot["items"] if item["type"] == "run_status")
+        assert card["provider_status"] == status
+        assert card["message"] == "供应商响应超时"
+        parent_session = assembler.patch_session(parent.to_dict())
+        parent_session.restore(manager.timeline_snapshot(parent.run_id))
+        parent_session.restored_patch()
+
+        child = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", anchor_node_id=node_id,
+            created_by_run_id=parent.run_id, metadata=CHAT_METADATA,
+        )
+        await manager.bind_target_node(child.run_id, node_id)
+        child_session = assembler.patch_session(child.to_dict())
+        event = await manager.append_event(child.run_id, {
+            "event_type": "provider_status", "phase": "retrying",
+            "started_at": 130.0, "retry_count": 3, "error_code": None,
+        })
+        patch = child_session.feed(event)
+        assert {"op": "remove", "id": card["id"]} in patch["operations"]
+        assert not any(op.get("item", {}).get("type") == "run_status" for op in patch["operations"])
+        # 续写收到用量和正文后，状态项仍不能带回父运行的错误。
+        event = await manager.append_event(child.run_id, canonical_usage_event({"output_tokens": 1}))
+        patch = child_session.feed(event)
+        live_status = next(op["item"] for op in patch["operations"] if op.get("item", {}).get("type") == "run_status")
+        assert live_status["status"] == "running"
+        assert "message" not in live_status
+        child_session.feed(await manager.append_event(child.run_id, {"event_type": "process_content_delta", "text": "后半段"}))
+        with _client(persistence, manager) as client:
+            items = client.get(f"/conversations/{conversation_id}/transcript", params={"node_id": node_id}).json()["items"]
+        assert "message" not in next(item for item in items if item["type"] == "run_status")
+        patch = child_session.feed(await manager.append_event(child.run_id, _message(manager, "child-answer", "assistant", "后半段")))
+        answer = next(op["item"] for op in patch["operations"] if op.get("item", {}).get("type") == "assistant_answer")
+        assert answer["content"] == "前半段后半段"
+        assert {"op": "remove", "id": "message:parent-partial"} in patch["operations"]
+        await manager.finish_run(child.run_id, RunStatus.CANCELLED)
+        assert manager.timeline_snapshot(child.run_id)["state"]["provider_status"] is None
+        final_answers = [item for item in TranscriptAssembler(persistence).snapshot(conversation_id, node_id)["items"] if item["type"] == "assistant_answer"]
+        assert len(final_answers) == 1
+        assert final_answers[0]["content"] == "前半段后半段"
+        assert final_answers[0]["status"] == "stopped"
+
+    asyncio.run(scenario())
+
+
 def test_transcript_patch_keeps_later_stream_content_after_user_message(tmp_path):
     persistence, _repository, conversation_id, root_node_id, manager = _runtime(tmp_path)
 

@@ -103,6 +103,7 @@ class GenerationInfo(TypedDict, total=False):
     usage_info: UsageInfo
 
 class Message(TypedDict, total=False):
+    record_index: int  # 规范日志中的记录顺序，用于节点内消息和压缩条目排序。
     """基础消息类型"""
     id: Required[str]
     role: Required[Role]
@@ -205,6 +206,7 @@ class StreamController:
         self.node_id = node_id
         self.conversation_id = conversation_id
         self.run_id = run_id
+        self.retry_count = 0
         self._is_stopped = False
         self._lock = asyncio.Lock()
     

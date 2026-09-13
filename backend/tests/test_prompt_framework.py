@@ -780,7 +780,8 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
                         "metadata": {"finish_reason": "tool_calls"},
                     }
                     return
-                yield {"status": StreamStatus.CONTENT, "content": "全部完成", "tokens_used": 1}
+                yield {"status": StreamStatus.CONTENT, "content": None,
+                       "event_type": "content_delta", "text": "全部完成", "tokens_used": 1}
                 yield {
                     "status": StreamStatus.COMPLETE,
                     "content": "",
@@ -1438,16 +1439,45 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
             storage=self.FakeStorage(),
             prompts=self.FakePromptStorage(),
         )
+        for request in ("请开 subagent 检查这个问题", "请使用两个子智能体并行检查这个问题", "请使用子代理检查这个问题"):
+            with self.subTest(request=request):
+                conversation = manager.create_conversation("title")
+                _add_canonical_user_message(manager, conversation, request)
+                messages = manager._build_prompt_messages(conversation, [])
+                runtime_prompt = _system_text(messages)
+                self.assertIn("`agent` with the appropriate action", runtime_prompt)
+                self.assertIn("action `wait`", runtime_prompt)
+                self.assertIn("Do not replace an explicit subagent request", runtime_prompt)
+                self.assertNotIn("start_subagent", runtime_prompt)
+
+    def test_chinese_subagent_rejection_hides_tools_after_delegation_request(self):
+        manager = ChatManager(
+            model_manager=None,
+            storage=self.FakeStorage(),
+            prompts=self.FakePromptStorage(),
+        )
         conversation = manager.create_conversation("title")
-        _add_canonical_user_message(manager, conversation, "请开 subagent 检查这个问题")
-
-        messages = manager._build_prompt_messages(conversation, [])
-
-        runtime_prompt = _system_text(messages)
-        self.assertIn("`agent` with the appropriate action", runtime_prompt)
-        self.assertIn("action `wait`", runtime_prompt)
-        self.assertIn("Do not replace an explicit subagent request", runtime_prompt)
-        self.assertNotIn("start_subagent", runtime_prompt)
+        _append_canonical_turn(manager, conversation, "请使用子智能体检查这个问题")
+        for request in ("不要用子智能体", "不要使用子智能体", "不要用 子智能体", "不要使用 子智能体"):
+            with self.subTest(request=request):
+                intent = manager._multi_agent_intent_text(conversation, request)
+                mode = manager._resolve_multi_agent_mode(intent, conversation.metadata)
+                exposure = manager._tool_exposure_context(
+                    slash_result=manager._dispatch_slash_content(request),
+                    multi_agent_mode=mode,
+                    permission_mode="default",
+                )
+                self.assertEqual(mode, "none")
+                self.assertIn("agent", exposure.disallowed_tools)
+        _append_canonical_turn(manager, conversation, "不要使用子智能体")
+        mode = manager._resolve_multi_agent_mode(
+            manager._multi_agent_intent_text(conversation, "继续"), conversation.metadata,
+        )
+        self.assertEqual(mode, "none")
+        mode = manager._resolve_multi_agent_mode(
+            manager._multi_agent_intent_text(conversation, "现在可以使用子智能体"), conversation.metadata,
+        )
+        self.assertEqual(mode, "explicit_request_only")
 
     def test_create_conversation_persists_initial_multi_agent_mode(self):
         manager = ChatManager(
@@ -1469,7 +1499,7 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
             prompts=self.FakePromptStorage(),
         )
         conversation = manager.create_conversation("title")
-        _append_canonical_turn(manager, conversation, "开 subagent 计算几个积分")
+        _append_canonical_turn(manager, conversation, "使用子智能体计算几个积分")
         _append_canonical_turn(manager, conversation, "计算几个随机的积分")
 
         messages = manager._build_prompt_messages(conversation, [])
@@ -1534,7 +1564,7 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
             prompts=self.FakePromptStorage(),
         )
         conversation = manager.create_conversation("title")
-        _append_canonical_turn(manager, conversation, "请用 subagent 检查这个实现", "可以，具体检查什么？")
+        _append_canonical_turn(manager, conversation, "请用子智能体检查这个实现", "可以，具体检查什么？")
         _append_canonical_turn(manager, conversation, "继续")
 
         inherited_text = manager._multi_agent_intent_text(conversation, "继续")

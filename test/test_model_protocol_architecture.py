@@ -6,6 +6,7 @@ import urllib.request
 from copy import deepcopy
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -878,6 +879,53 @@ def test_chat_reasoning_profiles_control_history_and_native_fields():
         "type": "disabled",
         "clear_thinking": True,
     }
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("thinking_enabled", [False, True])
+def test_deepseek_flash_sends_controls_and_preserves_all_reasoning(streaming, thinking_enabled):
+    from backend.core.model.model_metadata import resolve_route
+
+    class Provider(OpenAICompatibleProvider):
+        def _request_json(self, path, body):
+            self.body = body
+            return {"choices": [{"message": {"content": "完成"}}]}
+
+        async def _iter_sse_events(self, path, body, *, stream_controller=None):
+            self.body = body
+            yield {"choices": [{"delta": {"content": "完成"}, "finish_reason": "stop"}]}
+
+    model_route = resolve_route("ustc", "deepseek-flash")
+    provider = Provider({"api_key": "test", "model_transport": DEFAULT_MODEL_TRANSPORT}, model_route)
+    messages = [
+        {"role": "assistant", "content": "第一轮回答", "reasoning": "第一轮推理",
+         "model_route_id": model_route["route_id"]},
+        {"role": "user", "content": "查阅文件后继续"},
+        {"role": "assistant", "content": "", "reasoning": "第二轮推理",
+         "model_route_id": model_route["route_id"], "tool_calls": [{
+             "id": "call_read", "type": "function",
+             "function": {"name": "read", "arguments": '{"path":"value.txt"}'},
+         }]},
+        {"role": "tool", "tool_call_id": "call_read", "content": "81"},
+    ]
+    kwargs = {"model": "deepseek-flash", "messages": messages, "reasoning_effort": "low",
+              "thinking_enabled": thinking_enabled, "tools": [{"type": "function", "function": {
+                  "name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+              }}]}
+    if streaming:
+        async def collect():
+            return [chunk async for chunk in provider.generate_response_stream(**kwargs)]
+        chunks = asyncio.run(collect())
+        assert chunks[-1]["status"] == StreamStatus.COMPLETE
+    else:
+        assert provider.generate_response(**kwargs)[0] == "完成"
+    assert provider.body["thinking"] == {"type": "enabled" if thinking_enabled else "disabled"}
+    assert provider.body["reasoning_effort"] == "low"
+    assistants = [message for message in provider.body["messages"] if message["role"] == "assistant"]
+    if thinking_enabled:
+        assert [message["reasoning_content"] for message in assistants] == ["第一轮推理", "第二轮推理"]
+    else:
+        assert all("reasoning_content" not in message for message in assistants)
 
 
 def test_minimal_model_state_survives_sqlite_restart(tmp_path):

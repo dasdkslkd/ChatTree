@@ -62,6 +62,7 @@ class RunTimelineReducer:
         self._active_block_type: str | None = None
         self.answer = ""
         self.error_message = ""
+        self.provider_status: dict[str, Any] | None = None
         self.usage_info: dict[str, Any] | None = None
         self.generation_rate: dict[str, float] | None = None
         self.command_output = {"stdout": "", "stderr": ""}
@@ -133,12 +134,16 @@ class RunTimelineReducer:
             }
         elif event_type == "run_status_changed":
             self.status = str(payload["status"])
+        elif event_type == "provider_status":
+            self.provider_status = payload
         elif event_type == "run_stop_requested":
             self.status = "stopping"
         elif event_type == "run_finished":
             status = str(payload["status"])
             self.status = "complete" if status == "completed" else "error" if status == "failed" else "stopped"
             self.error_message = str(payload.get("error") or "")
+            if status != "failed":
+                self.provider_status = None
             self._promote_answer("")
 
     def snapshot(self) -> dict[str, Any]:
@@ -149,6 +154,9 @@ class RunTimelineReducer:
             if entry.get("type") == "tool_call":
                 call_id = str((entry.get("call") or {}).get("id") or "")
                 entries.append({"type": "tool_call", "call": call_by_id.get(call_id, deepcopy(entry["call"]))})
+            elif entry.get("type") == "compact":
+                if entry.get("summary_message_id"):
+                    entries.append(deepcopy(entry))
             else:
                 block = deepcopy(entry.get("block") or {})
                 block["streaming"] = self.status == "running"
@@ -162,6 +170,7 @@ class RunTimelineReducer:
             "result_overrides_by_call_id": deepcopy(self.result_overrides_by_call_id),
             "answer": self.answer,
             "error_message": self.error_message or None,
+            "provider_status": deepcopy(self.provider_status),
             "usage_info": deepcopy(self.usage_info),
             "generation_rate": deepcopy(self.generation_rate),
             "command_output": dict(self.command_output),
@@ -209,6 +218,7 @@ class RunTimelineReducer:
         reducer._active_block_type = str(snapshot.get("active_block_type") or "") or None
         reducer.answer = str(state.get("answer") or "")
         reducer.error_message = str(state.get("error_message") or "")
+        reducer.provider_status = deepcopy(state.get("provider_status"))
         reducer.usage_info = deepcopy(state.get("usage_info"))
         reducer.generation_rate = deepcopy(state.get("generation_rate"))
         reducer.command_output = deepcopy(state.get("command_output") or {"stdout": "", "stderr": ""})
@@ -221,6 +231,24 @@ class RunTimelineReducer:
         return reducer
 
     def _apply_message(self, payload: Mapping[str, Any]) -> None:
+        if payload.get("usage") and payload.get("subtype") != "compact_boundary":
+            self.usage_info = deepcopy(payload["usage"])
+        if payload.get("subtype") == "compact_boundary":
+            self.entries.append({
+                "type": "compact",
+                "id": f"compact:{payload['message_id']}",
+                "conversation_id": self.conversation_id,
+                "node_id": self.node_id,
+                "created_at": payload["created_at"],
+                **{key: payload["data"][key] for key in ("trigger", "pre_tokens", "messages_to_keep")},
+            })
+            self._active_block_type = None
+            return
+        if payload.get("subtype") == "compact_summary":
+            boundary_id = f"compact:{payload['data']['boundary_message_id']}"
+            item = next(entry for entry in reversed(self.entries) if entry.get("id") == boundary_id)
+            item.update(summary_message_id=payload["message_id"], content=self._text(payload["content"]))
+            return
         if payload.get("subtype") == "prune_summary":
             self.prune_summary = {
                 "id": payload["message_id"],
@@ -241,8 +269,6 @@ class RunTimelineReducer:
         tool_calls = list(payload.get("tool_calls") or [])
         if content and not has_streamed_text:
             self._append_text("content", content)
-        if payload.get("usage"):
-            self.usage_info = deepcopy(payload["usage"])
         for item in tool_calls:
             ref = int(item["ref"])
             provider_id = str(item["tool_call_id"])

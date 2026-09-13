@@ -1504,37 +1504,27 @@ export default function ChatPage() {
   scheduleConversationSyncRef.current = scheduleConversationSync;
 
   useEffect(() => {
-    // 流式 patch 按帧批量合并，避免每个 chunk 触发一次整树 setState。
-    let pendingPatches: TranscriptPatch[] = [];
+    // 数据立即归并，只有绘制等待动画帧，避免锁屏时积压完整过程快照。
     let flushFrame: number | null = null;
-    const flushPatches = () => {
+    const flushTranscript = () => {
       flushFrame = null;
-      if (pendingPatches.length === 0) return;
-      const patches = pendingPatches;
-      pendingPatches = [];
-      let state = transcriptStateRef.current;
-      const calibrations = new Set<string>();
+      setTranscriptItems(transcriptStateRef.current.items);
+    };
+    const applyPatch = (patch: TranscriptPatch) => {
+      const state = transcriptStateRef.current;
       const branchIds = getBranchNodeIds(useConversationStore.getState().treeData?.nodes ?? [], state.nodeId);
-      for (const patch of patches) {
-        const result = applyTranscriptPatch(state, patch, branchIds);
-        if (result.status !== 'ignored') state = result.state;
-        if (result.status === 'snapshot_needed') calibrations.add(patch.conversation_id);
+      const result = applyTranscriptPatch(state, patch, branchIds);
+      if (result.status === 'applied') {
+        transcriptStateRef.current = result.state;
+        if (flushFrame === null) flushFrame = requestAnimationFrame(flushTranscript);
       }
-      if (state !== transcriptStateRef.current) {
-        transcriptStateRef.current = state;
-        setTranscriptItems(state.items);
-      }
-      for (const conversationId of calibrations) {
-        void scheduleConversationSync(conversationId, {
+      if (result.status === 'snapshot_needed') {
+        void scheduleConversationSync(patch.conversation_id, {
           reason: 'transcript-patch-calibration',
           include: ['transcript'],
           messageRetries: 0,
         });
       }
-    };
-    const queuePatch = (patch: TranscriptPatch) => {
-      pendingPatches.push(patch);
-      if (flushFrame === null) flushFrame = requestAnimationFrame(flushPatches);
     };
     const unsubscribe = streamManager.onTranscriptPatch((patch, sourceRun) => {
       const visible = getCurrentVisibleTranscriptTip();
@@ -1544,7 +1534,7 @@ export default function ChatPage() {
       if (visible.tipNodeId !== patch.node_id) {
         const branchIds = getBranchNodeIds(useConversationStore.getState().treeData?.nodes ?? [], visible.tipNodeId);
         if (isPruneSummaryRun(sourceRun)) {
-          if (branchIds.has(patch.node_id)) queuePatch(patch);
+          if (branchIds.has(patch.node_id)) applyPatch(patch);
           return;
         }
         const targetLandedFromVisibleNode = patch.operations.some((operation) =>
@@ -1554,8 +1544,7 @@ export default function ChatPage() {
           && (operation.item.parent_node_id === visible.tipNodeId || sourceRun.anchorNodeId === visible.tipNodeId)
         );
         if (!targetLandedFromVisibleNode) return;
-        // 分支切换走即时全量校准路径：丢弃排队中的旧 patch，避免与异步快照竞态。
-        pendingPatches = [];
+        // 分支切换先取消待提交绘制，再走即时全量校准路径。
         if (flushFrame !== null) {
           cancelAnimationFrame(flushFrame);
           flushFrame = null;
@@ -1582,7 +1571,7 @@ export default function ChatPage() {
         })();
         return;
       }
-      queuePatch(patch);
+      applyPatch(patch);
     });
     return () => {
       if (flushFrame !== null) cancelAnimationFrame(flushFrame);

@@ -205,7 +205,7 @@ def build_run_event_data(
                 for value in artifact_outputs
             ]
         return canonical_run_event(event_type, data)
-    if event_type in TOOL_EVENT_TYPES:
+    if event_type in TOOL_EVENT_TYPES or event_type == "provider_status":
         payload = chunk.get("payload")
         if not isinstance(payload, dict):
             raise ValueError(f"{event_type} stream event requires payload")
@@ -328,13 +328,14 @@ async def _consume_chat_stream(
     chat_manager: ChatManager,
     run_manager: RunManager,
     stream_kwargs: Dict[str, Any],
-) -> tuple[RunStatus, Optional[str], bool, Optional[str]]:
+) -> tuple[RunStatus, Optional[str], bool, Optional[str], int]:
     """消费 send_message_stream 并把 chunk 写入 run 事件流。
-    返回 (终态, 错误信息, 是否可恢复网络错误, 已绑定节点)。"""
+    返回 (终态, 错误信息, 是否可恢复网络错误, 已绑定节点, 已重试次数)。"""
     final_status = RunStatus.COMPLETED
     final_error: str | None = None
     final_retryable = False
     bound_node_id: str | None = None
+    retry_count = int(stream_kwargs.get("initial_retry_count", 0))
     event_batcher = RunEventBatcher(run_manager, run.run_id)
     try:
         async for chunk in chat_manager.send_message_stream(**stream_kwargs):
@@ -346,6 +347,8 @@ async def _consume_chat_stream(
                 if await run_manager.is_stop_requested(run.run_id):
                     await chat_manager.stop_stream(bound_node_id)
             chunk_data = build_run_event_data(chunk, run_manager)
+            if chunk.get("event_type") == "provider_status":
+                retry_count = chunk["payload"]["retry_count"]
             if (
                 chunk_data is not None
                 and chunk_status not in _CHAT_TERMINAL_CHUNK_STATUSES
@@ -371,7 +374,7 @@ async def _consume_chat_stream(
         await event_batcher.flush()
     finally:
         await event_batcher.flush()
-    return final_status, final_error, final_retryable, bound_node_id
+    return final_status, final_error, final_retryable, bound_node_id, retry_count
 
 
 async def _produce_chat_run(
@@ -392,7 +395,7 @@ async def _produce_chat_run(
         provider_id=request.provider_id,
         model_id=request.model_id,
     ):
-        final_status, final_error, final_retryable, bound_node_id = await _consume_chat_stream(
+        final_status, final_error, final_retryable, bound_node_id, retry_count = await _consume_chat_stream(
             run=run,
             conversation_id=conversation_id,
             chat_manager=chat_manager,
@@ -453,7 +456,11 @@ async def _produce_chat_run(
     if continue_run is not None:
         try:
             continue_run = await run_manager.bind_target_node(continue_run.run_id, bound_node_id)
-            continue_status, continue_error, _retryable, _node_id = await _consume_chat_stream(
+            await run_manager.append_event(continue_run.run_id, canonical_run_event("provider_status", {
+                "phase": "retrying", "started_at": time(),
+                "retry_count": retry_count + 1, "error_code": None,
+            }))
+            continue_status, continue_error, _retryable, _node_id, _retry_count = await _consume_chat_stream(
                 run=continue_run,
                 conversation_id=conversation_id,
                 chat_manager=chat_manager,
@@ -474,6 +481,7 @@ async def _produce_chat_run(
                     "hidden_user_message": True,
                     "suppress_user_message": True,
                     "append_to_existing_node": True,
+                    "initial_retry_count": retry_count + 1,
                     "run_id": continue_run.run_id,
                 },
             )

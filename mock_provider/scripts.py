@@ -365,7 +365,7 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
     # 压缩和斜杠命令的提示词不是关键词；用现有 config.script 选择校验场景。
     "test_compact_summary": {
         0: [
-            VerifyContext("user", "Your task is to create a detailed summary of the conversation so far"),
+            VerifyContext("user", "Extract a durable memory record from the ENTIRE conversation"),
             VerifyContext("assistant", "MOCK_COMPACT_ORIGINAL"),
             Content("<analysis>仅用于生成摘要的草稿。</analysis>\n"
                     "<summary>MOCK_COMPACT_MEMORY：压缩后仍须保留的任务结论。</summary>"),
@@ -375,6 +375,49 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
     "test_after_compact": {
         0: [VerifyContext("user", "MOCK_COMPACT_MEMORY"),
             Content("已从实际请求中读取压缩摘要。"), Finish()],
+    },
+    # 阶段由实际请求中的摘要决定；压缩不执行、漏工具结果或旧上下文残留均拒绝。
+    "test_compact_loop": {
+        0: [
+            VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_1", present=False),
+            Content("MOCK_LOOP_ORIGINAL_1：先并行读取两份测试文件。"),
+            ToolCall("read", '{"path": "compact-loop-first.txt"}'),
+            ToolCall("read", '{"path": "compact-loop-second.txt"}'),
+            Finish("tool_calls", prompt_tokens=179_999, completion_tokens=1),
+        ],
+        1: [
+            VerifyContext("user", "Extract a durable memory record from the ENTIRE conversation"),
+            VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_1"),
+            VerifyToolResult("MOCK_LOOP_FILE_FIRST"),
+            VerifyToolResult("MOCK_LOOP_FILE_SECOND"),
+            Content("<summary>MOCK_COMPACT_LOOP_MEMORY_1：两份文件已读完，继续第二轮。</summary>"),
+            Finish(prompt_tokens=32, completion_tokens=10),
+        ],
+        2: [
+            VerifyContext("user", "MOCK_COMPACT_LOOP_MEMORY_1"),
+            VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_1", present=False),
+            VerifyContext("tool", "", present=False),
+            Content("MOCK_LOOP_ORIGINAL_2：第一次压缩已生效，再次读取第二份文件。"),
+            ToolCall("read", '{"path": "compact-loop-second.txt"}'),
+            Finish("tool_calls", prompt_tokens=179_999, completion_tokens=1),
+        ],
+        3: [
+            VerifyContext("user", "Extract a durable memory record from the ENTIRE conversation"),
+            VerifyContext("user", "MOCK_COMPACT_LOOP_MEMORY_1"),
+            VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_2"),
+            VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_1", present=False),
+            VerifyToolResult("MOCK_LOOP_FILE_SECOND"),
+            Content("<summary>MOCK_COMPACT_LOOP_MEMORY_2：第二轮文件已读完，直接给出最终结果。</summary>"),
+            Finish(prompt_tokens=32, completion_tokens=10),
+        ],
+        4: [
+            VerifyContext("user", "MOCK_COMPACT_LOOP_MEMORY_2"),
+            VerifyContext("user", "MOCK_COMPACT_LOOP_MEMORY_1", present=False),
+            VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_2", present=False),
+            VerifyContext("tool", "", present=False),
+            Content("同一运行内两次压缩完成，已读取最新摘要。"),
+            Finish(),
+        ],
     },
     "test_stream_resume_tail": {
         0: [VerifyContext("assistant", "test8 前半段。"),
@@ -555,6 +598,13 @@ def resolve_scenario(
     if keyword not in SCENARIOS:
         keyword = str(params.get("script") or DEFAULT_SCENARIO)
     round_index = tool_round_count(messages)
+    if keyword == "test_compact_loop":
+        memory_stage = max((
+            stage for stage in (1, 2)
+            if any(f"MOCK_COMPACT_LOOP_MEMORY_{stage}" in str(message.get("content") or "")
+                   for message in messages if message.get("role") == "user")
+        ), default=0)
+        round_index = memory_stage * 2 + int(str(content).startswith("CRITICAL: Respond with TEXT ONLY."))
     rounds = SCENARIOS.get(keyword, SCENARIOS[DEFAULT_SCENARIO])
     segments = rounds.get(round_index) or rounds.get(0) or []
     if keyword == "test_prune_summary" and str(content).startswith(

@@ -146,6 +146,46 @@ def _cc_finish(reason="stop"):
     return {"choices": [{"delta": {}, "finish_reason": reason}]}
 
 
+@pytest.mark.parametrize("finish_reason", ["tool_calls", "stop", None, "length"])
+def test_chat_tool_batch_matches_normalized_finish_reason(finish_reason):
+    from backend.core.model.providers.openai_compatible import OpenAICompatibleProvider
+
+    class Provider(_FaultyStreamProvider, OpenAICompatibleProvider):
+        pass
+
+    events = [
+        {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "call_wait", "type": "function",
+            "function": {"name": "agent", "arguments": '{"action":"wait","run_ids":'},
+        }]}}]},
+        {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "function": {"arguments": '["child_left","child_right"]}'},
+        }]}}]},
+        _cc_finish(finish_reason),
+        {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}},
+    ]
+    provider = Provider(_provider_config(), _route("openai_chat_completions"), sse_sequences=[(events, None)])
+
+    async def collect():
+        return [chunk async for chunk in provider.generate_response_stream("model", [_message()])]
+
+    chunks = asyncio.run(collect())
+    batches = [chunk for chunk in chunks if chunk.get("event_type") == "tool_calls_committed"]
+    complete = next(chunk for chunk in chunks if chunk["status"] == StreamStatus.COMPLETE)
+    assert complete["usage_info"]["total_tokens"] == 120
+    if finish_reason == "length":
+        assert not batches
+        assert complete["metadata"]["finish_reason"] == "length"
+    else:
+        assert len(batches) == 1
+        assert batches[0]["tool_calls"] == [{
+            "id": "call_wait", "type": "function",
+            "function": {"name": "agent", "arguments": '{"action":"wait","run_ids":["child_left","child_right"]}'},
+        }]
+        assert complete["metadata"]["finish_reason"] == "tool_calls"
+        assert chunks.index(batches[0]) < chunks.index(complete)
+
+
 def _resp_chunks(*args):
     """生成 Responses API 事件列表。
 
@@ -670,6 +710,15 @@ def test_auto_continue_triggers_on_error_chunk_with_retryable_metadata():
                         tokens_used=0,
                     )
                     yield StreamChunk(
+                        status=StreamStatus.CONTENT,
+                        event_type="provider_status",
+                        node_id="node-target",
+                        payload={
+                            "phase": "error", "started_at": 1.0,
+                            "retry_count": 2, "error_code": "NETWORK",
+                        },
+                    )
+                    yield StreamChunk(
                         status=StreamStatus.ERROR,
                         content=None,
                         node_id="node-target",
@@ -716,13 +765,17 @@ def test_auto_continue_triggers_on_error_chunk_with_retryable_metadata():
     assert len(chat_manager.calls) == 2
     assert chat_manager.calls[1]["content"] == "Continue from where you left off."
     assert chat_manager.calls[1]["append_to_existing_node"] is True
+    assert chat_manager.calls[1]["initial_retry_count"] == 3
     children = [
         item for item in run_manager.repository.list_runs("conv-1")
         if item.get("created_by_run_id")
     ]
     assert len(children) == 1
     assert children[0]["status"] == "completed"
-    assert run_manager.read_records(children[0]["run_id"], 0)
+    records = run_manager.read_records(children[0]["run_id"], 0)
+    retry = next(record for record in records if record["record_type"] == "provider_status")
+    assert retry["phase"] == "retrying"
+    assert retry["retry_count"] == 3
 
 
 def test_auto_continue_skips_when_no_bound_node():

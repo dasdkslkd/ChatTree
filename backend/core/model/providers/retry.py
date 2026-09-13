@@ -5,11 +5,16 @@ import socket
 import time
 import urllib.error
 from dataclasses import dataclass
+from contextlib import suppress
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Dict, Optional, TypeVar
+from functools import wraps
+from typing import Any, AsyncIterator, Callable, Dict, Optional, TypeVar
 
 import httpx
+
+from ...config.types import StreamChunk, StreamStatus
+from ..base import logger as provider_logger
 
 
 RETRYABLE_HTTP_STATUSES = {408, 409, 429, 500, 502, 503, 504, 529}
@@ -58,8 +63,80 @@ class RetryDecision:
     status: Optional[int] = None
     retry_after_seconds: Optional[float] = None
 
+    @property
+    def code(self) -> str:
+        return str(self.status) if self.status is not None else self.category.upper()
+
 
 T = TypeVar("T")
+
+
+def report_provider_status(generate):
+    """沿现有模型流报告静默等待和重试边界，计时刷新由界面完成。"""
+    @wraps(generate)
+    async def stream(self, model, messages, stream_controller=None, *args, **kwargs):
+        source = generate(self, model, messages, stream_controller, *args, **kwargs)
+        pending = None
+        started_at = time.time()
+        retry_count = stream_controller.retry_count if stream_controller else 0
+        error_code = None
+        visible_phase = None
+
+        def status_chunk(phase):
+            return StreamChunk(
+                status=StreamStatus.CONTENT,
+                event_type="provider_status",
+                node_id=stream_controller.node_id if stream_controller else None,
+                payload={
+                    "phase": phase,
+                    "started_at": started_at,
+                    "retry_count": retry_count,
+                    "error_code": error_code,
+                },
+            )
+
+        try:
+            while True:
+                pending = asyncio.create_task(anext(source))
+                if visible_phase is None:
+                    done, _ = await asyncio.wait({pending}, timeout=1.0)
+                    if not done:
+                        visible_phase = "waiting"
+                        yield status_chunk("waiting")
+                try:
+                    chunk = await pending
+                except StopAsyncIteration:
+                    break
+                if chunk.get("event_type") == "provider_status":
+                    phase = chunk["payload"]["phase"]
+                    if phase == "retry_wait":
+                        error_code = chunk["payload"]["error_code"]
+                        visible_phase = phase
+                    elif phase == "retrying":
+                        retry_count += 1
+                        if stream_controller:
+                            stream_controller.retry_count = retry_count
+                        started_at = time.time()
+                        visible_phase = None
+                    yield status_chunk(phase)
+                    continue
+                if chunk.get("status") == StreamStatus.ERROR:
+                    error_code = chunk["metadata"]["error_code"]
+                    yield status_chunk("error")
+                elif visible_phase is not None or error_code is not None:
+                    error_code = None
+                    yield status_chunk("active")
+                visible_phase = None
+                started_at = time.time()
+                yield chunk
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+            await source.aclose()
+
+    return stream
 
 
 def classify_retry_error(error: BaseException, policy: RetryPolicy | None = None) -> RetryDecision:
@@ -139,11 +216,32 @@ async def sleep_before_retry(
     failures: int,
     policy: RetryPolicy,
     decision: RetryDecision,
-) -> float:
+    *,
+    label: str,
+) -> AsyncIterator[StreamChunk]:
     delay = retry_delay_seconds(failures, policy, decision)
+    provider_logger.warning(
+        "%s failed [%s]; retry %s/%s in %.2fs",
+        label, decision.code, failures, policy.max_retries(stream=True), delay,
+    )
+    yield StreamChunk(
+        status=StreamStatus.CONTENT,
+        event_type="provider_status",
+        payload={
+            "phase": "retry_wait", "started_at": time.time(),
+            "retry_count": failures - 1, "error_code": decision.code,
+        },
+    )
     if delay > 0:
         await asyncio.sleep(delay)
-    return delay
+    yield StreamChunk(
+        status=StreamStatus.CONTENT,
+        event_type="provider_status",
+        payload={
+            "phase": "retrying", "started_at": time.time(),
+            "retry_count": failures, "error_code": decision.code,
+        },
+    )
 
 
 def _retry_after_seconds(headers: Any) -> Optional[float]:

@@ -375,10 +375,10 @@ def test_live_usage_and_rate_follow_model_rounds(tmp_path, monkeypatch):
                 if chunk.get("event_type") == "message_committed" and chunk["payload"].get("usage")
             ]
             assert [item["input_breakdown"] for item in committed_usage] == [first_sources, last_sources]
-            for event in usage_events:
-                live_usage = event["usage_info"]
-                if live_usage["source"] == "estimate":
-                    assert sum(live_usage["input_breakdown"].values()) == live_usage["input_tokens"]
+            # 来源拆分仍是字符估算；真实用量到达后，总量按真实上下文加增量校准。
+            assert sum(first_sources.values()) == usage_events[0]["usage_info"]["input_tokens"]
+            second_live = usage_events[-2]["usage_info"]
+            assert second_live["total_tokens"] > 4000
         finally:
             await manager.run_manager.close()
 
@@ -414,6 +414,73 @@ def test_missing_provider_usage_preserves_prompt_context(tmp_path):
             assert events[-1]["input_breakdown"]["user_input"] == 5
             restored = manager.get_conversation(conversation.metadata["id"])
             assert restored.nodes[restored.current_node_id]["usage"]["active_context_usage"]["total_tokens"] == events[-1]["total_tokens"]
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cache_usage", [
+    {"cached_tokens": 30_000},
+    {"cache_creation_input_tokens": 5_000, "cache_read_input_tokens": 25_000},
+])
+def test_unconfirmed_rounds_extend_last_reported_context(tmp_path, cache_usage):
+    from copy import deepcopy
+    from test_stream_tool_approval import FakeStreamingToolManager, make_tool_call
+
+    class Provider:
+        requests = []
+
+        async def generate_response_stream(self, model, messages, **kwargs):
+            self.requests.append(deepcopy(messages))
+            index = len(self.requests)
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="字" * 10)
+            if index < 4:
+                call = make_tool_call("filesystem__read_file", {"path": f"{index}.txt"})
+                call["id"] = f"call-{index}"
+                yield StreamChunk(status=StreamStatus.CONTENT, event_type="tool_calls_committed",
+                                  tool_calls=[call])
+            usage = None
+            if index in {1, 4}:
+                extra_cache = sum(cache_usage.get(key, 0) for key in (
+                    "cache_creation_input_tokens", "cache_read_input_tokens",
+                ))
+                usage = {"input_tokens": 39_000 - extra_cache, "output_tokens": 1_000,
+                         "total_tokens": 40_000, "source": "api", **cache_usage}
+            yield StreamChunk(status=StreamStatus.COMPLETE, usage_info=usage,
+                              metadata={"finish_reason": "tool_calls" if index < 4 else "stop"})
+
+    models = SequencedUsageModelManager()
+    models._provider = Provider()
+    manager = ChatManager(models, ChatStorage(storage_dir=str(tmp_path / "conversations")),
+                          PromptStorage(storage_dir=str(tmp_path / "prompts")), tool_manager=FakeStreamingToolManager())
+    manager.run_manager = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
+    conversation = manager.create_conversation("真实用量加未确认增量")
+
+    async def scenario():
+        try:
+            chunks = [chunk async for chunk in stream_run(
+                manager, conversation.metadata["id"], "读文件", model_id="fake-model",
+                parent_node_id=conversation.root_node_id,
+            )]
+            assert not [chunk for chunk in chunks if chunk.get("error")]
+            usage_events = [chunk["usage_info"] for chunk in chunks if chunk.get("event_type") == "usage_updated"]
+            assert len(usage_events) == 8
+            for index in range(1, 4):
+                previous_messages = [*models._provider.requests[index - 1], {"content": "字" * 10}]
+                added = manager._rough_token_count_for_messages(models._provider.requests[index]) - manager._rough_token_count_for_messages(previous_messages)
+                live = usage_events[index * 2]
+                assert live["total_tokens"] == usage_events[index * 2 - 1]["total_tokens"] + added + 10
+                assert all(live[key] == value for key, value in cache_usage.items())
+                assert live["total_tokens"] == sum(live.get(key, 0) for key in (
+                    "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+                ))
+            assert usage_events[-2]["total_tokens"] > 40_000
+            assert usage_events[-1]["total_tokens"] == 40_000
+            restored = manager.get_conversation(conversation.metadata["id"])
+            usage = restored.nodes[restored.current_node_id]["usage"]
+            assert usage["active_context_usage"]["total_tokens"] == 40_000
+            assert usage["turn_usage"]["total_tokens"] == sum(event["total_tokens"] for event in usage_events[1::2])
         finally:
             await manager.run_manager.close()
 

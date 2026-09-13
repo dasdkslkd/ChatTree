@@ -17,7 +17,7 @@ from ...config.types import (
     StreamStatus,
     StreamController,
 )
-from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry
+from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry, report_provider_status
 from .sse import StreamStopped, iter_sse_lines
 from .multimodal import to_openai_responses_content
 
@@ -189,7 +189,7 @@ class OpenAICompatibleProvider(BaseProvider):
             return self._resolved_chat_base[1] + path
         return self._api_base() + path
 
-    def _request_json(self, path: str, body: Dict[str, Any], timeout: int = 120) -> Dict[str, Any]:
+    def _request_json(self, path: str, body: Dict[str, Any], timeout: int = 1200) -> Dict[str, Any]:
         if self.route["protocol"] == ModelProtocol.OPENAI_CHAT_COMPLETIONS.value:
             self._probe_chat_endpoint(str(body.get("model") or ""))
         req = urllib.request.Request(
@@ -277,6 +277,7 @@ class OpenAICompatibleProvider(BaseProvider):
         usage_info = usage_from_openai(usage)
         return content, usage_total(usage_info, 0)
 
+    @report_provider_status
     async def generate_response_stream(
         self,
         model: str,
@@ -359,7 +360,6 @@ class OpenAICompatibleProvider(BaseProvider):
                 fallback_to_next_params = False
                 while True:
                     attempt_had_output = False
-                    tool_calls_emitted = False
                     try:
                         async for event in self._iter_sse_events(
                             self.route["endpoint"],
@@ -423,24 +423,6 @@ class OpenAICompatibleProvider(BaseProvider):
                             observed_finish_reason = choice.get("finish_reason")
                             if observed_finish_reason is not None:
                                 finish_reason = str(observed_finish_reason).strip().lower()
-                            if (
-                                finish_reason == "tool_calls"
-                                and tool_call_accumulator
-                                and not tool_calls_emitted
-                            ):
-                                tool_calls = self._finalize_openai_tool_calls(tool_call_accumulator)
-                                attempt_had_output = True
-                                tool_calls_emitted = True
-                                yield StreamChunk(
-                                    status=StreamStatus.CONTENT,
-                                    content=None,
-                                    node_id=stream_controller.node_id if stream_controller else None,
-                                    conversation_id=stream_controller.conversation_id if stream_controller else None,
-                                    error=None,
-                                    tokens_used=0,
-                                    event_type="tool_calls_committed",
-                                    tool_calls=tool_calls,
-                                )
                         if finish_reason is None and not attempt_had_output:
                             raise ConnectionError("upstream stream ended without finish_reason or output")
                         break
@@ -480,16 +462,11 @@ class OpenAICompatibleProvider(BaseProvider):
                         ):
                             raise
                         retry_failures += 1
-                        delay = await sleep_before_retry(
-                            retry_failures,
-                            stream_policy,
-                            decision,
-                        )
-                        logger.warning(
-                            f"Chat stream failed [{decision.category}] model={model} "
-                            f"retry {retry_failures}/{stream_policy.max_retries(stream=True)} "
-                            f"in {delay:.2f}s: {exc}"
-                        )
+                        async for retry_chunk in sleep_before_retry(
+                            retry_failures, stream_policy, decision,
+                            label=f"{self.route['provider_id']} {model}",
+                        ):
+                            yield retry_chunk
                         continue
                     except Exception as exc:
                         if stream_controller and await stream_controller.is_stopped():
@@ -511,16 +488,11 @@ class OpenAICompatibleProvider(BaseProvider):
                         ):
                             raise
                         retry_failures += 1
-                        delay = await sleep_before_retry(
-                            retry_failures,
-                            stream_policy,
-                            decision,
-                        )
-                        logger.warning(
-                            f"Chat stream failed [{decision.category}] model={model} "
-                            f"retry {retry_failures}/{stream_policy.max_retries(stream=True)} "
-                            f"in {delay:.2f}s: {exc}"
-                        )
+                        async for retry_chunk in sleep_before_retry(
+                            retry_failures, stream_policy, decision,
+                            label=f"{self.route['provider_id']} {model}",
+                        ):
+                            yield retry_chunk
                         continue
                 if fallback_to_next_params:
                     continue
@@ -534,6 +506,17 @@ class OpenAICompatibleProvider(BaseProvider):
             final_tool_calls = self._finalize_openai_tool_calls(tool_call_accumulator)
             if final_tool_calls and finish_reason in {None, "stop"}:
                 finish_reason = "tool_calls"
+            if final_tool_calls and finish_reason == "tool_calls":
+                yield StreamChunk(
+                    status=StreamStatus.CONTENT,
+                    content=None,
+                    node_id=stream_controller.node_id if stream_controller else None,
+                    conversation_id=stream_controller.conversation_id if stream_controller else None,
+                    error=None,
+                    tokens_used=0,
+                    event_type="tool_calls_committed",
+                    tool_calls=final_tool_calls,
+                )
             yield StreamChunk(
                 status=StreamStatus.COMPLETE,
                 content=None,
@@ -560,6 +543,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 f"Stream error [{self.route['protocol']}] model={model} "
                 f"provider={self.route['provider_id']}: {e}"
             )
+            decision = classify_retry_error(e)
             yield StreamChunk(
                 status=StreamStatus.ERROR,
                 content=None,
@@ -568,7 +552,10 @@ class OpenAICompatibleProvider(BaseProvider):
                 error=str(e) or e.__class__.__name__,
                 tokens_used=total_tokens,
                 usage_info=usage_info,
-                metadata={"retryable": classify_retry_error(e).retryable},
+                metadata={
+                    "retryable": decision.retryable,
+                    "error_code": decision.code,
+                },
             )
 
     async def _stream_responses_api(
@@ -867,12 +854,11 @@ class OpenAICompatibleProvider(BaseProvider):
                     retry_failures += 1
                     if last_response_id:
                         current_kwargs["previous_response_id"] = last_response_id
-                    delay = await sleep_before_retry(retry_failures, stream_policy, decision)
-                    logger.warning(
-                        f"Responses stream failed [{decision.category}] model={model} "
-                        f"retry {retry_failures}/{stream_policy.max_retries(stream=True)} "
-                        f"in {delay:.2f}s: {exc}"
-                    )
+                    async for retry_chunk in sleep_before_retry(
+                        retry_failures, stream_policy, decision,
+                        label=f"{self.route['provider_id']} {model}",
+                    ):
+                        yield retry_chunk
                     continue
                 except Exception as exc:
                     if stream_controller and await stream_controller.is_stopped():
@@ -895,12 +881,11 @@ class OpenAICompatibleProvider(BaseProvider):
                     retry_failures += 1
                     if last_response_id:
                         current_kwargs["previous_response_id"] = last_response_id
-                    delay = await sleep_before_retry(retry_failures, stream_policy, decision)
-                    logger.warning(
-                        f"Responses stream failed [{decision.category}] model={model} "
-                        f"retry {retry_failures}/{stream_policy.max_retries(stream=True)} "
-                        f"in {delay:.2f}s: {exc}"
-                    )
+                    async for retry_chunk in sleep_before_retry(
+                        retry_failures, stream_policy, decision,
+                        label=f"{self.route['provider_id']} {model}",
+                    ):
+                        yield retry_chunk
                     continue
             if fallback_to_next_params:
                 continue

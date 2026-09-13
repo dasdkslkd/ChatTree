@@ -9,7 +9,7 @@ from typing import List, Dict, Any, Optional, AsyncIterator
 from ..base import BaseProvider, logger
 from ..usage import estimated_usage, usage_from_anthropic, usage_total
 from ...config.types import Message, ModelRoute, StreamChunk, StreamStatus, StreamController
-from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry
+from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry, report_provider_status
 from .sse import StreamStopped, iter_sse_lines
 from .multimodal import to_anthropic_content
 
@@ -206,7 +206,7 @@ class AnthropicProvider(BaseProvider):
         data = json.dumps(body).encode()
         req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=1200) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             error_body = exc.read().decode("utf-8", errors="replace")
@@ -241,6 +241,7 @@ class AnthropicProvider(BaseProvider):
         return content, tokens
 
     # ── 流式生成（真流式：边读边输出） ──
+    @report_provider_status
     async def generate_response_stream(self, model: str, messages: List[Message],
                                        stream_controller: Optional[StreamController] = None,
                                        max_tokens: Optional[int] = None,
@@ -428,12 +429,11 @@ class AnthropicProvider(BaseProvider):
                     ):
                         raise
                     retry_failures += 1
-                    delay = await sleep_before_retry(retry_failures, stream_policy, decision)
-                    logger.warning(
-                        f"Anthropic stream failed before output; retrying "
-                        f"{retry_failures}/{stream_policy.max_retries(stream=True)} "
-                        f"in {delay:.2f}s: {exc}"
-                    )
+                    async for retry_chunk in sleep_before_retry(
+                        retry_failures, stream_policy, decision,
+                        label=f"{self.route['provider_id']} {model}",
+                    ):
+                        yield retry_chunk
 
             if usage_info is None:
                 usage_info = estimated_usage(total_tokens)
@@ -528,13 +528,17 @@ class AnthropicProvider(BaseProvider):
             )
         except Exception as e:
             logger.error(f"Anthropic stream error: {e}")
+            decision = classify_retry_error(e)
             yield StreamChunk(
                 status=StreamStatus.ERROR, content=None,
                 node_id=stream_controller.node_id if stream_controller else None,
                 conversation_id=stream_controller.conversation_id if stream_controller else None,
                 error=str(e) or e.__class__.__name__, tokens_used=total_tokens,
                 usage_info=usage_info,
-                metadata={"retryable": classify_retry_error(e).retryable},
+                metadata={
+                    "retryable": decision.retryable,
+                    "error_code": decision.code,
+                },
             )
 
     def _openai_tool_to_anthropic_tool(self, tool: Dict[str, Any]) -> Dict[str, Any]:

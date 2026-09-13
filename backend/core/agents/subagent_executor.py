@@ -637,6 +637,11 @@ class SubagentExecutor:
                     round_output_items.append(output_item)
                     continue
                 event_type = str(chunk.get("event_type") or "")
+                if event_type == "provider_status":
+                    await self.run_manager.append_event(
+                        run_id, canonical_run_event(event_type, chunk["payload"]),
+                    )
+                    continue
                 if event_type in STREAM_TEXT_EVENT_TYPES:
                     text = str(chunk.get("text") or "")
                     if text:
