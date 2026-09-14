@@ -170,7 +170,9 @@ class ApprovalPersistenceProvider:
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="done",
+                content=None,
+                event_type="content_delta",
+                text="done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -211,7 +213,9 @@ class PlainAssistantProvider:
         )
         yield StreamChunk(
             status=StreamStatus.CONTENT,
-            content="plain response",
+            content=None,
+            event_type="content_delta",
+            text="plain response",
             node_id=stream_controller.node_id,
             conversation_id=stream_controller.conversation_id,
             error=None,
@@ -279,7 +283,9 @@ class ParallelToolSnapshotProvider:
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="done",
+                content=None,
+                event_type="content_delta",
+                text="done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -329,7 +335,9 @@ class SequentialToolProvider:
         else:
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
-                content="done",
+                content=None,
+                event_type="content_delta",
+                text="done",
                 node_id=stream_controller.node_id,
                 conversation_id=stream_controller.conversation_id,
                 error=None,
@@ -780,7 +788,11 @@ async def _main_chat_allows_more_than_five_tool_rounds(tmp_path):
 
     assert provider.calls == 7
     assert not any(chunk.get("status") == StreamStatus.ERROR for chunk in chunks)
-    assert any(chunk.get("content") == "done" for chunk in chunks)
+    assert any(
+        chunk.get("event_type") == "process_content_delta"
+        and chunk.get("text") == "done"
+        for chunk in chunks
+    )
 
 
 def test_main_chat_allows_more_than_five_tool_rounds(tmp_path):
