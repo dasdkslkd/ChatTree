@@ -291,8 +291,7 @@ class OpenAICompatibleProvider(BaseProvider):
         thinking_enabled: Optional[bool] = None,
         **kwargs
     ) -> AsyncIterator[StreamChunk]:
-        total_content = ""
-        total_reasoning = ""
+        has_content = False
         total_tokens = 0
         usage_info = None
 
@@ -309,8 +308,6 @@ class OpenAICompatibleProvider(BaseProvider):
                     reasoning_effort=reasoning_effort,
                     extra_kwargs=kwargs,
                 ):
-                    if chunk.get("event_type") == "content_delta":
-                        total_content += str(chunk.get("text") or "")
                     if chunk["status"] in {StreamStatus.COMPLETE, StreamStatus.ERROR, StreamStatus.STOPPED}:
                         usage_info = chunk.get("usage_info") or usage_info
                         total_tokens = chunk.get("tokens_used") or total_tokens
@@ -392,7 +389,6 @@ class OpenAICompatibleProvider(BaseProvider):
                             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                             if reasoning:
                                 attempt_had_output = True
-                                total_reasoning += reasoning
                                 yield StreamChunk(
                                     status=StreamStatus.CONTENT,
                                     content=None,
@@ -407,7 +403,7 @@ class OpenAICompatibleProvider(BaseProvider):
                             content = delta.get("content") or ""
                             if content:
                                 attempt_had_output = True
-                                total_content += content
+                                has_content = True
                                 token_delta = int(len(content.split()) * 1.3)
                                 total_tokens += token_delta
                                 yield StreamChunk(
@@ -498,7 +494,7 @@ class OpenAICompatibleProvider(BaseProvider):
                     continue
                 break
 
-            if last_error and not total_content and usage_info is None and not attempts:
+            if last_error and not has_content and usage_info is None and not attempts:
                 raise last_error
 
             if usage_info is None:

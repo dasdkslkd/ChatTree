@@ -30,6 +30,11 @@ let scenario = 'reconnect';
 let signalStopStreamReady;
 let releaseStopStream;
 let pollDiscoveredRun;
+let frozenStatus;
+let signalFrozenStreamReady;
+let releaseFrozenStream;
+let frozenControllerSignal;
+let beforeListReturn;
 const messageApi = {
   async startRun() {
     calls.start += 1;
@@ -46,6 +51,10 @@ const messageApi = {
 const runsApi = {
   async get(runId) {
     calls.status.push(runId);
+    if (scenario === 'frozen') {
+      return { run_id: runId, conversation_id: 'conv-1', kind: 'chat',
+        status: frozenStatus, target_node_id: 'node-1', anchor_node_id: 'node-old' };
+    }
     if (scenario.startsWith('continuation')) {
       return {
         run_id: runId, conversation_id: 'conv-1', kind: 'chat', status: scenario === 'continuation-active' ? 'running' : 'completed',
@@ -54,8 +63,41 @@ const runsApi = {
     }
     return { run_id: runId, status: 'running' };
   },
+  async listConversation() {
+    await beforeListReturn?.();
+    return [await this.get('run-1')];
+  },
   async *attach(runId, options = {}) {
     calls.attach.push(runId);
+    if (scenario === 'frozen') {
+      if (calls.attach.length === 1) {
+        frozenControllerSignal = options.signal;
+        yield {
+          type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 1,
+          operations: [{ op: 'upsert', index: 0, item: {
+            type: 'assistant_process', run_id: runId, status: 'running', blocks: [],
+          } }],
+        };
+        await new Promise(resolve => { releaseFrozenStream = resolve; signalFrozenStreamReady(); });
+        // 已解码但尚未分发的旧片，取消网络请求后仍可能到达消费者。
+        yield {
+          type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 2,
+          operations: [{ op: 'upsert', index: 0, item: {
+            type: 'assistant_answer', content: '过期片段',
+          } }],
+        };
+      } else {
+        yield {
+          type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 3,
+          run_id: runId, reset: true, terminal: true, base_revision: null,
+          operations: [
+            { op: 'upsert', index: 0, item: { type: 'run_status', run_id: runId, status: frozenStatus } },
+            { op: 'upsert', index: 1, item: { type: 'assistant_answer', content: '规范终态正文' } },
+          ],
+        };
+      }
+      return;
+    }
     if (scenario === 'prune') {
       yield {
         type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'source', revision: 1,
@@ -213,6 +255,55 @@ async function main() {
       { status: 'stopped', drained: true },
     );
 
+    for (const [persistedStatus, expectedStatus] of [['completed', 'completed'], ['failed', 'error'], ['cancelled', 'stopped']]) {
+      scenario = 'frozen';
+      frozenStatus = 'running';
+      calls.attach.length = 0;
+      const frozenManager = new StreamManager();
+      const observedText = [];
+      const completions = [];
+      frozenManager.onTranscriptPatch(patch => {
+        for (const operation of patch.operations) {
+          if (operation.op === 'upsert' && operation.item.type === 'assistant_answer') observedText.push(operation.item.content);
+        }
+      });
+      frozenManager.onFinish(info => completions.push(info));
+      const ready = new Promise(resolve => { signalFrozenStreamReady = resolve; });
+      const frozenStream = frozenManager.startStream('conv-1', { content: '冻结恢复' }, '冻结恢复');
+      await ready;
+      assert.equal(await frozenManager.reconcileRuns('conv-1', []), 1);
+      assert.equal(calls.attach.length, 1, '运行尚未结束时保留原订阅');
+      frozenStatus = persistedStatus;
+      assert.equal(await frozenManager.reconcileRuns('conv-1', []), 0);
+      assert.deepEqual(calls.attach, ['run-1', 'run-1'], '冻结期间结束后必须读到规范终态');
+      assert.equal(frozenControllerSignal.aborted, true, '重新读取前取消旧订阅所有权');
+      assert.deepEqual(observedText, ['规范终态正文']);
+      releaseFrozenStream();
+      await frozenStream;
+      assert.deepEqual(observedText, ['规范终态正文'], '失去所有权的旧片不能覆盖终态');
+      assert.equal(completions.length, 1, '旧订阅退出不能重复通知终态');
+      assert.equal(completions[0].drained, true);
+      assert.equal(frozenManager.getConversationStates('conv-1')[0].status, expectedStatus);
+      await frozenManager.reconcileRuns('conv-1', []);
+      assert.equal(calls.attach.length, 2, '已消费终态后不重复重新订阅');
+    }
+
+    scenario = 'frozen';
+    frozenStatus = 'running';
+    calls.attach.length = 0;
+    const racingManager = new StreamManager();
+    const racingCompletions = [];
+    racingManager.onFinish(info => racingCompletions.push(info));
+    const racingReady = new Promise(resolve => { signalFrozenStreamReady = resolve; });
+    const racingStream = racingManager.startStream('conv-1', { content: '终态与查询并发' });
+    await racingReady;
+    frozenStatus = 'completed';
+    beforeListReturn = async () => { releaseFrozenStream(); await racingStream; };
+    await racingManager.reconcileRuns('conv-1', []);
+    beforeListReturn = null;
+    assert.equal(calls.attach.length, 1, '状态查询期间原订阅已经结束时不再重新订阅');
+    assert.equal(racingCompletions.length, 1);
+
     scenario = 'continuation';
     calls.attach.length = 0;
     const continuationManager = new StreamManager();
@@ -251,6 +342,7 @@ async function main() {
     await planManager.startPlanActionStream('conv-1', 'node-1', 'answer', async function* () {
       yield {
         type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 1,
+        run_id: 'plan-run', base_revision: null, reset: true,
         operations: [{ op: 'upsert', index: 0, item: {
           type: 'assistant_process', run_id: 'plan-run', status: 'complete', blocks: [],
         } }],

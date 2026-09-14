@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from tempfile import SpooledTemporaryFile
 from typing import Any, Iterable, Mapping
 
 from backend.core.chat.tool_result_format import tool_result_preview
 from backend.core.persistence.blob_store import BlobStore
 from backend.core.tool_visibility import is_housekeeping_tool
 from .events import RECORD_TYPES, TRANSIENT_EVENT_TYPES, validate_record_payload, validate_transient_event
-from .projector import resolve_text
+from .projector import INLINE_TEXT_LIMIT, resolve_text
 
 
 TIMELINE_SNAPSHOT_VERSION = 3
@@ -60,6 +61,9 @@ class RunTimelineReducer:
         self.tool_calls: list[dict[str, Any]] = []
         self._tool_call_by_ref: dict[int, dict[str, Any]] = {}
         self._active_block_type: str | None = None
+        self._text_buffer = SpooledTemporaryFile(
+            max_size=INLINE_TEXT_LIMIT, mode="w+", encoding="utf-8", newline="\n",
+        )
         self.answer = ""
         self.error_message = ""
         self.provider_status: dict[str, Any] | None = None
@@ -74,7 +78,16 @@ class RunTimelineReducer:
         self.result_call_ids_seen: set[str] = set()
         self.blobs = blobs
 
-    def apply(self, event: dict[str, Any]) -> None:
+    def __del__(self) -> None:
+        self._text_buffer.close()
+
+    def _current_text(self) -> str:
+        self._text_buffer.seek(0)
+        content = self._text_buffer.read()
+        self._text_buffer.seek(0, 2)
+        return content
+
+    def apply(self, event: dict[str, Any]) -> tuple[str, str] | None:
         payload = dict(event)
         payload.pop("stream_revision", None)
         payload.pop("record_index", None)
@@ -103,9 +116,9 @@ class RunTimelineReducer:
                 self.generation_rate = dict(rate)
             self.usage_info = dict(payload)
         elif event_type == "reasoning_delta":
-            self._append_text("reasoning", str(payload["text"]))
+            return self._append_text("reasoning", str(payload["text"]))
         elif event_type in {"content_delta", "process_content_delta"}:
-            self._append_text("content", str(payload["text"]))
+            return self._append_text("content", str(payload["text"]))
         elif event_type == "tool_execution_started":
             self._update_tool(payload, status="running")
         elif event_type == "tool_progress":
@@ -147,18 +160,21 @@ class RunTimelineReducer:
             self._promote_answer("")
 
     def snapshot(self) -> dict[str, Any]:
-        calls = [deepcopy(call) for call in self.tool_calls]
+        """生成同步展示用状态；跨事件持有的独立快照由 export 复制。"""
+        calls = [dict(call) for call in self.tool_calls]
         call_by_id = {str(call.get("id") or ""): call for call in calls}
         entries: list[dict[str, Any]] = []
         for entry in self.entries:
             if entry.get("type") == "tool_call":
                 call_id = str((entry.get("call") or {}).get("id") or "")
-                entries.append({"type": "tool_call", "call": call_by_id.get(call_id, deepcopy(entry["call"]))})
+                entries.append({"type": "tool_call", "call": call_by_id[call_id]})
             elif entry.get("type") == "compact":
                 if entry.get("summary_message_id"):
-                    entries.append(deepcopy(entry))
+                    entries.append(dict(entry))
             else:
-                block = deepcopy(entry.get("block") or {})
+                block = dict(entry.get("block") or {})
+                if entry is self.entries[-1] and self._active_block_type is not None:
+                    block["content"] = self._current_text()
                 block["streaming"] = self.status == "running"
                 entries.append({"type": "block", "block": block})
         return {
@@ -167,17 +183,17 @@ class RunTimelineReducer:
             "assistant_message_id": self.assistant_message_id,
             "entries": entries,
             "tool_calls": calls,
-            "result_overrides_by_call_id": deepcopy(self.result_overrides_by_call_id),
+            "result_overrides_by_call_id": self.result_overrides_by_call_id,
             "answer": self.answer,
             "error_message": self.error_message or None,
-            "provider_status": deepcopy(self.provider_status),
-            "usage_info": deepcopy(self.usage_info),
-            "generation_rate": deepcopy(self.generation_rate),
+            "provider_status": self.provider_status,
+            "usage_info": self.usage_info,
+            "generation_rate": self.generation_rate,
             "command_output": dict(self.command_output),
-            "workflow_phases": deepcopy(self.workflow_phases),
-            "workflow_logs": deepcopy(self.workflow_logs),
-            "run_result": deepcopy(self.run_result),
-            "prune_summary": deepcopy(self.prune_summary),
+            "workflow_phases": self.workflow_phases,
+            "workflow_logs": self.workflow_logs,
+            "run_result": self.run_result,
+            "prune_summary": self.prune_summary,
         }
 
     def export(self, revision: int) -> dict[str, Any]:
@@ -190,7 +206,7 @@ class RunTimelineReducer:
             "node_id": self.node_id,
             "active_block_type": self._active_block_type,
             "result_call_ids_seen": sorted(self.result_call_ids_seen),
-            "state": self.snapshot(),
+            "state": deepcopy(self.snapshot()),
         }
 
     @classmethod
@@ -216,6 +232,10 @@ class RunTimelineReducer:
             if isinstance(call.get("call_index"), int)
         }
         reducer._active_block_type = str(snapshot.get("active_block_type") or "") or None
+        if reducer._active_block_type is not None:
+            block = reducer.entries[-1]["block"]
+            reducer._text_buffer.write(block["content"])
+            block["content"] = ""
         reducer.answer = str(state.get("answer") or "")
         reducer.error_message = str(state.get("error_message") or "")
         reducer.provider_status = deepcopy(state.get("provider_status"))
@@ -234,6 +254,7 @@ class RunTimelineReducer:
         if payload.get("usage") and payload.get("subtype") != "compact_boundary":
             self.usage_info = deepcopy(payload["usage"])
         if payload.get("subtype") == "compact_boundary":
+            self._seal_text()
             self.entries.append({
                 "type": "compact",
                 "id": f"compact:{payload['message_id']}",
@@ -261,6 +282,7 @@ class RunTimelineReducer:
         if payload["role"] != "assistant" or self.prune_summary is not None:
             return
         has_streamed_text = self._active_block_type is not None
+        self._seal_text()
         self.assistant_message_id = str(payload["message_id"])
         reasoning = payload.get("reasoning")
         if isinstance(reasoning, Mapping) and not has_streamed_text:
@@ -269,6 +291,7 @@ class RunTimelineReducer:
         tool_calls = list(payload.get("tool_calls") or [])
         if content and not has_streamed_text:
             self._append_text("content", content)
+        self._seal_text()
         for item in tool_calls:
             ref = int(item["ref"])
             provider_id = str(item["tool_call_id"])
@@ -299,24 +322,33 @@ class RunTimelineReducer:
             self._promote_answer(content)
         self._active_block_type = None
 
-    def _append_text(self, block_type: str, content: str) -> None:
+    def _append_text(self, block_type: str, content: str) -> tuple[str, str] | None:
         if not content:
             return
-        if self._active_block_type == block_type and self.entries:
-            block = self.entries[-1].get("block")
-            if isinstance(block, dict):
-                block["content"] = str(block.get("content") or "") + content
-                return
+        if self._active_block_type == block_type:
+            self._text_buffer.write(content)
+            return str(self.entries[-1]["block"]["id"]), content
+        self._seal_text()
         block = {
             "type": block_type,
             "id": f"{block_type}:{self.run_id}:{len(self.entries)}",
-            "content": content,
+            "content": "",
             "streaming": True,
         }
         self.entries.append({"type": "block", "block": block})
         self._active_block_type = block_type
+        self._text_buffer.write(content)
+        return str(block["id"]), content
+
+    def _seal_text(self) -> None:
+        if self._active_block_type is not None:
+            self.entries[-1]["block"]["content"] = self._current_text()
+            self._text_buffer.seek(0)
+            self._text_buffer.truncate()
+            self._active_block_type = None
 
     def _promote_answer(self, fallback: str) -> None:
+        self._seal_text()
         if self.entries:
             block = self.entries[-1].get("block")
             if isinstance(block, dict) and block.get("type") == "content":
@@ -386,7 +418,7 @@ def project_timeline(
     run: dict[str, Any],
     records: list[dict[str, Any]],
     *,
-    transient_events: list[dict[str, Any]] | None = None,
+    transient_events: Iterable[dict[str, Any]] | None = None,
     blobs: BlobStore | None = None,
 ) -> dict[str, Any]:
     run_id = str(run.get("run_id") or run.get("id") or "")
@@ -399,9 +431,10 @@ def project_timeline(
         blobs=blobs,
     )
     source: Iterable[dict[str, Any]] = transient_events or records
+    revision = 0
     for item in source:
         reducer.apply(item)
-    revision = len(transient_events) if transient_events else len(records)
+        revision += 1
     return reducer.export(revision)
 
 

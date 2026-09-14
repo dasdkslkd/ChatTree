@@ -60,7 +60,11 @@ def _notification_patch(
         "type": "transcript_patch",
         "conversation_id": conversation_id,
         "node_id": node_id,
-        "revision": assembler.next_revision(conversation_id, node_id),
+        "run_id": None,
+        "revision": 0,
+        "base_revision": None,
+        "reset": False,
+        "terminal": False,
         "operations": operations,
     }
 

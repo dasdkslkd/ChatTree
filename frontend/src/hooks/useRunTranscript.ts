@@ -12,7 +12,7 @@ const EMPTY_TRANSCRIPT_STATE: TranscriptState = {
   conversationId: null,
   nodeId: null,
   revision: 0,
-  nodeRevisions: {},
+  runRevisions: {},
   items: [],
 };
 

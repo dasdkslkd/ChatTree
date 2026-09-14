@@ -3,8 +3,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import uuid
-from copy import deepcopy
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -36,6 +36,34 @@ class RunJournal:
         safe_run = self._safe_id(run_id, "run_id")
         return self.root / safe_conversation / "runs" / f"{safe_run}.jsonl"
 
+    @staticmethod
+    def open_stream() -> sqlite3.Connection:
+        """实时回放的临时磁盘存储；规范日志仍是唯一恢复事实。"""
+        stream = sqlite3.connect("", isolation_level=None, check_same_thread=False)
+        stream.executescript(
+            "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
+            "PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;"
+            "CREATE TABLE events (revision INTEGER PRIMARY KEY, payload TEXT NOT NULL);"
+        )
+        return stream
+
+    @staticmethod
+    def append_stream(stream: sqlite3.Connection, events: Iterable[dict[str, Any]]) -> None:
+        stream.executemany(
+            "INSERT INTO events (revision, payload) VALUES (?, ?)",
+            ((event["stream_revision"], json.dumps(event, ensure_ascii=False)) for event in events),
+        )
+
+    @staticmethod
+    def read_stream(
+        stream: sqlite3.Connection, from_revision: int = 0, limit: int = -1,
+    ) -> Iterable[dict[str, Any]]:
+        for row in stream.execute(
+            "SELECT payload FROM events WHERE revision >= ? ORDER BY revision LIMIT ?",
+            (from_revision, limit),
+        ):
+            yield json.loads(row[0])
+
     def journal_key(self, conversation_id: str, run_id: str) -> str:
         path = self.path_for(conversation_id, run_id)
         return path.relative_to(self.root).as_posix()
@@ -51,10 +79,11 @@ class RunJournal:
             raise ValueError(f"run journal already exists for {run_id}")
         rows: list[list[Any]] = []
         sequence = RunEventSequence()
-        for index, record in enumerate(records):
-            row = encode_record_row(index, record)
-            sequence.append(row)
-            rows.append(row)
+        with sequence.batch():
+            for index, record in enumerate(records):
+                row = encode_record_row(index, record)
+                sequence.append(row)
+                rows.append(row)
         if not rows or rows[0][1] != "run_opened":
             raise ValueError("run journal must be created with run_opened")
 
@@ -105,21 +134,20 @@ class RunJournal:
             self._read_rows(path)
             sequence = self._state_by_path[path]
 
-        staged = deepcopy(sequence)
         rows: list[list[Any]] = []
-        for record in records:
-            row = encode_record_row(staged.next_index, record)
-            staged.append(row)
-            rows.append(row)
-        if not rows:
-            return []
-        with path.open("a", encoding="utf-8", newline="\n") as handle:
-            for row in rows:
-                handle.write(self._json(row) + "\n")
-            if durable:
-                handle.flush()
-                os.fsync(handle.fileno())
-        self._state_by_path[path] = staged
+        with sequence.batch():
+            for record in records:
+                row = encode_record_row(sequence.next_index, record)
+                sequence.append(row)
+                rows.append(row)
+            if not rows:
+                return []
+            with path.open("a", encoding="utf-8", newline="\n") as handle:
+                for row in rows:
+                    handle.write(self._json(row) + "\n")
+                if durable:
+                    handle.flush()
+                    os.fsync(handle.fileno())
         return [decode_record_row(row) for row in rows]
 
     def flush(self, conversation_id: str, run_id: str) -> None:
@@ -234,8 +262,9 @@ class RunJournal:
         if not rows:
             raise ValueError("run journal is empty")
         sequence = RunEventSequence()
-        for row in rows:
-            sequence.append(row)
+        with sequence.batch():
+            for row in rows:
+                sequence.append(row)
         self._state_by_path[path] = sequence
         return rows
 

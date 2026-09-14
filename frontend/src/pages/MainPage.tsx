@@ -304,7 +304,7 @@ export default function ChatPage() {
     conversationId: null,
     nodeId: null,
     revision: 0,
-    nodeRevisions: {},
+    runRevisions: {},
     items: [],
   });
   if (!transcriptRequestCoordinatorRef.current) {
@@ -673,7 +673,7 @@ export default function ChatPage() {
   ) => {
     if (!conversationId || !tipNodeId) {
       transcriptRequestCoordinatorRef.current?.cancelActive();
-      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, nodeRevisions: {}, items: [] };
+      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, runRevisions: {}, items: [] };
       setTranscriptItems([]);
       setTranscriptError(null);
       setTranscriptLoading(false);
@@ -990,7 +990,7 @@ export default function ChatPage() {
     const conversationId = currentConversation?.id;
     if (!conversationId || !selectedBranchTipId) {
       transcriptRequestCoordinatorRef.current?.cancelActive();
-      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, nodeRevisions: {}, items: [] };
+      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, runRevisions: {}, items: [] };
       setTranscriptItems([]);
       setTranscriptError(null);
       setTranscriptLoading(false);

@@ -193,6 +193,7 @@ def test_transcript_patch_session_feed_records_perf_span(tmp_path):
             run,
         )
         patch = session.feed({
+            "stream_revision": 0,
             "event_type": "process_content_delta",
             "text": "hello",
         })

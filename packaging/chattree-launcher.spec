@@ -66,8 +66,11 @@ a = Analysis(
     noarchive=False,
 )
 unicodedata_binary = Path(sys.base_prefix) / "DLLs" / "unicodedata.pyd"
+sqlite3_binary = Path(sys.base_prefix) / "Library" / "bin" / "sqlite3.dll"
 if unicodedata_binary.exists():
     a.binaries.append(("unicodedata.pyd", str(unicodedata_binary), "EXTENSION"))
+if sqlite3_binary.exists():
+    a.binaries.append(("sqlite3.dll", str(sqlite3_binary), "BINARY"))
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 if ONE_DIR:

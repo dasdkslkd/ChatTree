@@ -374,15 +374,16 @@ class SQLiteRunRepository:
     def commit_records(self, run_id: str, rows: list[list[Any]]) -> dict[str, Any]:
         sequence = RunEventSequence()
         records: list[dict[str, Any]] = []
-        for row in rows:
-            sequence.append(row)
-            records.append(
-                {
-                    "record_index": int(row[0]),
-                    "record_type": str(row[1]),
-                    **dict(row[2]),
-                }
-            )
+        with sequence.batch():
+            for row in rows:
+                sequence.append(row)
+                records.append(
+                    {
+                        "record_index": int(row[0]),
+                        "record_type": str(row[1]),
+                        **dict(row[2]),
+                    }
+                )
         sequence.validate_complete()
         blobs = BlobStore(self.persistence)
         with self.persistence.connect() as conn:

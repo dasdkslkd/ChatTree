@@ -176,12 +176,15 @@ export type TranscriptItem =
 export type TranscriptPatchOperation =
   // 下标相对于增量所属节点（运行视图则相对于该运行），不包含祖先历史。
   | { op: 'upsert'; item: TranscriptItem; index: number }
-  | { op: 'remove'; id: string };
+  | { op: 'remove'; id: string }
+  | { op: 'append_text'; id: string; block_id: string; text: string };
 
 export interface TranscriptSnapshot {
   conversation_id: string;
   node_id: string | null;
   revision: number;
+  // null 表示该运行已完成，快照包含它的最终内容。
+  run_revisions: Record<string, number | null>;
   items: TranscriptItem[];
 }
 
@@ -189,7 +192,11 @@ export interface TranscriptPatch {
   type: 'transcript_patch';
   conversation_id: string;
   node_id: string | null;
+  run_id: string | null;
   revision: number;
+  base_revision: number | null;
+  reset: boolean;
+  terminal: boolean;
   operations: TranscriptPatchOperation[];
 }
 

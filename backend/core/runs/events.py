@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
@@ -483,20 +485,46 @@ class RunEventSequence:
     next_index: int = 0
     opened: bool = False
     finished: bool = False
-    message_ids: set[str] = field(default_factory=set)
-    tool_call_ids: set[str] = field(default_factory=set)
-    declared_refs: set[int] = field(default_factory=set)
-    started_refs: set[int] = field(default_factory=set)
-    result_refs: set[int] = field(default_factory=set)
+    declared_count: int = 0
+    result_count: int = 0
     stop_requested: bool = False
-    approval_requests: set[str] = field(default_factory=set)
-    approval_resolutions: set[str] = field(default_factory=set)
     current_status: str = RunStatus.RUNNING.value
     run_result_seen: bool = False
     open_workflow_phases: list[str] = field(default_factory=list)
     has_final_assistant: bool = False
     has_prune_summary: bool = False
-    compact_boundaries: set[str] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        self._index = sqlite3.connect("", isolation_level=None, check_same_thread=False)
+        self._index.executescript(
+            "PRAGMA synchronous=OFF; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;"
+            "CREATE TABLE seen (kind TEXT, value TEXT, PRIMARY KEY (kind, value)) WITHOUT ROWID;"
+        )
+
+    def __del__(self) -> None:
+        self._index.close()
+
+    def _seen(self, kind: str, value: str | int) -> bool:
+        return self._index.execute(
+            "SELECT 1 FROM seen WHERE kind = ? AND value = ?", (kind, str(value)),
+        ).fetchone() is not None
+
+    def _remember(self, kind: str, value: str | int) -> None:
+        self._index.execute("INSERT INTO seen VALUES (?, ?)", (kind, str(value)))
+
+    @contextmanager
+    def batch(self):
+        """追加失败只回滚本批索引和标量状态，不复制已完成历史。"""
+        before = {**vars(self), "open_workflow_phases": self.open_workflow_phases.copy()}
+        self._index.execute("SAVEPOINT append_batch")
+        try:
+            yield self
+        except BaseException:
+            self._index.execute("ROLLBACK TO append_batch")
+            vars(self).update(before)
+            raise
+        finally:
+            self._index.execute("RELEASE append_batch")
 
     def append(self, row: Any) -> None:
         record = decode_record_row(row)
@@ -537,15 +565,15 @@ class RunEventSequence:
             raise ValueError("run_result must be followed by run_finished")
         if record_type == "message_committed":
             message_id = str(data["message_id"])
-            if message_id in self.message_ids:
+            if self._seen("message", message_id):
                 raise ValueError(f"message_id may appear only once: {message_id}")
-            self.message_ids.add(message_id)
+            self._remember("message", message_id)
             subtype = str(data.get("subtype") or "")
             if subtype == "compact_boundary":
-                self.compact_boundaries.add(message_id)
+                self._remember("compact_boundary", message_id)
             elif subtype == "compact_summary":
                 boundary_id = str((data.get("data") or {})["boundary_message_id"])
-                if boundary_id not in self.compact_boundaries:
+                if not self._seen("compact_boundary", boundary_id):
                     raise ValueError("compact_summary references an unknown boundary")
             elif subtype == "prune_summary":
                 if self.kind != RunKind.DIRECT_RESPONSE.value or self.has_prune_summary:
@@ -555,44 +583,45 @@ class RunEventSequence:
                 tool_calls = list(data.get("tool_calls") or [])
                 for call in tool_calls:
                     ref = int(call["ref"])
-                    if ref != len(self.declared_refs):
+                    if ref != self.declared_count:
                         raise ValueError("tool ref must be allocated contiguously")
                     call_id = str(call["tool_call_id"])
-                    if call_id in self.tool_call_ids:
+                    if self._seen("tool_call", call_id):
                         raise ValueError(f"tool_call_id may appear only once: {call_id}")
-                    self.declared_refs.add(ref)
-                    self.tool_call_ids.add(call_id)
+                    self.declared_count += 1
+                    self._remember("tool_call", call_id)
                 self.has_final_assistant = not tool_calls
             return
         if record_type == "tool_execution_started":
             ref = int(data["ref"])
             self._require_ref(ref)
-            if ref in self.started_refs:
+            if self._seen("started", ref):
                 raise ValueError(f"tool ref already started: {ref}")
-            if ref in self.result_refs:
+            if self._seen("result", ref):
                 raise ValueError(f"tool ref already finished: {ref}")
-            self.started_refs.add(ref)
+            self._remember("started", ref)
             return
         if record_type == "tool_result_committed":
             ref = int(data["ref"])
             self._require_ref(ref)
-            if ref in self.result_refs:
+            if self._seen("result", ref):
                 raise ValueError(f"tool ref already has a result: {ref}")
-            self.result_refs.add(ref)
+            self._remember("result", ref)
+            self.result_count += 1
             return
         if record_type == "tool_approval":
             phase = str(data["phase"])
             approval_id = str(data.get("approval_id") or "")
             if phase == "requested":
-                if approval_id in self.approval_requests:
+                if self._seen("approval_requested", approval_id):
                     raise ValueError(f"approval already requested: {approval_id}")
-                self.approval_requests.add(approval_id)
+                self._remember("approval_requested", approval_id)
             elif phase == "resolved":
-                if approval_id not in self.approval_requests:
+                if not self._seen("approval_requested", approval_id):
                     raise ValueError(f"approval was not requested: {approval_id}")
-                if approval_id in self.approval_resolutions:
+                if self._seen("approval_resolved", approval_id):
                     raise ValueError(f"approval already resolved: {approval_id}")
-                self.approval_resolutions.add(approval_id)
+                self._remember("approval_resolved", approval_id)
             return
         if record_type == "run_status_changed":
             next_status = str(data["status"])
@@ -645,7 +674,7 @@ class RunEventSequence:
             self.run_result_seen = True
             return
         if record_type == "run_finished":
-            if self.declared_refs - self.result_refs:
+            if self.declared_count != self.result_count:
                 raise ValueError("run_finished requires every declared tool call to have a result")
             if str(data["status"]) == RunStatus.COMPLETED.value:
                 if self.kind in {
@@ -665,14 +694,15 @@ class RunEventSequence:
             self.finished = True
 
     def _require_ref(self, ref: int) -> None:
-        if ref not in self.declared_refs:
+        if not 0 <= ref < self.declared_count:
             raise ValueError(f"tool ref was not declared: {ref}")
 
 
 def validate_record_rows(rows: Iterable[Any], *, kind: RunKind | str | None = None) -> None:
     sequence = RunEventSequence(kind=kind)
-    for row in rows:
-        sequence.append(row)
+    with sequence.batch():
+        for row in rows:
+            sequence.append(row)
     sequence.validate_complete()
 
 
@@ -821,10 +851,11 @@ def _validate_message_committed(data: Mapping[str, Any]) -> None:
     if role == "assistant":
         if (
             not _stored_text_has_content(data["content"])
+            and not _stored_text_has_content(data.get("reasoning"))
             and not data.get("tool_calls")
             and not data.get("model_state_items")
         ):
-            raise ValueError("empty assistant message requires tool calls or model state")
+            raise ValueError("empty assistant message requires reasoning, tool calls or model state")
 
 
 def _validate_message_subtype(

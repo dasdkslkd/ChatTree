@@ -191,7 +191,7 @@ async def _active_journal_becomes_exact_completed_sql_history(tmp_path):
     assert sql_rows[-1]["record_type"] == "run_finished"
     assert manager.read_events(run.run_id) == []
     assert run.run_id not in manager._events
-    assert run.run_id not in manager._records
+    assert "_records" not in vars(manager)
     assert run.run_id not in manager._stop_events
     assert run.run_id not in manager._subscribers
     assert manager.read_records(run.run_id)[-1]["record_type"] == "run_finished"
@@ -243,7 +243,7 @@ async def _terminal_cache_waits_for_existing_subscriber_then_uses_sql_projection
 
     await manager.finish_run(run.run_id, RunStatus.COMPLETED)
     assert run.run_id in manager._events
-    assert run.run_id in manager._records
+    assert "_records" not in vars(manager)
     assert run.run_id in manager._stop_events
 
     snapshot = manager.timeline_snapshot(run.run_id)
@@ -260,7 +260,7 @@ async def _terminal_cache_waits_for_existing_subscriber_then_uses_sql_projection
     remaining = [event async for event in subscription]
     assert remaining[-1]["event_type"] == "run_finished"
     assert run.run_id not in manager._events
-    assert run.run_id not in manager._records
+    assert "_records" not in vars(manager)
     assert run.run_id not in manager._stop_events
     assert run.run_id not in manager._subscribers
     assert SQLiteRunRepository(persistence).read_records(run.run_id, 0)[-1][

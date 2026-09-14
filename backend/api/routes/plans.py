@@ -125,7 +125,11 @@ def _patch_for_tool_call(
         "type": "transcript_patch",
         "conversation_id": conversation_id,
         "node_id": node_id,
-        "revision": assembler.next_revision(conversation_id, node_id),
+        "run_id": None,
+        "revision": 0,
+        "base_revision": None,
+        "reset": False,
+        "terminal": False,
         "operations": operations,
     }
 
@@ -150,10 +154,7 @@ async def _plan_action_stream(
     permission_mode: str,
 ) -> AsyncIterator[str]:
     yield _format_sse_data(first_patch)
-    patch_session = assembler.patch_session(
-        run.to_dict(),
-        int(first_patch["revision"]),
-    )
+    patch_session = assembler.patch_session(run.to_dict())
     final_status = RunStatus.COMPLETED
     final_error: str | None = None
     try:

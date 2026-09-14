@@ -176,8 +176,9 @@ def test_provider_wait_status_survives_snapshot_and_is_removed_before_retry_outp
         assert {"op": "remove", "id": card["id"]} in retry_patch["operations"]
         event = await manager.append_event(run.run_id, {"event_type": "process_content_delta", "text": "，继续输出"})
         output_patch = session.feed(event)
-        process = next(op["item"] for op in output_patch["operations"] if op["op"] == "upsert" and op["item"]["type"] == "assistant_process")
-        assert "".join(block["content"] for block in process["blocks"]) == "已有内容，继续输出"
+        assert output_patch["operations"][0]["op"] == "append_text"
+        assert output_patch["operations"][0]["text"] == "，继续输出"
+        assert session.reducer.snapshot()["entries"][-1]["block"]["content"] == "已有内容，继续输出"
         assert not any(op.get("item", {}).get("type") == "run_status" for op in output_patch["operations"])
         await manager.append_event(run.run_id, _message(manager, "answer", "assistant", "已有内容，继续输出"))
         await manager.finish_run(run.run_id, RunStatus.COMPLETED)
@@ -218,7 +219,8 @@ def test_provider_error_is_persisted_but_cleared_when_continuation_starts(tmp_pa
             "started_at": 130.0, "retry_count": 3, "error_code": None,
         })
         patch = child_session.feed(event)
-        assert {"op": "remove", "id": card["id"]} in patch["operations"]
+        assert patch["reset"] is True
+        assert all(operation.get("item", {}).get("id") != card["id"] for operation in patch["operations"])
         assert not any(op.get("item", {}).get("type") == "run_status" for op in patch["operations"])
         # 续写收到用量和正文后，状态项仍不能带回父运行的错误。
         event = await manager.append_event(child.run_id, canonical_usage_event({"output_tokens": 1}))
@@ -334,6 +336,55 @@ def test_transcript_patch_reconciles_committed_message_with_streamed_text(tmp_pa
     ]
     assert answer["content"] == "最终回答"
     assert answer["created_at"] == 1788686966.6633654
+
+
+def test_transcript_hides_whitespace_but_restores_it_before_later_text(tmp_path):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+    assembler = TranscriptAssembler(persistence)
+
+    async def stream_and_restore():
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "question", "user", "继续")],
+        )
+        await manager.append_event(run.run_id, {"event_type": "content_delta", "text": "\n\n"})
+        snapshot = manager.timeline_snapshot(run.run_id)
+        assert snapshot["state"]["entries"][0]["block"]["content"] == "\n\n"
+        session = assembler.patch_session(run.to_dict())
+        session.restore(snapshot)
+        assert not any(op.get("item", {}).get("type") == "assistant_process"
+                       for op in session.restored_patch()["operations"])
+        event = await manager.append_event(run.run_id, {"event_type": "content_delta", "text": "第一段。\n\n第二段。"})
+        patch = session.feed(event)
+        process = next(op["item"] for op in patch["operations"]
+                       if op["op"] == "upsert" and op["item"]["type"] == "assistant_process")
+        assert process["blocks"][0]["content"] == "\n\n第一段。\n\n第二段。"
+        await manager.finish_run(run.run_id, RunStatus.CANCELLED)
+
+    asyncio.run(stream_and_restore())
+
+
+@pytest.mark.parametrize("audience", ["both", "model", "internal"])
+def test_final_reasoning_projection_respects_message_audience(tmp_path, audience):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+
+    async def complete():
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "answer", "assistant", "回答",
+                                      reasoning=manager.stored_text("思考"), audience=audience)],
+        )
+        await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+
+    asyncio.run(complete())
+    items = _client(persistence, manager).get(
+        f"/conversations/{conversation_id}/transcript", params={"node_id": node_id},
+    ).json()["items"]
+    assert [item["type"] for item in items] == (["assistant_process", "assistant_answer"] if audience == "both" else [])
+    if audience == "both":
+        assert items[0]["blocks"][0]["content"] == "思考"
 
 
 def test_conversation_transcript_shows_interrupted_run_without_process_blocks(tmp_path):
@@ -644,6 +695,48 @@ def test_run_event_stream_heartbeats_without_closing_subscription(tmp_path, monk
     asyncio.run(scenario())
 
 
+def test_two_transcript_subscribers_keep_independent_items_and_event_cursors(tmp_path):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "double-input", "user", "question")],
+        )
+        assembler = TranscriptAssembler(persistence)
+        streams = [runs_route._subscribe_sse(manager, assembler, run.run_id) for _ in range(2)]
+        try:
+            initial = [json.loads((await anext(stream)).removeprefix("data: ")) for stream in streams]
+            assert initial[0] == initial[1]
+            assert initial[0]["reset"] is True
+            previous_revision = initial[0]["revision"]
+            for text in ("开头", "\n😀续片", "末尾"):
+                event = await manager.append_event(run.run_id, {"event_type": "content_delta", "text": text})
+                async with asyncio.timeout(1):
+                    patches = [json.loads((await anext(stream)).removeprefix("data: ")) for stream in streams]
+                for patch in patches:
+                    assert patch["run_id"] == run.run_id
+                    assert patch["base_revision"] == previous_revision
+                    assert patch["revision"] == event["stream_revision"] + 1
+                    assert patch["reset"] is False
+                    assert patch["operations"]
+                if text != "开头":
+                    assert patches[0] == patches[1]
+                    assert patches[0]["operations"][0]["text"] == text
+                previous_revision = patches[0]["revision"]
+            response = _client(persistence, manager).get(
+                f"/conversations/{conversation_id}/transcript", params={"node_id": node_id},
+            )
+            assert response.json()["run_revisions"] == {run.run_id: previous_revision}
+        finally:
+            for stream in streams:
+                await stream.aclose()
+            await manager.finish_run(run.run_id, RunStatus.CANCELLED)
+
+    asyncio.run(scenario())
+
+
 def test_run_reconnect_sends_full_snapshot_then_only_new_events(tmp_path):
     persistence, _repository, conversation_id, root_node_id, manager = _runtime(tmp_path)
 
@@ -696,8 +789,10 @@ def test_run_reconnect_sends_full_snapshot_then_only_new_events(tmp_path):
             await manager.append_event(run.run_id, {"event_type": "content_delta", "text": "末尾"})
             async with asyncio.timeout(0.5):
                 patch = json.loads((await anext(stream)).removeprefix("data: "))
-            process = next(op["item"] for op in patch["operations"] if op["op"] == "upsert")
-            assert process["blocks"][0]["content"] == "字" * 1000 + "末尾"
+            assert patch["operations"] == [{
+                "op": "append_text", "id": items[1]["id"],
+                "block_id": items[1]["blocks"][0]["id"], "text": "末尾",
+            }]
             assert patch["revision"] == snapshot["revision"] + 1
         finally:
             await stream.aclose()

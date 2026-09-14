@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import uuid
 from copy import deepcopy
 from time import time
@@ -58,8 +59,7 @@ class RunManager:
         )
         self.task_service: Any = None
         self._runs: dict[str, RunRecord] = {}
-        self._records: dict[str, list[dict[str, Any]]] = {}
-        self._events: dict[str, list[dict[str, Any]]] = {}
+        self._events: dict[str, sqlite3.Connection] = {}
         self._subscribers: dict[str, set[asyncio.Event]] = {}
         self._writers_by_node: dict[str, str] = {}
         self._stop_events: dict[str, asyncio.Event] = {}
@@ -230,8 +230,7 @@ class RunManager:
                     return self._hydrate_repository_run(existing_id, stored), False
                 record = self._record_from_opened(run_id, conversation_id, opened_payload)
                 self._runs[run_id] = record
-                self._records[run_id] = decoded
-                self._events[run_id] = []
+                self._events[run_id] = self.journal.open_stream()
                 self._subscribers.setdefault(run_id, set())
                 self._stop_events.setdefault(run_id, asyncio.Event())
                 if target_node_id:
@@ -384,11 +383,9 @@ class RunManager:
                     durable_records,
                     durable=has_barrier,
                 )
-                self._records.setdefault(run_id, []).extend(decoded)
                 for stored in decoded:
                     self._apply_record(record, stored)
             emitted: list[dict[str, Any]] = []
-            events = self._events.setdefault(run_id, [])
             durable_index = 0
             for item in normalized:
                 if item["event_type"] in RECORD_TYPES:
@@ -397,17 +394,10 @@ class RunManager:
                         "record_index": int(decoded[durable_index]["record_index"]),
                     }
                     durable_index += 1
-                indexed = indexed_stream_event(len(events), item)
-                events.append(
-                    {
-                        "run_id": run_id,
-                        "stream_revision": int(indexed["stream_revision"]),
-                        "payload": indexed,
-                        "created_at": time(),
-                    }
-                )
+                indexed = indexed_stream_event(record.stream_revision + len(emitted), item)
                 emitted.append(indexed)
-            record.stream_revision = len(events)
+            self.journal.append_stream(self._events[run_id], emitted)
+            record.stream_revision += len(emitted)
             record.updated_at = time()
             signals = list(self._subscribers.get(run_id, set()))
         for signal in signals:
@@ -470,7 +460,6 @@ class RunManager:
                 stored = self.journal.append_terminal_record(
                     record.conversation_id, run_id, terminal
                 )
-                self._records.setdefault(run_id, []).append(stored)
             if not self.repository.manages_task_bindings and self.task_service is not None:
                 task_outcome = await self.task_service.handle_run_finished({
                     **record.to_dict(),
@@ -497,22 +486,15 @@ class RunManager:
                     persisted_task_outcome
                 )
             terminal_event = indexed_stream_event(
-                len(self._events.setdefault(run_id, [])),
+                record.stream_revision,
                 {
                     "event_type": "run_finished",
                     "record_index": int(stored["record_index"]),
                     **payload,
                 },
             )
-            self._events[run_id].append(
-                {
-                    "run_id": run_id,
-                    "stream_revision": int(terminal_event["stream_revision"]),
-                    "payload": terminal_event,
-                    "created_at": finished_at,
-                }
-            )
-            record.stream_revision = len(self._events[run_id])
+            self.journal.append_stream(self._events[run_id], [terminal_event])
+            record.stream_revision += 1
             if record.target_node_id and self._writers_by_node.get(record.target_node_id) == run_id:
                 self._writers_by_node.pop(record.target_node_id, None)
             signals = list(self._subscribers.get(run_id, set()))
@@ -633,10 +615,12 @@ class RunManager:
         try:
             while True:
                 signal.clear()
-                events = self.read_events(run_id, cursor)
+                events = self.read_events(run_id, cursor, limit=256)
                 for event in events:
                     cursor = int(event["stream_revision"]) + 1
                     yield event
+                if len(events) == 256:
+                    continue
                 run = self.get_run(run_id)
                 if run is None:
                     return
@@ -757,18 +741,18 @@ class RunManager:
             stored = {**stored, "metadata": {**dict(stored.get("metadata") or {}), **overlay}}
         return public_run_dict(stored)
 
-    def read_events(self, run_id: str, from_event: int = 0) -> list[dict[str, Any]]:
+    def read_events(self, run_id: str, from_event: int = 0, *, limit: int = -1) -> list[dict[str, Any]]:
         start = max(0, int(from_event or 0))
         if run_id in self._events:
-            return [deepcopy(event["payload"]) for event in self._events[run_id][start:]]
+            return list(self.journal.read_stream(self._events[run_id], start, limit))
         run = self.repository.get_run(run_id)
         if run is None:
             raise RunNotFoundError(run_id)
         return []
 
     def read_records(self, run_id: str, from_record: int = 0) -> list[dict[str, Any]]:
-        if run_id in self._records and self._runs[run_id].status not in FINISHED_RUN_STATUSES:
-            return deepcopy(self._records[run_id][max(0, int(from_record)):])
+        if run_id in self._runs and self._runs[run_id].status not in FINISHED_RUN_STATUSES:
+            return self.journal.read_records(self._runs[run_id].conversation_id, run_id)[max(0, int(from_record)):]
         return self.repository.read_records(run_id, from_record)
 
     def timeline_snapshot(self, run_id: str) -> dict[str, Any]:
@@ -782,9 +766,9 @@ class RunManager:
             run,
             self.read_records(run_id, 0),
             transient_events=(
-                self.read_events(run_id, 0)
-                if not finished and run_id in self._events
-                else []
+                self.journal.read_stream(self._events[run_id])
+                if not finished and run_id in self._events and run.get("stream_revision")
+                else None
             ),
             blobs=self._blob_store(),
         )
@@ -920,8 +904,7 @@ class RunManager:
         for item in records[1:]:
             self._apply_record(record, item)
         self._runs[run_id] = record
-        self._records[run_id] = records
-        self._events.setdefault(run_id, [])
+        self._events[run_id] = self.journal.open_stream()
         self._subscribers.setdefault(run_id, set())
         self._stop_events.setdefault(run_id, asyncio.Event())
         if record.target_node_id and record.status not in FINISHED_RUN_STATUSES:
@@ -1038,8 +1021,9 @@ class RunManager:
             or self._subscribers.get(run_id)
         ):
             return
-        self._events.pop(run_id, None)
-        self._records.pop(run_id, None)
+        stream = self._events.pop(run_id, None)
+        if stream is not None:
+            stream.close()
         self._stop_events.pop(run_id, None)
         self._subscribers.pop(run_id, None)
 

@@ -22,6 +22,7 @@ function testTargetMismatchNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [],
   });
 
@@ -30,6 +31,7 @@ function testTargetMismatchNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-2',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false,
     operations: [],
   });
 
@@ -41,6 +43,7 @@ function testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 0,
+    run_revisions: { run: 0 },
     items: [{ id: 'message:old', type: 'user_message', content: 'old' }],
   });
 
@@ -49,6 +52,7 @@ function testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-2',
     revision: 1,
+    run_id: 'run', base_revision: 0, reset: false,
     operations: [{ op: 'upsert', item: { id: 'message:new', type: 'user_message', content: 'new' }, index: 0 }],
   });
 
@@ -62,6 +66,7 @@ function testTargetMismatchDiscardsPatchAndNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 4,
+    run_revisions: { run: 4 },
     items: [{ id: 'message:old', type: 'user_message', content: 'old' }],
   });
 
@@ -70,6 +75,7 @@ function testTargetMismatchDiscardsPatchAndNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-2',
     revision: 1,
+    run_id: 'run', base_revision: 0, reset: false,
     operations: [{ op: 'upsert', item: { id: 'message:new', type: 'user_message', content: 'new' }, index: 0 }],
   });
 
@@ -78,11 +84,65 @@ function testTargetMismatchDiscardsPatchAndNeedsSnapshot() {
   assert.deepEqual(result.state.items.map((item) => item.id), ['message:old']);
 }
 
-function testAppendDeltaIsNotPartOfContract() {
+function testBlockTextAppendContract() {
   const source = fs.readFileSync(path.join(__dirname, '../src/types/transcript.ts'), 'utf8');
   assert.match(source, /op: 'upsert'/);
   assert.match(source, /op: 'remove'/);
-  assert.doesNotMatch(source, /append|delta/);
+  assert.match(source, /op: 'append_text'; id: string; block_id: string; text: string/);
+  const state = stateFromTranscriptSnapshot({
+    conversation_id: 'conv-1', node_id: 'node-1', revision: 1,
+    run_revisions: { run: 1 },
+    items: [{ id: 'process', type: 'assistant_process', node_id: 'node-1',
+      blocks: [{ id: 'text', type: 'content', content: '开头', streaming: true }] }],
+  });
+  const patch = {
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 2,
+    run_id: 'run', base_revision: 1, reset: false,
+    operations: [{ op: 'append_text', id: 'process', block_id: 'text', text: '😀\n结尾' }],
+  };
+  const result = applyTranscriptPatch(state, patch);
+  assert.equal(result.status, 'applied');
+  assert.equal(result.state.items[0].blocks[0].content, '开头😀\n结尾');
+  assert.equal(state.items[0].blocks[0].content, '开头');
+  assert.equal(applyTranscriptPatch(result.state, patch).status, 'ignored');
+  assert.equal(applyTranscriptPatch(state, { ...patch,
+    operations: [{ ...patch.operations[0], block_id: 'missing' }],
+  }).status, 'snapshot_needed');
+}
+
+function testSnapshotAndDuplicateSubscriptionsShareRunCursor() {
+  const item = { id: 'process', type: 'assistant_process', node_id: 'node',
+    blocks: [{ id: 'text', type: 'content', content: '快照文字😀', streaming: true }] };
+  const state = stateFromTranscriptSnapshot({
+    conversation_id: 'conv', node_id: 'node', revision: 0,
+    run_revisions: { run: 5 }, items: [item],
+  });
+  // 第四、第五个事件没有展示变化，快照仍须带上已经应用的运行游标。
+  const patch = {
+    type: 'transcript_patch', conversation_id: 'conv', node_id: 'node', run_id: 'run',
+    revision: 6, base_revision: 3, reset: false,
+    operations: [{ op: 'append_text', id: 'process', block_id: 'text', text: '末尾' }],
+  };
+  const result = applyTranscriptPatch(state, patch);
+  assert.equal(result.status, 'applied');
+  assert.equal(result.state.items[0].blocks[0].content, '快照文字😀末尾');
+  assert.equal(applyTranscriptPatch(result.state, patch).status, 'ignored');
+  const finalPatch = { ...patch, revision: 3, base_revision: null, reset: true, terminal: true,
+    operations: [{ op: 'upsert', index: 0, item: {
+      id: 'answer', type: 'assistant_answer', node_id: 'node', content: '快照文字😀末尾',
+    } }],
+  };
+  const final = applyTranscriptPatch(result.state, finalPatch);
+  assert.equal(final.status, 'applied', '瞬态事件已经回收时，最终规范快照仍必须落地');
+  assert.equal(final.state.runRevisions.run, null);
+  assert.deepEqual(final.state.items.map(item => item.id), ['answer']);
+  assert.equal(applyTranscriptPatch(final.state, patch).status, 'ignored');
+  assert.equal(applyTranscriptPatch(final.state, finalPatch).status, 'ignored');
+  const terminal = stateFromTranscriptSnapshot({
+    conversation_id: 'conv', node_id: 'node', revision: 0,
+    run_revisions: { run: null }, items: [item],
+  });
+  assert.equal(applyTranscriptPatch(terminal, patch).status, 'ignored');
 }
 
 function testPlanStateRefreshPathIsGone() {
@@ -139,6 +199,7 @@ function testEqualIndexUpsertsKeepOperationOrder() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [{ id: 'message:root', type: 'user_message', node_id: 'node-1', content: 'root' }],
   });
 
@@ -147,6 +208,7 @@ function testEqualIndexUpsertsKeepOperationOrder() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false,
     operations: [
       { op: 'upsert', item: { id: 'message:continue', type: 'user_message', node_id: 'node-1', content: 'continue' }, index: 1 },
       { op: 'upsert', item: { id: 'process:node-1:0', type: 'assistant_process', node_id: 'node-1', blocks: [] }, index: 1 },
@@ -165,6 +227,7 @@ function testReparentedNodeNeedsAncestorSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-new',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [{ id: 'user', type: 'user_message', node_id: 'node-new', parent_node_id: 'node-old', content: '继续' }],
   });
   const result = applyTranscriptPatch(state, {
@@ -172,6 +235,7 @@ function testReparentedNodeNeedsAncestorSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-new',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false,
     operations: [{
       op: 'upsert', index: 2,
       item: { ...state.items[0], parent_node_id: 'node-compact' },
@@ -184,20 +248,22 @@ function testReparentedNodeNeedsAncestorSnapshot() {
 function testAncestorPatchKeepsIndependentRevisionAndDescendantItems() {
   const state = stateFromTranscriptSnapshot({
     conversation_id: 'conv-1', node_id: 'leaf', revision: 50,
+    run_revisions: { leaf: 50 },
     items: [{ id: 'answer', type: 'assistant_answer', node_id: 'leaf', content: '保留输出' }],
   });
   const patch = {
     type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'root', revision: 3,
+    run_id: 'root', base_revision: null, reset: true,
     operations: [{ op: 'upsert', index: 0, item: { id: 'summary', type: 'prune_summary', node_id: 'root' } }],
   };
   const branch = new Set(['leaf', 'root']);
   const first = applyTranscriptPatch(state, patch, branch);
   assert.equal(first.status, 'applied');
   assert.equal(first.state.revision, 50);
-  assert.equal(first.state.nodeRevisions.root, 3);
+  assert.equal(first.state.runRevisions.root, 3);
   assert.deepEqual(first.state.items.map((item) => item.id), ['summary', 'answer']);
   assert.equal(applyTranscriptPatch(first.state, patch, branch).status, 'ignored');
-  assert.equal(applyTranscriptPatch(first.state, { ...patch, revision: 5 }, branch).status, 'snapshot_needed');
+  assert.equal(applyTranscriptPatch(first.state, { ...patch, revision: 5, base_revision: 4, reset: false }, branch).status, 'snapshot_needed');
   assert.equal(applyTranscriptPatch(first.state, { ...patch, node_id: 'sibling' }, branch).status, 'snapshot_needed');
 }
 
@@ -208,15 +274,18 @@ function testAncestorSummaryAndLeafStreamCanUpdateIndependently() {
   const branch = new Set(['leaf', 'empty', 'parent']);
   let state = stateFromTranscriptSnapshot({
     conversation_id: 'conv-1', node_id: 'leaf', revision: 10, items: [ancestor, question, answer],
+    run_revisions: { leaf: 10 },
   });
   const summary = { id: 'summary', type: 'prune_summary', node_id: 'empty', content: '祖先摘要' };
   state = applyTranscriptPatch(state, {
     conversation_id: 'conv-1', node_id: 'empty', revision: 1,
+    run_id: 'empty', base_revision: null, reset: true,
     operations: [{ op: 'upsert', item: summary, index: 0 }],
   }, branch).state;
   assert.deepEqual(state.items.map(item => item.id), ['parent-answer', 'summary', 'question', 'answer']);
   state = applyTranscriptPatch(state, {
     conversation_id: 'conv-1', node_id: 'leaf', revision: 11,
+    run_id: 'leaf', base_revision: 10, reset: false,
     operations: [{ op: 'upsert', item: { ...answer, blocks: [{ type: 'content', content: '继续输出' }] }, index: 1 }],
   }, branch).state;
   assert.deepEqual(state.items.map(item => item.id), ['parent-answer', 'summary', 'question', 'answer']);
@@ -233,6 +302,7 @@ testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot();
 testTargetMismatchDiscardsPatchAndNeedsSnapshot();
 testEqualIndexUpsertsKeepOperationOrder();
 testReparentedNodeNeedsAncestorSnapshot();
-testAppendDeltaIsNotPartOfContract();
+testBlockTextAppendContract();
+testSnapshotAndDuplicateSubscriptionsShareRunCursor();
 testPlanStateRefreshPathIsGone();
 console.log('transcriptPatch tests passed');

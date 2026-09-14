@@ -251,9 +251,7 @@ export class StreamManager {
   private applyTranscriptPatchChunk(runId: string, patch: TranscriptPatch): string {
     let state = this.streams.get(runId);
     if (!state) return runId;
-    const patchRunId = patch.operations
-      .map((operation) => operation.op === 'upsert' ? getTranscriptItemRunId(operation.item) : null)
-      .find((value): value is string => typeof value === 'string' && value.length > 0);
+    const patchRunId = patch.run_id;
     if (runId.startsWith('client_') && patchRunId && patchRunId !== runId) {
       runId = this.replaceRunId(runId, patchRunId);
       state = this.streams.get(runId);
@@ -427,7 +425,14 @@ export class StreamManager {
     const unresolvedRunIds = new Set(unresolved.map((state) => state.runId));
     const persistedRuns = await runsApi.listConversation(conversationId);
     for (const run of persistedRuns) {
-      if (unresolvedRunIds.has(run.run_id)) this.trackRun(run);
+      if (!unresolvedRunIds.has(run.run_id) || this.areRunsInactive([run.run_id])) continue;
+      this.trackRun(run);
+      const status = mapRunStatus(run.status);
+      if (run.kind === 'chat' && (status === 'completed' || status === 'error' || status === 'stopped')) {
+        // 冻结期间结束的运行仍可能挂着旧响应；确认终态后读取完整终态投影。
+        this.detachRun(run.run_id);
+        await this.resumeStream(run.run_id);
+      }
     }
     return this.getConversationStates(conversationId).filter((state) => (
       state.status === 'streaming'
@@ -609,6 +614,7 @@ export class StreamManager {
       while (true) {
         try {
           for await (const chunk of streamFactory()) {
+            if (this.streams.get(runId)?.abortController !== subscriptionController) return;
             const applyStarted = perfNow();
             if (chunk.type === 'run_discovered') {
               this.trackRun(chunk.run);

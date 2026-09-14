@@ -49,7 +49,7 @@ function harness(run, tip = 'node-old') {
     async loadTree() {},
   };
   const transcriptStateRef = { current: stateFromTranscriptSnapshot({
-    conversation_id: 'conv-1', node_id: tip, revision: 0, items: [],
+    conversation_id: 'conv-1', node_id: tip, revision: 0, run_revisions: { [run.runId]: 0 }, items: [],
   }) };
   const bindings = {
     streamManager: {
@@ -75,6 +75,7 @@ function harness(run, tip = 'node-old') {
       snapshots.push(nodeId);
       transcriptStateRef.current = stateFromTranscriptSnapshot({
         conversation_id: conversationId, node_id: nodeId, revision: 1,
+        run_revisions: { [run.runId]: 1 },
         items: [{ id: 'compact', type: 'compact', node_id: 'node-compact' }],
       });
     },
@@ -92,7 +93,9 @@ function harness(run, tip = 'node-old') {
     store, requests, snapshots, renders, transcriptStateRef, dispose,
     acceptStart, endStart,
     start: (request) => startStreaming('conv-1', request, request.content, undefined, tip),
-    patch: (patch) => patchListener(patch, run),
+    patch: (patch) => patchListener({
+      run_id: run.runId, base_revision: patch.revision - 1, reset: false, ...patch,
+    }, run),
     flush: async () => {
       await new Promise(setImmediate);
       const callback = frame;
@@ -116,19 +119,24 @@ function landedPatch(parentNodeId) {
   };
 }
 
-test('动画帧暂停时持续归并上万条补丁，恢复后只绘制最新状态', async () => {
+test('动画帧暂停时持续归并一万条文字追加，恢复后只绘制完整状态', async () => {
   const app = harness({ runId: 'chat', kind: 'chat', targetNodeId: 'leaf' }, 'leaf');
-  for (let revision = 1; revision <= 10_000; revision += 1) {
+  app.patch({
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'leaf', revision: 1,
+    operations: [{ op: 'upsert', index: 0, item: {
+      id: 'process', type: 'assistant_process', node_id: 'leaf',
+      blocks: [{ id: 'text', type: 'content', content: '', streaming: true }],
+    } }],
+  });
+  for (let revision = 2; revision <= 10_001; revision += 1) {
     app.patch({
       type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'leaf', revision,
-      operations: [{ op: 'upsert', index: 0, item: {
-        id: 'answer', type: 'assistant_answer', node_id: 'leaf', content: `回复 ${revision}`,
-      } }],
+      operations: [{ op: 'append_text', id: 'process', block_id: 'text', text: '\n😀片段' }],
     });
   }
-  assert.equal(app.transcriptStateRef.current.revision, 10_000);
+  assert.equal(app.transcriptStateRef.current.revision, 10_001);
   assert.equal(app.transcriptStateRef.current.items.length, 1);
-  assert.equal(app.transcriptStateRef.current.items[0].content, '回复 10000');
+  assert.equal(app.transcriptStateRef.current.items[0].blocks[0].content, '\n😀片段'.repeat(10_000));
   assert.deepEqual(app.renders, []);
   assert.deepEqual(app.requests, []);
 
@@ -179,6 +187,7 @@ test('暂停绘制期间切换到新快照，恢复时不提交旧分支状态',
   app.store.currentNodeId = 'other';
   const snapshot = stateFromTranscriptSnapshot({
     conversation_id: 'conv-1', node_id: 'other', revision: 20,
+    run_revisions: { other: 20 },
     items: [{ id: 'new-answer', type: 'assistant_answer', node_id: 'other', content: '新分支' }],
   });
   app.transcriptStateRef.current = snapshot;
@@ -232,6 +241,7 @@ test('祖先摘要通过节点增量更新，不重载历史、不抢回焦点',
   app.transcriptStateRef.current.items = [{ id: 'leaf-answer', type: 'assistant_answer', node_id: 'leaf' }];
   app.patch({
     type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'root', revision: 17,
+    base_revision: null, reset: true,
     operations: [{ op: 'upsert', index: 0, item: { id: 'summary', type: 'prune_summary', node_id: 'root', run_id: 'prune' } }],
   });
   await app.flush();

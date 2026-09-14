@@ -56,6 +56,83 @@ from backend.core.workflows import WorkflowManager
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
 
 
+@pytest.mark.parametrize("rounds", [3, 30])
+def test_http_long_transcript_preserves_tool_history_and_final_snapshot(
+    http_v3_runtime, monkeypatch, rounds,
+):
+    from backend.core.transcript import TranscriptPatchSession
+
+    runtime = http_v3_runtime
+    runtime.mock_state.config.update(chunk_size=8, inter_chunk_delay_ms=0)
+    (runtime.home / "hello.txt").write_text("LONG_TRANSCRIPT_SENTINEL\n" * 12, encoding="utf-8")
+    timings = []
+    original_build = TranscriptPatchSession._build_patch
+
+    def measured_build(session, **kwargs):
+        started = time.thread_time()
+        patch = original_build(session, **kwargs)
+        timings.append(time.thread_time() - started)
+        return patch
+
+    monkeypatch.setattr(TranscriptPatchSession, "_build_patch", measured_build)
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, f"test_long_transcript rounds={rounds}", "long-transcript")
+    items = []
+    patch_count = 0
+    wire_bytes = 0
+    peak_tools = 0
+    started = time.perf_counter()
+    with runtime.client.stream("GET", f"/api/v1/runs/{run['run_id']}/events") as response:
+        assert response.status_code == 200
+        done = False
+        for line in response.iter_lines():
+            if not line.startswith("data: "):
+                continue
+            wire_bytes += len(line.encode("utf-8"))
+            if line == "data: [DONE]":
+                done = True
+                break
+            patch = json.loads(line[6:])
+            if patch["type"] != "transcript_patch":
+                continue
+            patch_count += 1
+            if patch["reset"]:
+                items = []
+            for operation in patch["operations"]:
+                if operation["op"] == "append_text":
+                    item = next(item for item in items if item["id"] == operation["id"])
+                    block = next(block for block in item["blocks"] if block["id"] == operation["block_id"])
+                    block["content"] += operation["text"]
+                    continue
+                item_id = operation["id"] if operation["op"] == "remove" else operation["item"]["id"]
+                items = [item for item in items if item["id"] != item_id]
+                if operation["op"] == "upsert":
+                    items.insert(operation["index"], operation["item"])
+            peak_tools = max(peak_tools, sum(
+                block["type"] == "tool_call"
+                for item in items if item["type"] == "assistant_process"
+                for block in item["blocks"]
+            ))
+        assert done
+    records = _records(runtime, run["run_id"])
+    assert runtime.run_manager.get_run(run["run_id"])["status"] == "completed"
+    assert [record["ref"] for record in records if record["record_type"] == "tool_execution_started"] == list(range(rounds * 10))
+    assert sorted(record["ref"] for record in records if record["record_type"] == "tool_result_committed") == list(range(rounds * 10))
+    assert peak_tools == rounds * 10
+    assert next(item["content"] for item in items if item["type"] == "assistant_answer") == "长任务流式验收完成。" * 256
+    assert runtime.mock_state.stream_request_count == rounds + 1
+    assert runtime.mock_state.errors == 0
+    reloaded = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])["items"]
+    assert items == reloaded
+    metrics = {
+        "rounds": rounds, "tools": peak_tools, "patches": patch_count,
+        "wire_bytes": wire_bytes, "projection_cpu_seconds": sum(timings),
+        "projection_calls": len(timings), "elapsed_seconds": time.perf_counter() - started,
+    }
+    (runtime.home / "long-transcript-metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    print(json.dumps(metrics))
+
+
 @pytest.fixture()
 def http_v3_runtime(tmp_path: Path, mock_server):
     with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
@@ -667,6 +744,93 @@ def test_p0_02_reasoning_precedes_answer_and_completed_projection_is_stable(
     assert snapshot["state"]["answer"] == assistant["content"]["inline"]
 
 
+def test_http_stream_items_hide_whitespace_without_losing_text_or_tool_order(http_v3_runtime):
+    runtime = http_v3_runtime
+    runtime.mock_state.config["inter_chunk_delay_ms"] = 5
+    for name in ("hello", "world"):
+        (runtime.home / f"{name}.txt").write_text(f"MOCK_FILE_{name}", encoding="utf-8")
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, "test_stream_items pause=0.2", "stream-items")
+    events = _stream_events(runtime, run["run_id"])
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    processes = [
+        operation["item"] for event in events if event["type"] == "transcript_patch"
+        for operation in event["operations"]
+        if operation["op"] == "upsert" and operation["item"]["type"] == "assistant_process"
+    ]
+    assert any(item["status"] == "running" for item in processes)
+    assert all(block["content"].strip() for item in processes for block in item["blocks"]
+               if block["type"] in {"content", "reasoning"})
+
+    records = _records(runtime, run["run_id"])
+    assistants = [record for record in records
+                  if record["record_type"] == "message_committed" and record["role"] == "assistant"]
+    assert [record["content"]["inline"] for record in assistants] == [
+        "\n\n", "\n\n第一段。\n\n第二段。", "流式条目验收完成。",
+    ]
+    tool_ids = [call["tool_call_id"] for record in assistants for call in record.get("tool_calls") or []]
+    result_refs = [record["ref"] for record in records if record["record_type"] == "tool_result_committed"]
+    assert sorted(result_refs) == [0, 1, 2]
+    transcript = runtime.client.get(
+        f"/api/v1/conversations/{conversation['id']}/transcript",
+        params={"node_id": run["target_node_id"]},
+    ).json()["items"]
+    assert [item["type"] for item in transcript] == ["user_message", "assistant_process", "assistant_answer"]
+    assert [(block["type"], block.get("content") or block.get("tool_call_id"))
+            for block in transcript[1]["blocks"]] == [
+        ("reasoning", "第一轮思考：并行读取两个文件。"),
+        ("tool_call", tool_ids[0]), ("tool_call", tool_ids[1]),
+        ("reasoning", "第二轮思考：继续核对文件。"),
+        ("content", "\n\n第一段。\n\n第二段。"),
+        ("tool_call", tool_ids[2]),
+        ("reasoning", "末轮思考：整理核对结果。"),
+    ]
+    assert runtime.mock_state.errors == 0
+
+
+@pytest.mark.parametrize("with_answer", [False, True])
+def test_http_stop_preserves_reasoning_in_committed_and_reopened_transcript(tmp_path, mock_server, with_answer):
+    reasoning = "停止前已经收到的完整思考。"
+    content = "停止前已经收到的部分正文。" if with_answer else ""
+    scenario = "test_stop_reasoning_answer" if with_answer else "test_stop_reasoning"
+    with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
+        conversation = _create_conversation(runtime)
+        run = _start_run(runtime, conversation, f"{scenario} stop_window=3", scenario)
+        _wait_value(lambda: (
+            (state := runtime.run_manager.timeline_snapshot(run["run_id"])["state"])
+            and any(entry["type"] == "block" and entry["block"]["type"] == "reasoning"
+                    and entry["block"]["content"] == reasoning for entry in state["entries"])
+            and (not with_answer or any(entry["type"] == "block" and entry["block"]["content"] == content
+                                        for entry in state["entries"]))
+        ))
+        assert runtime.client.post(f"/api/v1/runs/{run['run_id']}/stop").status_code == 200
+        records = _assert_cancelled_tool_run_closed(runtime, run, conversation["id"])
+        _wait_value(lambda: runtime.mock_state.snapshot()["active_streams"] == 0)
+        assistants = [record for record in records
+                      if record["record_type"] == "message_committed" and record["role"] == "assistant"]
+        assert len(assistants) == 1
+        assert assistants[0]["reasoning"]["inline"] == reasoning
+        assert assistants[0]["content"]["inline"] == content
+        assert "停止后不应出现" not in json.dumps(records, ensure_ascii=False)
+        before_reopen = runtime.client.get(
+            f"/api/v1/conversations/{conversation['id']}/transcript",
+            params={"node_id": run["target_node_id"]},
+        ).json()["items"]
+
+    with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
+        items = runtime.client.get(
+            f"/api/v1/conversations/{conversation['id']}/transcript",
+            params={"node_id": run["target_node_id"]},
+        ).json()["items"]
+        assert items == before_reopen
+        processes = [item for item in items if item["type"] == "assistant_process"]
+        assert len(processes) == 1
+        assert processes[0]["status"] == "stopped"
+        assert [(block["type"], block["content"]) for block in processes[0]["blocks"]] == [("reasoning", reasoning)]
+        assert [item["content"] for item in items if item["type"] == "assistant_answer"] == ([content] if with_answer else [])
+        assert items[-1]["type"] == "run_status"
+
+
 def test_p0_03_04_active_journal_switches_exactly_once_to_completed_sql(
     http_v3_runtime,
     monkeypatch,
@@ -899,12 +1063,12 @@ def test_p0_08_09_http_disconnect_resumes_without_stopping_producer(
     finished = _wait_finished(runtime, run["run_id"])
     assert finished["status"] == "completed"
     assert "test8 后半段。" in json.dumps(resumed, ensure_ascii=False)
-    revisions = [
-        event["revision"]
-        for event in [*first_events, *resumed]
-        if event.get("type") == "transcript_patch"
-    ]
-    assert revisions == list(range(revisions[0], revisions[0] + len(revisions)))
+    for events in (first_events, resumed):
+        patches = [event for event in events if event.get("type") == "transcript_patch"]
+        assert patches[0]["reset"] is True
+        for previous, patch in zip(patches, patches[1:]):
+            assert patch["base_revision"] == previous["revision"]
+            assert patch["terminal"] or patch["revision"] > previous["revision"]
     records = _records(runtime, run["run_id"])
     assert [record["record_index"] for record in records] == list(range(len(records)))
 
@@ -946,12 +1110,12 @@ def test_p0_09_http_reconnect_from_zero_sends_snapshot_then_continues_live(
     finished = _wait_finished(runtime, run["run_id"])
     assert finished["status"] == "completed"
     assert "test8 后半段。" in json.dumps(reconnected, ensure_ascii=False)
-    revisions = [
-        event["revision"]
-        for event in [*first_events, *reconnected]
-        if event.get("type") == "transcript_patch"
-    ]
-    assert revisions == list(range(revisions[0], revisions[0] + len(revisions)))
+    for events in (first_events, reconnected):
+        patches = [event for event in events if event.get("type") == "transcript_patch"]
+        assert patches[0]["reset"] is True
+        for previous, patch in zip(patches, patches[1:]):
+            assert patch["base_revision"] == previous["revision"]
+            assert patch["terminal"] or patch["revision"] > previous["revision"]
     records = _records(runtime, run["run_id"])
     assert [record["record_index"] for record in records] == list(range(len(records)))
 
@@ -2096,9 +2260,15 @@ def test_http_idle_timeout_resumes_from_persisted_partial_output(http_v3_runtime
     for event in [*parent_events, *child_events]:
         if event["type"] != "transcript_patch":
             continue
+        if event["reset"]:
+            items = []
         for operation in event["operations"]:
             if operation["op"] == "remove":
                 items = [item for item in items if item["id"] != operation["id"]]
+            elif operation["op"] == "append_text":
+                item = next(item for item in items if item["id"] == operation["id"])
+                block = next(block for block in item["blocks"] if block["id"] == operation["block_id"])
+                block["content"] += operation["text"]
             else:
                 items = [item for item in items if item["id"] != operation["item"]["id"]]
                 items.insert(operation["index"], operation["item"])

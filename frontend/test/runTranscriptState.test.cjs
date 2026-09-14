@@ -26,6 +26,7 @@ const snapshots = [
     conversation_id: 'conv-1',
     node_id: null,
     revision: 0,
+    run_revisions: { 'child-1': 0 },
     items: [],
   },
   {
@@ -35,6 +36,7 @@ const snapshots = [
     conversation_id: 'conv-1',
     node_id: null,
     revision: 1,
+    run_revisions: { 'child-1': null },
     items: [{
       id: 'answer-1',
       type: 'assistant_answer',
@@ -82,7 +84,11 @@ const runsApi = {
       type: 'transcript_patch',
       conversation_id: 'conv-1',
       node_id: null,
+      run_id: 'child-1',
       revision: 1,
+      base_revision: 0,
+      reset: false,
+      terminal: false,
       operations: [],
     };
   },

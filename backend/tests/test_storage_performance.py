@@ -1,13 +1,15 @@
 import asyncio
 from contextlib import contextmanager
 
+import pytest
 import backend.core.runs.journal as journal_module
-from backend.core.chat.chat_manager import ChatManager
+from backend.core.chat.chat_manager import ChatManager, _estimate_stream_tokens
 from backend.core.persistence.blob_store import BlobStore
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.runs import RunJournal, RunManager, RunStatus, canonical_run_record
+from backend.core.runs.timeline import RunTimelineReducer
 from backend.core.transcript import TranscriptAssembler
 
 
@@ -57,6 +59,47 @@ def _select_count(statements):
         statement.lstrip().upper().startswith(("SELECT", "WITH"))
         for statement in statements
     )
+
+
+@pytest.mark.parametrize("text", ["", " \n\t", "abcde", "中文😀\n```python\nx = 1\n```\n" * 100])
+@pytest.mark.parametrize("chunk_size", [1, 3, 8, 64])
+def test_live_token_estimate_is_independent_of_chunk_boundaries(text, chunk_size):
+    counts = {"characters": 0, "cjk": 0, "non_space": 0}
+    actual = 0
+    for start in range(0, len(text), chunk_size):
+        actual = _estimate_stream_tokens(text[start:start + chunk_size], counts)
+    cjk = sum("\u3400" <= char <= "\u9fff" for char in text)
+    non_space = sum(not char.isspace() for char in text)
+    expected = max(1, cjk + (non_space - cjk + 2) // 3) if text else 0
+    assert actual == expected
+    assert counts == {"characters": len(text), "cjk": cjk, "non_space": non_space}
+
+
+def test_journal_batch_rolls_back_only_new_validation_state(tmp_path):
+    _persistence, _repository, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(manager.create_run(
+        conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+        metadata=CHAT_CONTEXT,
+    ))
+    journal.append_records(conversation_id, run.run_id, (
+        _message(manager, f"history-{index}", "assistant", "完成") for index in range(3000)
+    ))
+    path = journal.path_for(conversation_id, run.run_id)
+    before = path.read_bytes()
+    sequence = journal._state_by_path[path]
+    next_index = sequence.next_index
+    with pytest.raises(ValueError, match="message_id may appear only once"):
+        journal.append_records(conversation_id, run.run_id, [
+            _message(manager, "new-message", "assistant", "新增"),
+            _message(manager, "history-0", "assistant", "重复"),
+        ])
+    assert path.read_bytes() == before
+    assert sequence.next_index == next_index
+    accepted = journal.append_record(
+        conversation_id, run.run_id, _message(manager, "new-message", "assistant", "新增"),
+    )
+    assert accepted["record_index"] == next_index
+    assert not any(isinstance(value, (set, list, dict)) and len(value) > 1 for value in vars(sequence).values())
 
 
 def test_thousand_text_deltas_do_not_touch_journal_fsync_or_sql(
@@ -242,6 +285,7 @@ def test_active_text_patch_reuses_static_projection_without_persistent_reads(
     monkeypatch.setattr(persistence, "connect", traced_connect)
     session = TranscriptAssembler(persistence).patch_session(active.to_dict())
     first = session.feed({
+        "stream_revision": 0,
         "event_type": "process_content_delta",
         "text": "第一段",
     })
@@ -249,13 +293,62 @@ def test_active_text_patch_reuses_static_projection_without_persistent_reads(
     assert statements
 
     statements.clear()
+    snapshot = session.reducer.snapshot
+
+    def fail_on_full_projection(*_args, **_kwargs):
+        raise AssertionError("连续文字追加不应读取完整时间线或重新投影历史")
+
+    monkeypatch.setattr(session.reducer, "snapshot", fail_on_full_projection)
+    monkeypatch.setattr(session.assembler, "live_node_items", fail_on_full_projection)
     second = session.feed({
+        "stream_revision": 1,
         "event_type": "process_content_delta",
         "text": "第二段",
     })
 
     assert second is not None
     assert statements == []
+    first_process = next(op["item"] for op in first["operations"] if op.get("item", {}).get("type") == "assistant_process")
+    assert first_process["blocks"][0]["content"] == "第一段"
+    assert second["operations"] == [{
+        "op": "append_text", "id": first_process["id"],
+        "block_id": first_process["blocks"][0]["id"], "text": "第二段",
+    }]
+    usage = session.feed({"event_type": "usage_updated", "total_tokens": 20, "stream_revision": 2})
+    assert usage["operations"] == [{
+        "op": "upsert", "index": 2,
+        "item": {"type": "run_status", "id": f"run-status:{session.run_id}",
+                 "conversation_id": conversation_id, "node_id": node_id,
+                 "run_id": session.run_id, "status": "running", "usage": {"total_tokens": 20}},
+    }]
+    assert statements == []
+    assert snapshot()["entries"][-1]["block"]["content"] == "第一段第二段"
+
+
+def test_exported_timeline_remains_independent_of_later_updates_and_consumers():
+    reducer = RunTimelineReducer("run-export", run_kind="chat")
+    reducer.apply(canonical_run_record("message_committed", {
+        "message_id": "assistant-tool", "role": "assistant",
+        "content": {"inline": "准备读取"}, "audience": "both", "created_at": 1.0,
+        "tool_calls": [{"ref": 0, "tool_call_id": "call-export", "name": "read",
+                        "arguments": {"inline": '{"path":"hello.txt"}'}}],
+    }))
+    reducer.apply({"event_type": "tool_progress", "ref": 0, "phase": "reading",
+                   "data": {"paths": ["hello.txt"]}})
+    exported = reducer.export(2)
+    restored = RunTimelineReducer.restore(exported)
+    reducer.apply(canonical_run_record("tool_result_committed", {
+        "ref": 0, "result_id": "result-export", "status": "completed",
+        "output": "读取完成", "created_at": 2.0,
+    }))
+    assert exported["state"]["tool_calls"][0]["status"] == "running"
+    assert exported["state"]["result_overrides_by_call_id"] == {}
+    assert reducer.snapshot()["tool_calls"][0]["status"] == "complete"
+    exported["state"]["tool_calls"][0]["progress"]["data"]["paths"].append("changed.txt")
+    exported["state"]["entries"][0]["block"]["content"] = "修改副本"
+    for state in [reducer.snapshot(), restored.snapshot()]:
+        assert state["tool_calls"][0]["progress"]["data"]["paths"] == ["hello.txt"]
+        assert state["entries"][0]["block"]["content"] == "准备读取"
 
 
 def test_transcript_query_count_is_fixed_and_raw_blob_is_lazy(tmp_path, monkeypatch):

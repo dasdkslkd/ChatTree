@@ -6,7 +6,8 @@ import json
 import base64
 from pathlib import Path
 from copy import deepcopy
-from contextlib import aclosing, suppress
+from contextlib import ExitStack, aclosing, suppress
+from tempfile import SpooledTemporaryFile
 from inspect import isawaitable
 from time import perf_counter, time
 from .conversation import Conversation
@@ -80,6 +81,7 @@ from ..runs.events import (
     canonical_user_stop_tool_result,
 )
 from ..runs.types import RunKind, RunStatus
+from ..runs.projector import INLINE_TEXT_LIMIT
 from ..runs.producer_registry import ProducerRegistry
 from ..utils.logger import setup_logger
 from ..config.config import cfg
@@ -174,14 +176,17 @@ def _configured_default_multi_agent_mode() -> str:
     return ChatManager._normalize_multi_agent_mode(configured)
 
 
-def _estimate_stream_tokens(text: str) -> int:
-    """Cheap output-token estimate for live throughput telemetry."""
-    if not text:
+def _estimate_stream_tokens(text: str, counts: dict[str, int] | None = None) -> int:
+    """按新增字符累计估算，分片边界不改变估算结果。"""
+    if counts is None:
+        counts = {"characters": 0, "cjk": 0, "non_space": 0}
+    counts["characters"] += len(text)
+    counts["cjk"] += sum(1 for char in text if "\u3400" <= char <= "\u9fff")
+    counts["non_space"] += sum(1 for char in text if not char.isspace())
+    if not counts["characters"]:
         return 0
-    cjk = sum(1 for char in text if "\u3400" <= char <= "\u9fff")
-    non_space = sum(1 for char in text if not char.isspace())
-    latin_like = max(0, non_space - cjk)
-    estimate = cjk + int((latin_like + 2) / 3)
+    latin_like = counts["non_space"] - counts["cjk"]
+    estimate = counts["cjk"] + (latin_like + 2) // 3
     return max(1, estimate)
 
 
@@ -1171,45 +1176,17 @@ class ChatManager:
         self,
         *,
         conversation_id: str,
-        run_id: Optional[str],
         conversation: Conversation,
         new_node: Dict[str, Any],
         target_provider: str,
         target_model: str,
-        assistant_message_id: str,
-        start_time: float,
         tokens_used: int,
         usage_info: Optional[Dict[str, Any]],
-        generation_status: str,
-        error_message: Optional[str],
-        finish_reason: Optional[str],
-        total_content: str,
-        final_content: str,
-        persisted_final_content: Optional[str],
-        all_tool_messages: List[Message],
-        completed_rounds: List[Dict[str, Any]],
-        model_route: ModelRoute,
-        all_approval_events: List[Dict[str, Any]],
-        append_to_existing_node: bool,
+        estimated_content_tokens: int,
     ) -> None:
         """只提交对话结构；消息、模型状态和用量由 V3 journal 负责。"""
-        del (
-            run_id,
-            assistant_message_id,
-            start_time,
-            generation_status,
-            error_message,
-            finish_reason,
-            final_content,
-            persisted_final_content,
-            all_tool_messages,
-            completed_rounds,
-            model_route,
-            all_approval_events,
-            append_to_existing_node,
-        )
         if usage_info is None or usage_total(usage_info) == 0:
-            tokens_used = _estimate_stream_tokens(total_content)
+            tokens_used = estimated_content_tokens
             usage_info = estimated_usage(tokens_used)
         tokens_used = usage_total(usage_info, tokens_used)
         completion_timestamp = int(time())
@@ -1448,7 +1425,7 @@ class ChatManager:
         )
         available_tools = self._get_openai_tools_for_workspace(workspace_context, exposure_context)
         tools = None
-        max_tool_rounds = 500
+        max_tool_rounds = 9999
         tool_run_context: Dict[str, Any] = {
             "run_id": run_id,
             "run_kind": "chat",
@@ -1469,8 +1446,8 @@ class ChatManager:
             tool_run_context["chat_repository"] = chat_repository
             tool_run_context["persistence"] = chat_repository.persistence
 
-        total_content = ""
-        total_reasoning = ""
+        content_counts = {"characters": 0, "cjk": 0, "non_space": 0}
+        estimated_content_tokens = 0
         tokens_used = 0
         usage_info = None
         context_usage = None
@@ -1479,19 +1456,12 @@ class ChatManager:
         generation_rate: dict[str, float] | None = None
         sampled_output_tokens = 0
         sampled_seconds = 0.0
-        start_time = time()  # 记录开始时间
-        generation_status = "completed"  # 默认状态
         error_message = None
-        finish_reason = None
-        final_content = ""
-        persisted_final_content: Optional[str] = None
         process_order = 0
         pending_terminal_chunks: list[StreamChunk] = []
+        text_buffers = ExitStack()
 
         try:
-            all_tool_messages: List[Message] = []
-            completed_rounds: List[Dict[str, Any]] = []
-            all_approval_events: List[Dict[str, Any]] = []
             tool_refs = ToolRefRegistry()
             tool_round = 0
             model_round_index = 0
@@ -1500,7 +1470,6 @@ class ChatManager:
 
             while True:
                 if await controller.is_stopped():
-                    generation_status = "stopped"
                     pending_terminal_chunks.append(StreamChunk(
                         status=StreamStatus.STOPPED,
                         content="",
@@ -1520,8 +1489,16 @@ class ChatManager:
                         task_turn_context=task_turn_context,
                     ) or None
 
-                round_content = ""
-                round_reasoning = ""
+                round_content_buffer = text_buffers.enter_context(SpooledTemporaryFile(
+                    max_size=INLINE_TEXT_LIMIT, mode="w+", encoding="utf-8", newline="\n",
+                ))
+                round_reasoning_buffer = text_buffers.enter_context(SpooledTemporaryFile(
+                    max_size=INLINE_TEXT_LIMIT, mode="w+", encoding="utf-8", newline="\n",
+                ))
+                round_content_counts = {"characters": 0, "cjk": 0, "non_space": 0}
+                round_reasoning_counts = {"characters": 0, "cjk": 0, "non_space": 0}
+                provider_content_tokens = 0
+                provider_reasoning_tokens = 0
                 round_status = "completed"
                 round_finish_reason = None
                 complete_chunk = None
@@ -1686,8 +1663,8 @@ class ChatManager:
                                     },
                                 })
                             provider_reasoning_chars += len(str(r))
-                            round_reasoning += r
-                            total_reasoning += r
+                            round_reasoning_buffer.write(r)
+                            provider_reasoning_tokens = _estimate_stream_tokens(r, round_reasoning_counts)
                         if event_type == "content_delta" and (data := chunk.get("text")):
                             if first_token_latency_ms is None:
                                 first_token_latency_ms = (perf_counter() - provider_started) * 1000.0
@@ -1719,13 +1696,14 @@ class ChatManager:
                                     },
                                 })
                             provider_content_chars += len(str(data))
-                            total_content += data
-                            round_content += data
+                            round_content_buffer.write(data)
+                            provider_content_tokens = _estimate_stream_tokens(data, round_content_counts)
+                            estimated_content_tokens = _estimate_stream_tokens(data, content_counts)
                         if event_type in {"content_delta", "reasoning_delta"} and chunk.get("text"):
                             now = perf_counter()
                             if rate_sample_started is None or now - rate_sample_started >= 0.5:
-                                reasoning_output = _estimate_stream_tokens(round_reasoning)
-                                output = _estimate_stream_tokens(round_content) + reasoning_output
+                                reasoning_output = provider_reasoning_tokens
+                                output = provider_content_tokens + reasoning_output
                                 if rate_sample_started is not None:
                                     # 首块只建立基线；半秒采样使用生产端单调时钟，不计首包、工具等待或用量校正。
                                     seconds = now - rate_sample_started
@@ -1778,11 +1756,9 @@ class ChatManager:
                         if chunk_status in {StreamStatus.ERROR, StreamStatus.STOPPED, StreamStatus.COMPLETE}:
                             round_usage_info = chunk.get("usage_info") or round_usage_info
                         if chunk_status == StreamStatus.ERROR:
-                            generation_status = "error"
                             error_message = chunk.get("error")
                             round_status = "error"
                         elif chunk_status == StreamStatus.STOPPED:
-                            generation_status = "stopped"
                             round_status = "stopped"
                         if chunk_status == StreamStatus.COMPLETE:
                             complete_chunk = dict(chunk)
@@ -1793,7 +1769,6 @@ class ChatManager:
                                 "finish_reason": round_finish_reason,
                             }
                             if round_finish_reason not in {"stop", "tool_calls"}:
-                                generation_status = "error"
                                 round_status = "error"
                                 error_message = (
                                     "模型输出未完整结束"
@@ -1814,12 +1789,15 @@ class ChatManager:
                                 guarded_content_chunks.append(dict(chunk))
                                 continue
                         yield chunk
-                finish_reason = round_finish_reason
+                round_content_buffer.seek(0)
+                round_reasoning_buffer.seek(0)
+                round_content = round_content_buffer.read()
+                round_reasoning = round_reasoning_buffer.read()
+                text_buffers.close()
                 if (round_finish_reason == "tool_calls" and not round_tool_calls) or (
                     round_status == "completed"
                     and not (round_content.strip() or round_tool_calls or round_output_items)
                 ):
-                    generation_status = "error"
                     round_status = "error"
                     error_message = (
                         "上游声明工具调用结束，但没有返回可执行的工具调用"
@@ -1831,8 +1809,6 @@ class ChatManager:
                         complete_chunk["status"] = StreamStatus.ERROR
                         complete_chunk["error"] = error_message
                 provider_duration_ms = (perf_counter() - provider_started) * 1000.0
-                provider_content_tokens = _estimate_stream_tokens(round_content)
-                provider_reasoning_tokens = _estimate_stream_tokens(round_reasoning)
                 provider_estimated_output_tokens = provider_content_tokens + provider_reasoning_tokens
                 provider_usage_output_tokens = _usage_output_tokens(round_usage_info)
                 provider_output_tokens = provider_usage_output_tokens or provider_estimated_output_tokens
@@ -1884,15 +1860,7 @@ class ChatManager:
                                 ensure_ascii=False,
                                 separators=(",", ":"),
                             )
-                round_record: Dict[str, Any] = {
-                    "round_index": model_round_index,
-                    "content": round_content,
-                    "reasoning": round_reasoning,
-                    "tool_calls": round_tool_calls,
-                    "tool_messages": [],
-                    "output_items": round_output_items,
-                }
-                completed_rounds.append(round_record)
+                committed_round_index = model_round_index
                 model_round_index += 1
 
                 if not round_usage_info or round_usage_info.get("source") == "estimate" or usage_total(round_usage_info) == 0:
@@ -1927,11 +1895,13 @@ class ChatManager:
                 context_estimate = sum(input_breakdown.values()) + self._rough_token_count_for_messages([messages[-1]])
 
                 if round_status != "completed":
-                    final_content = round_content
-                    if round_content.strip() or round_output_items:
+                    if (
+                        round_content.strip() or round_output_items
+                        or (round_status == "stopped" and round_reasoning.strip())
+                    ):
                         yield self._assistant_record_stream_chunk(
                             message_id=assistant_message_id,
-                            round_index=int(round_record["round_index"]),
+                            round_index=committed_round_index,
                             content=round_content,
                             reasoning=round_reasoning,
                             tool_calls=[],
@@ -1959,8 +1929,8 @@ class ChatManager:
                     if needs_plan_nudge and tools and plan_guard_nudge_count < max_plan_guard_nudges:
                         plan_guard_nudge_count += 1
                         yield self._assistant_record_stream_chunk(
-                            message_id=f"{assistant_message_id}:round:{round_record['round_index']}",
-                            round_index=int(round_record["round_index"]),
+                            message_id=f"{assistant_message_id}:round:{committed_round_index}",
+                            round_index=committed_round_index,
                             content=round_content,
                             reasoning=round_reasoning,
                             tool_calls=[],
@@ -1983,8 +1953,8 @@ class ChatManager:
                         guard_message = self._plan_guard_blocked_message()
                         if round_content or round_reasoning or round_output_items:
                             yield self._assistant_record_stream_chunk(
-                                message_id=f"{assistant_message_id}:round:{round_record['round_index']}",
-                                round_index=int(round_record["round_index"]),
+                                message_id=f"{assistant_message_id}:round:{committed_round_index}",
+                                round_index=committed_round_index,
                                 content=round_content,
                                 reasoning=round_reasoning,
                                 tool_calls=[],
@@ -1997,9 +1967,8 @@ class ChatManager:
                                 conversation_id=conversation_id,
                                 run_id=run_id,
                             )
-                        final_content = guard_message
-                        persisted_final_content = guard_message
-                        total_content = guard_message
+                        content_counts = {"characters": 0, "cjk": 0, "non_space": 0}
+                        estimated_content_tokens = _estimate_stream_tokens(guard_message, content_counts)
                         yield StreamChunk(
                             status=StreamStatus.CONTENT,
                             content=None,
@@ -2014,7 +1983,7 @@ class ChatManager:
                         )
                         yield self._assistant_record_stream_chunk(
                             message_id=assistant_message_id,
-                            round_index=int(round_record["round_index"]) + 1,
+                            round_index=committed_round_index + 1,
                             content=guard_message,
                             reasoning="",
                             tool_calls=[],
@@ -2035,19 +2004,11 @@ class ChatManager:
                         messages.append({"role": "assistant", "content": guard_message})
                         loop_finished = True
                         continue
-                    if round_reasoning and any(
-                        prior_round.get("tool_calls")
-                        for prior_round in completed_rounds[:-1]
-                    ):
-                        round_record["reasoning_order"] = process_order
-                        process_order += 1
                     for content_chunk in guarded_content_chunks:
                         yield content_chunk
-                    final_content = round_content
-                    persisted_final_content = round_content
                     yield self._assistant_record_stream_chunk(
                         message_id=assistant_message_id,
-                        round_index=int(round_record["round_index"]),
+                        round_index=committed_round_index,
                         content=round_content,
                         reasoning=round_reasoning,
                         tool_calls=[],
@@ -2070,12 +2031,9 @@ class ChatManager:
 
                 if not self.tool_manager:
                     logger.warning("Model requested tools but no ToolManager is configured")
-                    generation_status = "error"
                     error_message = "Tool manager is not configured"
                     for content_chunk in guarded_content_chunks:
                         yield content_chunk
-                    final_content = round_content
-                    persisted_final_content = round_content
                     if complete_chunk:
                         complete_chunk["conversation_id"] = conversation_id
                         complete_chunk["run_id"] = run_id
@@ -2085,7 +2043,6 @@ class ChatManager:
 
                 if tool_round >= max_tool_rounds:
                     error_message = f"工具调用轮数超过上限 {max_tool_rounds}"
-                    generation_status = "error"
                     pending_terminal_chunks.append(StreamChunk(
                         status=StreamStatus.ERROR,
                         content="",
@@ -2120,10 +2077,8 @@ class ChatManager:
                     for content_chunk in guarded_content_chunks:
                         yield content_chunk
                 if round_reasoning:
-                    round_record["reasoning_order"] = process_order
                     process_order += 1
                 if round_text_is_intermediate and round_content:
-                    round_record["content_order"] = process_order
                     process_order += 1
                 for call in round_tool_calls:
                     call["call_index"] = process_order
@@ -2138,10 +2093,9 @@ class ChatManager:
                     str(call.get("id") or ""): tool_refs.ref_for(call.get("id"))
                     for call in public_tool_calls
                 }
-                round_record["tool_refs"] = dict(tool_ref_by_call_id)
                 yield self._assistant_record_stream_chunk(
-                    message_id=f"{assistant_message_id}:round:{round_record['round_index']}",
-                    round_index=int(round_record["round_index"]),
+                    message_id=f"{assistant_message_id}:round:{committed_round_index}",
+                    round_index=committed_round_index,
                     content=round_content,
                     reasoning=round_reasoning,
                     tool_calls=public_tool_calls,
@@ -2265,15 +2219,12 @@ class ChatManager:
                             )
                         ):
                             stopping_tool_round = True
-                            generation_status = "stopped"
                             round_status = "stopped"
                             if not execute_task.done():
                                 execute_task.cancel()
                         if event_get_task in done:
                             event, ack = event_get_task.result()
                             event = observe_tool_event(event)
-                            if event.get("event_type") == "tool_approval":
-                                all_approval_events.append(deepcopy(event))
                             yield self._run_event_stream_chunk(
                                 event,
                                 node_id=new_node["id"],
@@ -2362,11 +2313,7 @@ class ChatManager:
                     break
                 model_tool_messages = apply_round_tool_result_budget(tool_messages)
                 messages.extend(model_tool_messages)
-                all_tool_messages.extend(tool_messages)
-                round_record["tool_messages"] = tool_messages
                 if has_blocking_plan_participation_result(tool_messages):
-                    final_content = ""
-                    persisted_final_content = ""
                     yield self._assistant_record_stream_chunk(
                         message_id=assistant_message_id,
                         round_index=model_round_index,
@@ -2395,12 +2342,8 @@ class ChatManager:
                     loop_finished = True
                     continue
 
-            # 检查是否被手动停止
-            if await controller.is_stopped():
-                generation_status = "stopped"
 
         except Exception as e:
-            generation_status = "error"
             error_message = str(e) or e.__class__.__name__
             logger.exception(f"流式生成出错: {error_message}")
             pending_terminal_chunks.clear()
@@ -2416,28 +2359,16 @@ class ChatManager:
             ))
         finally:
             # ── 临界区 2（锁内）+ 转写持久化：见 _finalize_assistant_turn ──
+            text_buffers.close()
             await self._finalize_assistant_turn(
                 conversation_id=conversation_id,
-                run_id=run_id,
                 conversation=conversation,
                 new_node=new_node,
                 target_provider=target_provider,
                 target_model=target_model,
-                assistant_message_id=assistant_message_id,
-                start_time=start_time,
                 tokens_used=tokens_used,
                 usage_info=usage_info,
-                generation_status=generation_status,
-                error_message=error_message,
-                finish_reason=finish_reason,
-                total_content=total_content,
-                final_content=final_content,
-                persisted_final_content=persisted_final_content,
-                all_tool_messages=all_tool_messages,
-                completed_rounds=completed_rounds,
-                model_route=model_route,
-                all_approval_events=all_approval_events,
-                append_to_existing_node=append_to_existing_node,
+                estimated_content_tokens=estimated_content_tokens,
             )
 
         for terminal_chunk in pending_terminal_chunks:

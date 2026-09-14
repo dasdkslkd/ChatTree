@@ -5,7 +5,7 @@ export interface TranscriptState {
   conversationId: string | null;
   nodeId: string | null;
   revision: number;
-  nodeRevisions: Record<string, number>;
+  runRevisions: Record<string, number | null>;
   items: TranscriptItem[];
 }
 
@@ -128,7 +128,7 @@ export function stateFromTranscriptSnapshot(snapshot: TranscriptSnapshot): Trans
     conversationId: snapshot.conversation_id,
     nodeId: snapshot.node_id,
     revision: Number(snapshot.revision || 0),
-    nodeRevisions: {},
+    runRevisions: snapshot.run_revisions,
     items: normalizeTranscriptItems(snapshot.items || []),
   };
 }
@@ -147,17 +147,21 @@ export function applyTranscriptPatch(
     return { status: 'snapshot_needed', state };
   }
 
-  // 祖先节点由独立订阅推送，不能拿它的修订号与当前叶节点比较。
-  const revision = isCurrentNode ? state.revision : state.nodeRevisions[patch.node_id!];
-  if (revision !== undefined && patch.revision <= revision) {
+  // 游标属于运行事件；两个订阅读取同一事件时必须看到相同游标。
+  const revision = patch.run_id ? state.runRevisions[patch.run_id] : undefined;
+  if (patch.run_id && (revision === null || (
+    !patch.terminal && revision !== undefined && patch.revision <= revision
+  ))) {
     return { status: 'ignored', state };
   }
 
-  if (revision !== undefined && patch.revision !== revision + 1) {
+  if (patch.run_id && !patch.reset && (
+    typeof revision !== 'number' || patch.base_revision === null || patch.base_revision > revision
+  )) {
     return { status: 'snapshot_needed', state };
   }
 
-  let nextItems = patch.node_id === null
+  let nextItems = patch.reset ? [] : patch.node_id === null
     ? [...state.items]
     : state.items.filter((item) => item.node_id === patch.node_id);
   for (const operation of patch.operations || []) {
@@ -196,6 +200,18 @@ export function applyTranscriptPatch(
   for (const { item, index } of upserts) {
     nextItems.splice(Math.min(index, nextItems.length), 0, item);
   }
+  for (const operation of patch.operations) {
+    if (operation.op !== 'append_text') continue;
+    const itemIndex = nextItems.findIndex((item) => item.id === operation.id);
+    const item = nextItems[itemIndex];
+    if (item?.type !== 'assistant_process') return { status: 'snapshot_needed', state };
+    const blockIndex = item.blocks.findIndex((block) => block.id === operation.block_id);
+    const block = item.blocks[blockIndex];
+    if (!block || block.type === 'tool_call') return { status: 'snapshot_needed', state };
+    const blocks = [...item.blocks];
+    blocks[blockIndex] = { ...block, content: block.content + operation.text };
+    nextItems[itemIndex] = { ...item, blocks };
+  }
 
   if (patch.node_id !== null) {
     const branch = [...(branchNodeIds ?? [])];
@@ -211,7 +227,7 @@ export function applyTranscriptPatch(
     state: {
       ...state,
       revision: isCurrentNode ? patch.revision : state.revision,
-      nodeRevisions: isCurrentNode ? state.nodeRevisions : { ...state.nodeRevisions, [patch.node_id!]: patch.revision },
+      runRevisions: patch.run_id ? { ...state.runRevisions, [patch.run_id]: patch.terminal ? null : patch.revision } : state.runRevisions,
       items: nextItems,
     },
   };

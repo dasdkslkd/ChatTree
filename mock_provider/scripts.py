@@ -99,6 +99,19 @@ def _workflow_call(name: str) -> ToolCall:
 
 SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
     "test1": {0: [Content("这是 test1 的固定回答。"), Finish("stop")]},
+    "test_long_transcript": {
+        0: [
+            Reasoning("长任务：继续核对文件。"),
+            *[ToolCall("read", '{"path": "hello.txt"}') for _ in range(10)],
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult("LONG_TRANSCRIPT_SENTINEL"),
+            Reasoning("工具历史已经完整保留。" * 64),
+            Content("长任务流式验收完成。" * 256),
+            Finish("stop"),
+        ],
+    },
     "test2": {
         0: [
             Reasoning("test2 思考：先分析输入，再组织回答。"),
@@ -154,6 +167,50 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
         0: [
             Fail(429, '{"error": {"message": "mock 429", "type": "rate_limit_error"}}'),
             Content("test6 重试后成功。"),
+            Finish("stop"),
+        ],
+    },
+    "test_stream_items": {
+        0: [
+            Reasoning("第一轮思考：并行读取两个文件。"),
+            Content("\n\n"),
+            Delay("{pause}"),
+            ToolCall("read", '{"path": "hello.txt"}'),
+            ToolCall("read", '{"path": "world.txt"}'),
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult('"path"'),
+            Reasoning("第二轮思考：继续核对文件。"),
+            Content("\n\n"),
+            Delay("{pause}"),
+            Content("第一段。"),
+            Content("\n\n"),
+            Content("第二段。"),
+            ToolCall("read", '{"path": "hello.txt"}'),
+            Finish("tool_calls"),
+        ],
+        2: [
+            VerifyToolResult('"path"'),
+            Reasoning("末轮思考：整理核对结果。"),
+            Content("流式条目验收完成。"),
+            Finish("stop"),
+        ],
+    },
+    "test_stop_reasoning": {
+        0: [
+            Reasoning("停止前已经收到的完整思考。"),
+            Delay("{stop_window}"),
+            Content("停止后不应出现的正文。"),
+            Finish("stop"),
+        ],
+    },
+    "test_stop_reasoning_answer": {
+        0: [
+            Reasoning("停止前已经收到的完整思考。"),
+            Content("停止前已经收到的部分正文。"),
+            Delay("{stop_window}"),
+            Content("停止后不应出现的正文。"),
             Finish("stop"),
         ],
     },
@@ -607,6 +664,8 @@ def resolve_scenario(
         round_index = memory_stage * 2 + int(str(content).startswith("CRITICAL: Respond with TEXT ONLY."))
     rounds = SCENARIOS.get(keyword, SCENARIOS[DEFAULT_SCENARIO])
     segments = rounds.get(round_index) or rounds.get(0) or []
+    if keyword == "test_long_transcript":
+        segments = rounds[int(round_index >= int(params.get("rounds", 30)))]
     if keyword == "test_prune_summary" and str(content).startswith(
         "Summarize this single ChatTree child branch packet"
     ):

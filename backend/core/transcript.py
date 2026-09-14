@@ -29,18 +29,6 @@ class TranscriptAssembler:
     def __init__(self, persistence: SQLitePersistence) -> None:
         self.persistence = persistence
         self.blobs = BlobStore(persistence)
-        self._revision_by_node: dict[tuple[str, str], int] = {}
-        # 每个节点"已推送给前端"的项基线（id -> 序列化值）。按节点共享，
-        # 使同一节点的跨 run 会话（如失败 run 的续写子 run）能以它为基础做差量
-        # 校正，从而 diff 掉陈旧项（例如失败 run 残留的 run_status 错误项）。
-        self._emitted_by_node: dict[tuple[str, str], dict[str, str]] = {}
-
-    def next_revision(self, conversation_id: str, node_id: str | None, floor: int = 0) -> int:
-        key = (conversation_id, str(node_id or ""))
-        current = max(self._revision_by_node.get(key, 0), int(floor or 0))
-        current += 1
-        self._revision_by_node[key] = current
-        return current
 
     def snapshot(
         self,
@@ -64,7 +52,8 @@ class TranscriptAssembler:
                 return {
                     "conversation_id": conversation_id,
                     "node_id": None,
-                    "revision": self._revision_by_node.get((conversation_id, ""), 0),
+                    "revision": 0,
+                    "run_revisions": {},
                     "items": [],
                 }
             branch = self._load_branch(conn, conversation_id, str(tip_node_id))
@@ -72,8 +61,7 @@ class TranscriptAssembler:
                 raise KeyError(str(tip_node_id))
             node_ids = [str(row["id"]) for row in branch]
             messages = self._load_messages(conn, conversation_id, node_ids)
-            tool_calls = self._load_tool_calls(conn, conversation_id, node_ids)
-            tool_results = self._load_tool_results(conn, conversation_id, node_ids)
+            tool_calls, tool_results = self._load_tool_data(conversation_id, node_ids)
             plans = self._load_plans(conn, conversation_id)
             runs = self._load_runs(conn, conversation_id, node_ids)
             task_notifications = self._load_task_notifications(conn, conversation_id, node_ids)
@@ -129,9 +117,16 @@ class TranscriptAssembler:
         return {
             "conversation_id": conversation_id,
             "node_id": str(tip_node_id),
-            # 返回当前 patch revision 前沿：快照重载后前端仍能接续 SSE patch 链，
-            # 否则 revision 归零会让流式期间的所有 patch 被拒并陷入无限校准
-            "revision": self._revision_by_node.get((conversation_id, str(tip_node_id)), 0),
+            "revision": 0,
+            "run_revisions": {
+                **{str(run.get("run_id") or run.get("id")): None for run in runs
+                   if run.get("committed_at") is not None},
+                **{
+                str(stream["run_id"]): int(stream["revision"])
+                for stream in active_streams or []
+                if str(stream.get("node_id") or stream.get("target_node_id")) in node_ids
+                },
+            },
             "items": items,
         }
 
@@ -170,6 +165,9 @@ class TranscriptAssembler:
             "revision": int(
                 revision if revision is not None else run.get("stream_revision") or 0
             ),
+            "run_revisions": {run_id: int(
+                revision if revision is not None else run.get("stream_revision") or 0
+            )},
             "status": str(run.get("status") or "running"),
             "items": self._run_items(run, reducer, calls, results, complete=True),
         }
@@ -348,15 +346,28 @@ class TranscriptAssembler:
         session = TranscriptPatchSession(self, run)
         for event in events:
             session.feed(event, emit=False)
-        return session._stream_state()
+        return {**session._stream_state(), "revision": session.revision}
 
     def patch_session(
         self,
         run: dict[str, Any] | str,
-        revision_floor: int | None = None,
     ) -> "TranscriptPatchSession":
         run_record = self._run_record(run) if isinstance(run, str) else run
-        return TranscriptPatchSession(self, run_record, revision_floor)
+        return TranscriptPatchSession(self, run_record)
+
+    @staticmethod
+    def _active_text_target(
+        items: list[dict[str, Any]], reducer: RunTimelineReducer,
+    ) -> tuple[str, str] | None:
+        if reducer._active_block_type is None:
+            return None
+        block_id = reducer.entries[-1]["block"]["id"]
+        for item in reversed(items):
+            if item["type"] == "assistant_process" and any(
+                block["id"] == block_id for block in item["blocks"]
+            ):
+                return str(item["id"]), str(block_id)
+        return None
 
     def _run_record(self, run_id: str) -> dict[str, Any]:
         run = SQLiteRunRepository(self.persistence).get_run(run_id)
@@ -462,8 +473,8 @@ class TranscriptAssembler:
                     "updated_at": None,
                 }
             messages = self._load_messages(conn, conversation_id, [node_id]).get(node_id, [])
-            tool_calls = self._load_tool_calls(conn, conversation_id, [node_id]).get(node_id, [])
-            tool_results = self._load_tool_results(conn, conversation_id, [node_id])
+            calls_by_node, tool_results = self._load_tool_data(conversation_id, [node_id])
+            tool_calls = calls_by_node.get(node_id, [])
             plans = self._load_plans(conn, conversation_id)
             runs = self._load_runs(conn, conversation_id, [node_id])
             task_notifications = self._load_task_notifications(conn, conversation_id, [node_id])
@@ -656,7 +667,8 @@ class TranscriptAssembler:
                     "streaming": False,
                 }, str(metadata.get("run_id") or "") or None)
             elif kind == "stream_block":
-                append_process_block(payload, stream_run_id)
+                if str(payload.get("content") or "").strip():
+                    append_process_block(payload, stream_run_id)
             elif kind == "compact":
                 append_process_item()
                 items.append(payload)
@@ -734,16 +746,15 @@ class TranscriptAssembler:
         stored_calls: list[dict[str, Any]],
         live_calls: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        by_id = {str(call.get("id") or ""): call for call in stored_calls if call.get("id")}
+        by_id = {str(call["id"]): index for index, call in enumerate(stored_calls) if call.get("id")}
         merged = list(stored_calls)
         for call in live_calls:
             call_id = str(call.get("id") or "")
             if not call_id:
                 continue
             if call_id in by_id:
-                index = next((idx for idx, item in enumerate(merged) if str(item.get("id") or "") == call_id), -1)
-                if index >= 0:
-                    merged[index] = {**call, **merged[index]}
+                index = by_id[call_id]
+                merged[index] = {**call, **merged[index]}
                 continue
             merged.append(call)
         return merged
@@ -816,14 +827,14 @@ class TranscriptAssembler:
                     "created_at": item.get("timestamp"),
                     "metadata": metadata,
                 }
+                if role == "assistant" and item.get("reasoning") and not base["hidden"]:
+                    grouped[node_id].append({
+                        **base,
+                        "id": f"{item['id']}:reasoning",
+                        "content": str(item["reasoning"]),
+                        "subtype": "assistant_process_reasoning",
+                    })
                 if role == "assistant" and item.get("tool_calls"):
-                    if item.get("reasoning"):
-                        grouped[node_id].append({
-                            **base,
-                            "id": f"{item['id']}:reasoning",
-                            "content": str(item["reasoning"]),
-                            "subtype": "assistant_process_reasoning",
-                        })
                     if item.get("content"):
                         grouped[node_id].append({
                             **base,
@@ -834,12 +845,15 @@ class TranscriptAssembler:
                 grouped[node_id].append(base)
         return grouped
 
-    def _load_tool_calls(self, conn: Any, conversation_id: str, node_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    def _load_tool_data(
+        self, conversation_id: str, node_ids: list[str],
+    ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        results: list[dict[str, Any]] = []
         for node_id, pairs in tool_history_by_node(
             ChatRepository(self.persistence), conversation_id, node_ids
         ).items():
-            for call_index, (call_message, _) in enumerate(pairs):
+            for call_index, (call_message, result_message) in enumerate(pairs):
                 call = (call_message.get("tool_calls") or [{}])[0]
                 function = call.get("function") or {}
                 arguments = str(function.get("arguments") or "")
@@ -858,15 +872,6 @@ class TranscriptAssembler:
                     "created_at": call_message.get("timestamp"),
                     "status": "complete",
                 })
-        return grouped
-
-    def _load_tool_results(self, conn: Any, conversation_id: str, node_ids: list[str]) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        for node_id, pairs in tool_history_by_node(
-            ChatRepository(self.persistence), conversation_id, node_ids
-        ).items():
-            for call_message, result_message in pairs:
-                call = (call_message.get("tool_calls") or [{}])[0]
                 status = str(result_message.get("status") or "completed")
                 results.append({
                     "id": str(result_message.get("tool_result_id") or result_message.get("id") or ""),
@@ -879,7 +884,7 @@ class TranscriptAssembler:
                     "metadata": result_message.get("data") or {},
                     "created_at": result_message.get("timestamp"),
                 })
-        return results
+        return grouped, results
 
     def _load_plans(self, conn: Any, conversation_id: str) -> list[dict[str, Any]]:
         rows = conn.execute(
@@ -1335,13 +1340,14 @@ class TranscriptPatchSession:
         self,
         assembler: TranscriptAssembler,
         run: dict[str, Any],
-        revision_floor: int | None = None,
     ) -> None:
         self.assembler = assembler
         self.run_id = str(run.get("run_id") or run.get("id") or "")
         if not self.run_id:
             raise ValueError("transcript patch session requires run_id")
-        self.revision_floor = int(revision_floor or 0)
+        self.revision = 0
+        self._emitted_revision: int | None = None
+        self._emitted: dict[str, dict[str, Any]] = {}
         self.conversation_id = str(run.get("conversation_id") or "") or None
         self.node_id = str(
             run.get("target_node_id") or run.get("anchor_node_id") or ""
@@ -1355,11 +1361,30 @@ class TranscriptPatchSession:
             blobs=assembler.blobs,
         )
         self._node_projection: dict[str, Any] | None = None
+        self._text_target: tuple[str, str] | None = None
 
     def feed(self, event: dict[str, Any], *, emit: bool = True) -> dict[str, Any] | None:
-        self.reducer.apply(event)
+        self.revision = int(event["stream_revision"]) + 1
+        text_delta = self.reducer.apply(event)
         self.conversation_id = self.reducer.conversation_id
         self.node_id = self.reducer.node_id
+        if emit and text_delta and self._text_target and self._text_target[1] == text_delta[0]:
+            return self._patch([{
+                "op": "append_text", "id": self._text_target[0],
+                "block_id": text_delta[0], "text": text_delta[1],
+            }])
+        if emit and event.get("event_type") == "usage_updated" and self._node_projection is not None:
+            emitted = self._emitted
+            item_id = f"run-status:{self.run_id}"
+            previous = emitted.get(item_id, {})
+            item = self.assembler._run_status_item(
+                self.conversation_id, self.node_id, self.run_id, self.reducer.status,
+                previous.get("message"), self.reducer.usage_info,
+                self.reducer.generation_rate, previous.get("provider_status"),
+            )
+            index = len(emitted) - int(item_id in emitted)
+            emitted[item_id] = item
+            return self._patch([{"op": "upsert", "item": item, "index": index}])
         return self._build_patch(
             emit=emit,
             force=event.get("event_type") == "run_finished",
@@ -1372,6 +1397,10 @@ class TranscriptPatchSession:
         self.reducer.blobs = self.assembler.blobs
         self.conversation_id = self.reducer.conversation_id
         self.node_id = self.reducer.node_id
+        self._text_target = None
+        self.revision = int(snapshot["revision"])
+        self._emitted_revision = None
+        self._emitted.clear()
 
     def restored_patch(self) -> dict[str, Any] | None:
         return self._build_patch(emit=True, force=True, refresh_static=True)
@@ -1413,15 +1442,15 @@ class TranscriptPatchSession:
                     projection=self._node_projection,
                 )
             current_ids = {str(item.get("id") or "") for item in items if item.get("id")}
-            emitted = self.assembler._emitted_by_node.setdefault((self.conversation_id, self.node_id), {})
+            self._text_target = self.assembler._active_text_target(items, self.reducer)
+            emitted = self._emitted
             remove_ids = set(emitted) - current_ids
             operations = [{"op": "remove", "id": item_id} for item_id in sorted(remove_ids)]
             for item_offset, item in enumerate(items):
                 item_id = str(item.get("id") or "")
                 if not item_id:
                     continue
-                serialized = json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-                if force or emitted.get(item_id) != serialized:
+                if force or emitted.get(item_id) != item:
                     operations.append({
                         "op": "upsert",
                         "item": item,
@@ -1429,25 +1458,30 @@ class TranscriptPatchSession:
                     })
             emitted.clear()
             emitted.update({
-                str(item.get("id") or ""): json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                str(item.get("id") or ""): item
                 for item in items
                 if item.get("id")
             })
             if not operations and not force:
                 return None
-            with profiler.span("transcript.patch.revision"):
-                revision = self.assembler.next_revision(
-                    self.conversation_id,
-                    self.node_id,
-                    self.revision_floor,
-                )
-            return {
-                "type": "transcript_patch",
-                "conversation_id": self.conversation_id,
-                "node_id": self.node_id,
-                "revision": revision,
-                "operations": operations,
-            }
+            return self._patch(operations)
+
+    def _patch(self, operations: list[dict[str, Any]]) -> dict[str, Any]:
+        with get_profiler().span("transcript.patch.revision"):
+            base_revision = self._emitted_revision
+            self._emitted_revision = self.revision
+        terminal = self.reducer.status in {"complete", "error", "stopped"}
+        return {
+            "type": "transcript_patch",
+            "run_id": self.run_id,
+            "conversation_id": self.conversation_id,
+            "node_id": self.node_id,
+            "revision": self.revision,
+            "base_revision": base_revision,
+            "reset": base_revision is None or terminal,
+            "terminal": terminal,
+            "operations": operations,
+        }
 
     def _stream_state(self) -> dict[str, Any]:
         return self.reducer.snapshot()
@@ -1476,11 +1510,13 @@ class RunTranscriptPatchSession:
         )
         self.stored_calls, self.stored_results = assembler._load_run_tool_data(run)
         self.items: list[dict[str, Any]] = []
+        self._text_target: tuple[str, str] | None = None
 
     def prime(self, events: list[dict[str, Any]]) -> None:
         for event in events:
             self.reducer.apply(event)
         self.items = self._items()
+        self._text_target = self.assembler._active_text_target(self.items, self.reducer)
 
     def feed(
         self,
@@ -1498,8 +1534,26 @@ class RunTranscriptPatchSession:
                 f"run transcript event gap: expected {self.revision}, got {stream_revision}"
             )
         self.revision = stream_revision + 1
-        self.reducer.apply(event)
+        text_delta = self.reducer.apply(event)
         event_type = str(event.get("event_type") or "")
+        if text_delta and self._text_target and self._text_target[1] == text_delta[0]:
+            return self._patch([{
+                "op": "append_text", "id": self._text_target[0],
+                "block_id": text_delta[0], "text": text_delta[1],
+            }])
+        if event_type == "usage_updated" and self.items:
+            previous = self.items[-1] if self.items[-1]["type"] == "run_status" else {}
+            item = self.assembler._run_status_item(
+                self.reducer.conversation_id, self.reducer.node_id or f"run:{self.reducer.run_id}",
+                self.reducer.run_id, self.reducer.status, previous.get("message"),
+                self.reducer.usage_info, self.reducer.generation_rate, previous.get("provider_status"),
+            )
+            index = len(self.items) - int(bool(previous))
+            if previous:
+                self.items[index] = item
+            else:
+                self.items.append(item)
+            return self._patch([{"op": "upsert", "item": item, "index": index}])
         if event_type in {
             "message_committed",
             "tool_execution_started",
@@ -1528,7 +1582,15 @@ class RunTranscriptPatchSession:
             if previous != item:
                 operations.append({"op": "upsert", "item": item, "index": index})
         self.items = next_items
+        self._text_target = self.assembler._active_text_target(next_items, self.reducer)
+        return self._patch(operations)
+
+    def _patch(self, operations: list[dict[str, Any]]) -> dict[str, Any]:
         run_id = str(self.run.get("run_id") or self.run.get("id") or "")
+        terminal = self.reducer.status in {"complete", "error", "stopped"}
+        if terminal:
+            operations = [{"op": "upsert", "item": item, "index": index}
+                          for index, item in enumerate(self.items)]
         return {
             "type": "transcript_patch",
             "scope": "run",
@@ -1536,6 +1598,9 @@ class RunTranscriptPatchSession:
             "conversation_id": str(self.run.get("conversation_id") or ""),
             "node_id": None,
             "revision": self.revision,
+            "base_revision": self.revision - 1,
+            "reset": terminal,
+            "terminal": terminal,
             "status": str(self.run.get("status") or "running"),
             "operations": operations,
         }
