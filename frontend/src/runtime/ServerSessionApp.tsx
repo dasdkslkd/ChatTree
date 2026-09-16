@@ -401,7 +401,7 @@ export default function ServerSessionApp({
                         height: '100%',
                         borderRadius: 'inherit',
                         background: contextBarColor,
-                        transition: 'width var(--transition-relaxed), background var(--transition-basic)',
+                        transition: 'background var(--transition-basic)',
                       }}
                     />
                   </div>

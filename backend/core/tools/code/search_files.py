@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Dict, Optional
 
 from . import common, python_fallback, ripgrep
@@ -128,9 +129,13 @@ class SearchFilesTool(common._CodeTool):
         }
 
     async def execute(self, **kwargs) -> str:
-        return await asyncio.to_thread(self._execute_sync, dict(kwargs))
+        try:
+            return await asyncio.to_thread(self._execute_sync, dict(kwargs))
+        except common.CodeToolError as exc:
+            return common._error(exc.error_type, str(exc))
 
     def _execute_sync(self, kwargs: Dict[str, Any]) -> str:
+        deadline = time.monotonic() + self.config.command_timeout_seconds
         event_sink = common._tool_event_sink(kwargs)
         pattern = str(kwargs.get("pattern") or "")
         if not pattern:
@@ -188,7 +193,7 @@ class SearchFilesTool(common._CodeTool):
                 count_mode=count_mode,
                 multiline=multiline,
                 exclude_globs=exclude_globs,
-                timeout_seconds=self.config.command_timeout_seconds,
+                deadline=deadline,
                 event_sink=event_sink,
             )
             if rg_payload is not None:
@@ -208,12 +213,7 @@ class SearchFilesTool(common._CodeTool):
             if fallback_reason and fallback_reason.startswith("ripgrep_invalid_regex:"):
                 return common._error("invalid_query", fallback_reason.split(":", 1)[1])
             if fallback_reason != "ripgrep_not_installed":
-                common._emit_tool_observation(
-                    event_sink,
-                    "tool_progress",
-                    status="running",
-                    progress={"phase": "rg_failed", "engine": "rg", "reason": fallback_reason},
-                )
+                return common._ripgrep_error(fallback_reason)
 
         common._emit_tool_observation(
             event_sink,
@@ -237,6 +237,7 @@ class SearchFilesTool(common._CodeTool):
             after_context=after_context,
             output=output,
             exclude_globs=exclude_globs,
+            deadline=deadline,
             event_sink=event_sink,
         )
         if fallback_reason and "error" not in payload:

@@ -77,9 +77,10 @@ def _grep_with_rg(
     count_mode: bool,
     multiline: bool,
     exclude_globs: List[str],
-    timeout_seconds: int,
+    deadline: float,
     event_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    common._check_search_deadline(deadline)
     if root.is_file() and not common._matches_glob(
         root,
         glob,
@@ -124,7 +125,22 @@ def _grep_with_rg(
         argv.extend(["--glob", rg_glob])
     for exclude_glob in exclude_globs:
         argv.extend(["--glob", f"!{common._glob_for_search_root(workspace, root, exclude_glob)}"])
-    argv.extend(["--", pattern, target])
+    if single_file is None:
+        scan_glob = rg_glob if "/" in rg_glob else "**/" + rg_glob
+        scan_excludes = [common._glob_for_search_root(workspace, root, item) for item in exclude_globs]
+        scan_excludes = [item if "/" in item else "**/" + item for item in scan_excludes]
+        scan_roots = common._glob_scan_roots(
+            root, [scan_glob], workspace, exclude_globs=scan_excludes,
+            include_hidden=hidden, respect_gitignore=not no_ignore,
+            ignore_matcher=common._GitIgnoreMatcher.for_root(root, workspace), deadline=deadline,
+        )
+        if not scan_roots:
+            return {"pattern": pattern, "matches": [], "files": [], "counts": [],
+                    "searched_files": 0, "skipped_non_utf8": [], "truncated": False, "engine": "rg"}, None
+        targets = [path.relative_to(root).as_posix() for path in scan_roots]
+    else:
+        targets = [target]
+    argv.extend(["--", pattern, *targets])
 
     matches: List[Dict[str, Any]] = []
     match_index_by_line: dict[tuple[str, int], int] = {}
@@ -215,18 +231,12 @@ def _grep_with_rg(
     stderr_thread = threading.Thread(target=pump_stderr, name="grep-rg-stderr", daemon=True)
     stdout_thread.start()
     stderr_thread.start()
-    deadline = time.monotonic() + max(0.001, float(timeout_seconds))
     timed_out = False
     invalid_json = False
     return_code: int | None = None
     emit_progress(phase="scan_start", force=True)
 
     def stop_process() -> None:
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -243,6 +253,11 @@ def _grep_with_rg(
                     proc.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         stdout_thread.join(timeout=0.2)
         stderr_thread.join(timeout=0.2)
 
@@ -356,6 +371,7 @@ def _grep_with_rg(
         if return_code not in {0, 1}:
             return None, _ripgrep_failure_reason("".join(stderr_lines))
 
+    common._check_search_deadline(deadline)
     payload: Dict[str, Any] = {
         "pattern": pattern,
         "matches": matches,
@@ -391,9 +407,10 @@ def _glob_files_with_rg(
     sort: str,
     limit: int,
     offset: int,
-    timeout_seconds: int,
+    deadline: float,
     event_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    common._check_search_deadline(deadline)
     if root.is_file():
         ignore_matcher = common._GitIgnoreMatcher.for_root(root, workspace)
         if (
@@ -464,12 +481,23 @@ def _glob_files_with_rg(
         common._glob_for_search_root(workspace, root, pattern)
         for pattern in exclude_globs
     ]
+    scan_roots = common._glob_scan_roots(
+        root, rg_patterns, workspace, exclude_globs=rg_exclude_globs,
+        include_hidden=include_hidden, respect_gitignore=respect_gitignore,
+        ignore_matcher=ignore_matcher, deadline=deadline,
+    )
+    if not scan_roots:
+        return common._glob_payload(
+            workspace=workspace, root=root, page=[], engine="rg", sort=sort,
+            scanned_entries=0, observed_count=0, total_known=True, truncated=False, offset=offset,
+        ), None
     if all("**" not in pattern for pattern in rg_patterns):
         argv.extend([
             "--max-depth",
-            str(max(len(pattern.split("/")) for pattern in rg_patterns)),
+            str(max(len(pattern.split("/")) for pattern in rg_patterns)
+                - min(len(path.relative_to(root).parts) for path in scan_roots)),
         ])
-    argv.extend(["--", "."])
+    argv.extend(["--", *(path.relative_to(root).as_posix() for path in scan_roots)])
 
     matches: List[Path] = []
     seen: set[Path] = set()
@@ -597,16 +625,10 @@ def _glob_files_with_rg(
     stderr_thread = threading.Thread(target=pump_stderr, name="glob-rg-stderr", daemon=True)
     stdout_thread.start()
     stderr_thread.start()
-    deadline = time.monotonic() + max(0.001, float(timeout_seconds))
     return_code: int | None = None
     emit_progress(phase="scan_start", force=True)
 
     def stop_process() -> None:
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -623,6 +645,11 @@ def _glob_files_with_rg(
                     proc.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         stdout_thread.join(timeout=0.2)
         stderr_thread.join(timeout=0.2)
 
@@ -691,6 +718,7 @@ def _glob_files_with_rg(
             include_hidden=include_hidden,
             respect_gitignore=respect_gitignore,
             ignore_matcher=ignore_matcher,
+            deadline=deadline,
         ):
             scanned_entries += 1
             if not resolved.is_dir():
@@ -703,6 +731,7 @@ def _glob_files_with_rg(
     elif sort == "path" and not (files_only and early_page):
         matches.sort(key=lambda path: workspace.relative(path))
 
+    common._check_search_deadline(deadline)
     total_known = not stopped_for_page and not stopped_early
     if total_known:
         observed_count = len(matches) if not early_page else observed_count

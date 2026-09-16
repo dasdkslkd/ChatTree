@@ -31,27 +31,6 @@ def _matches_excluded_glob(
     )
 
 
-def _iter_grep_files(root: Path, glob: str, *, workspace: Optional[CodeWorkspace] = None) -> Iterable[Path]:
-    glob = common._normalize_glob_pattern(glob)
-    if root.is_file():
-        if common._matches_glob(
-            root,
-            glob,
-            workspace=workspace,
-            root=root,
-            recursive_basename=True,
-        ):
-            yield root
-        return
-    search_glob = common._glob_for_search_root(workspace, root, glob) if workspace is not None else glob
-    if common._is_match_all_glob(search_glob):
-        yield from root.rglob("*")
-    elif common._glob_has_path_separator(search_glob):
-        yield from root.glob(search_glob)
-    else:
-        yield from root.rglob(search_glob)
-
-
 def _iter_glob_candidates(
     root: Path,
     patterns: List[str],
@@ -61,6 +40,7 @@ def _iter_glob_candidates(
     include_hidden: bool,
     respect_gitignore: bool,
     ignore_matcher: "common._GitIgnoreMatcher",
+    deadline: float,
 ) -> Iterable[Path]:
     patterns = [common._glob_for_search_root(workspace, root, pattern) for pattern in patterns]
     exclude_globs = [
@@ -72,51 +52,61 @@ def _iter_glob_candidates(
         if any("**" in pattern for pattern in patterns)
         else max(len(pattern.split("/")) for pattern in patterns)
     )
-    for current, dirnames, filenames in os.walk(root, topdown=True):
-        current_path = Path(current)
-        kept_dirs: List[str] = []
-        for names, is_dir in ((dirnames, True), (filenames, False)):
-            for name in names:
-                candidate = current_path / name
-                try:
-                    resolved = candidate.resolve()
-                    depth = len(resolved.relative_to(root).parts)
-                    if not workspace.is_visible(resolved):
+    scan_roots = common._glob_scan_roots(
+        root, patterns, workspace, exclude_globs=exclude_globs,
+        include_hidden=include_hidden, respect_gitignore=respect_gitignore,
+        ignore_matcher=ignore_matcher, deadline=deadline,
+    )
+    for scan_root in scan_roots:
+        if scan_root != root and any(common._matches_glob(scan_root, pattern, root=root) for pattern in patterns):
+            yield scan_root
+        for current, dirnames, filenames in os.walk(scan_root, topdown=True):
+            common._check_search_deadline(deadline)
+            current_path = Path(current)
+            kept_dirs: List[str] = []
+            for names, is_dir in ((dirnames, True), (filenames, False)):
+                for name in names:
+                    common._check_search_deadline(deadline)
+                    candidate = current_path / name
+                    try:
+                        resolved = candidate.resolve()
+                        depth = len(resolved.relative_to(root).parts)
+                        if not workspace.is_visible(resolved):
+                            continue
+                        if common._should_skip_python_path(
+                            resolved,
+                            root,
+                            hidden=include_hidden,
+                            no_ignore=respect_gitignore is False,
+                            ignore_matcher=ignore_matcher,
+                        ):
+                            continue
+                        if any(
+                            common._matches_glob(
+                                resolved,
+                                pattern,
+                                root=root,
+                            )
+                            for pattern in exclude_globs
+                        ):
+                            continue
+                    except (OSError, ValueError):
                         continue
-                    if common._should_skip_python_path(
-                        resolved,
-                        root,
-                        hidden=include_hidden,
-                        no_ignore=respect_gitignore is False,
-                        ignore_matcher=ignore_matcher,
+                    if is_dir and (
+                        max_depth is None
+                        or depth < max_depth
                     ):
-                        continue
+                        kept_dirs.append(name)
                     if any(
                         common._matches_glob(
                             resolved,
                             pattern,
                             root=root,
                         )
-                        for pattern in exclude_globs
+                        for pattern in patterns
                     ):
-                        continue
-                except (OSError, ValueError):
-                    continue
-                if is_dir and (
-                    max_depth is None
-                    or depth < max_depth
-                ):
-                    kept_dirs.append(name)
-                if any(
-                    common._matches_glob(
-                        resolved,
-                        pattern,
-                        root=root,
-                    )
-                    for pattern in patterns
-                ):
-                    yield resolved
-        dirnames[:] = kept_dirs
+                        yield resolved
+            dirnames[:] = kept_dirs
 
 
 def _glob_files_python(
@@ -132,6 +122,7 @@ def _glob_files_python(
     sort: str,
     limit: int,
     offset: int,
+    deadline: float,
 ) -> Dict[str, Any]:
     ignore_matcher = common._GitIgnoreMatcher.for_root(root, workspace)
     matches: List[Path] = []
@@ -184,9 +175,11 @@ def _glob_files_python(
             include_hidden=include_hidden,
             respect_gitignore=respect_gitignore,
             ignore_matcher=ignore_matcher,
+            deadline=deadline,
         )
 
     for resolved in candidates:
+        common._check_search_deadline(deadline)
         scanned_entries += 1
         if resolved in seen:
             continue
@@ -215,6 +208,7 @@ def _glob_files_python(
     elif sort == "path":
         matches.sort(key=lambda path: workspace.relative(path))
 
+    common._check_search_deadline(deadline)
     total_known = not stopped_for_page
     if total_known:
         observed_count = observed_count if early_page else len(matches)
@@ -251,6 +245,7 @@ def _grep_files_python(
     after_context: int,
     output: str,
     exclude_globs: List[str],
+    deadline: float,
     event_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     flags = (re.IGNORECASE if ignore_case else 0) | (re.DOTALL if multiline else 0)
@@ -292,11 +287,23 @@ def _grep_files_python(
         )
 
     emit_progress(force=True)
-    for file_path in _iter_grep_files(root, glob, workspace=workspace):
+    search_glob = common._glob_for_search_root(workspace, root, glob)
+    if "/" not in search_glob:
+        search_glob = "**/" + search_glob
+    search_excludes = [common._glob_for_search_root(workspace, root, item) for item in exclude_globs]
+    search_excludes = [item if "/" in item else "**/" + item for item in search_excludes]
+    candidates = [root] if root.is_file() else _iter_glob_candidates(
+        root, [search_glob], workspace, exclude_globs=search_excludes,
+        include_hidden=hidden, respect_gitignore=not no_ignore,
+        ignore_matcher=ignore_matcher, deadline=deadline,
+    )
+    for file_path in candidates:
+        common._check_search_deadline(deadline)
         resolved = file_path.resolve()
         if (
             not resolved.is_file()
             or not workspace.is_visible(resolved)
+            or not common._matches_glob(resolved, glob, workspace=workspace, root=root, recursive_basename=True)
             or common._should_skip_python_path(resolved, root, hidden=hidden, no_ignore=no_ignore, ignore_matcher=ignore_matcher)
             or _matches_excluded_glob(resolved, root, exclude_globs, workspace=workspace)
         ):
@@ -317,12 +324,11 @@ def _grep_files_python(
                 for match in compiled.finditer(text)
             )
         else:
-            matching_indexes = (
-                index
-                for index, line in enumerate(lines)
-                if compiled.search(line) is not None
-            )
+            matching_indexes = range(len(lines))
         for index in matching_indexes:
+            common._check_search_deadline(deadline)
+            if not multiline and compiled.search(lines[index]) is None:
+                continue
             file_match_count += 1
             matched_files.add(relative)
             if output == "files":
@@ -364,6 +370,7 @@ def _grep_files_python(
         if stop_search:
             break
 
+    common._check_search_deadline(deadline)
     emit_progress(force=True)
     if output == "files":
         result_key, results = "files", files

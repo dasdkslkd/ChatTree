@@ -599,40 +599,27 @@ def test_glob_streaming_ripgrep_stops_after_page_plus_one(tmp_path, monkeypatch)
     assert proc_holder["proc"].terminated is True
 
 
-def test_glob_python_fallback_when_ripgrep_times_out(tmp_path, monkeypatch):
-    fake_rg = tmp_path / "rg.exe"
-    fallback_calls = []
+def test_glob_timeout_returns_error_without_python_rescan(tmp_path, monkeypatch):
+    processes = []
 
     def hanging_popen(args, **kwargs):
-        return HangingPopen(args, **kwargs)
+        process = HangingPopen(args, **kwargs)
+        processes.append(process)
+        return process
 
-    def fake_python(**kwargs):
-        fallback_calls.append(kwargs)
-        return {
-            "root": ".",
-            "files": ["fallback.txt"],
-            "count": 1,
-            "total": 1,
-            "total_known": True,
-            "observed_count": 1,
-            "truncated": False,
-            "next_offset": None,
-            "engine": "python",
-            "sort": kwargs["sort"],
-            "scanned_entries": 1,
-        }
+    def unexpected_python(**kwargs):
+        pytest.fail("Timed-out search must not restart in Python")
 
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: fake_rg)
+    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: tmp_path / "rg.exe")
     monkeypatch.setattr(subprocess, "Popen", hanging_popen)
-    monkeypatch.setattr(code_python_fallback, "_glob_files_python", fake_python)
+    monkeypatch.setattr(code_python_fallback, "_glob_files_python", unexpected_python)
     tool = ListFilesTool(make_config(tmp_path, command_timeout_seconds=1))
 
     result = load(run(tool.execute(path=".", files_only=True, limit=10)))
 
-    assert result["engine"] == "python"
-    assert result["fallback_reason"] == "ripgrep_timeout"
-    assert result["files"] == ["fallback.txt"]
-    assert fallback_calls
+    assert result["error"]["type"] == "ripgrep_timeout"
+    assert len(processes) == 1
+    assert processes[0].terminated
 
 
 def test_glob_observation_events_do_not_change_result(tmp_path, monkeypatch):
@@ -1046,38 +1033,27 @@ def test_grep_count_uses_ripgrep_when_available(tmp_path, monkeypatch):
     assert "--json" in calls[0][0]
 
 
-def test_grep_python_fallback_when_ripgrep_times_out(tmp_path, monkeypatch):
-    fake_rg = tmp_path / "rg.exe"
-    fallback_calls = []
+def test_grep_timeout_returns_error_without_python_rescan(tmp_path, monkeypatch):
+    processes = []
 
     def hanging_popen(args, **kwargs):
-        return HangingPopen(args, **kwargs)
+        process = HangingPopen(args, **kwargs)
+        processes.append(process)
+        return process
 
-    def fake_python(**kwargs):
-        fallback_calls.append(kwargs)
-        return {
-            "pattern": kwargs["pattern"],
-            "output": kwargs["output"],
-            "matches": [{"path": "fallback.txt", "line": 1, "text": "needle", "type": "match"}],
-            "count": 1,
-            "searched_files": 1,
-            "skipped_non_utf8": [],
-            "truncated": False,
-            "next_offset": None,
-            "engine": "python",
-        }
+    def unexpected_python(**kwargs):
+        pytest.fail("Timed-out search must not restart in Python")
 
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: fake_rg)
+    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: tmp_path / "rg.exe")
     monkeypatch.setattr(subprocess, "Popen", hanging_popen)
-    monkeypatch.setattr(code_python_fallback, "_grep_files_python", fake_python)
+    monkeypatch.setattr(code_python_fallback, "_grep_files_python", unexpected_python)
     tool = SearchFilesTool(make_config(tmp_path, command_timeout_seconds=1))
 
     result = load(run(tool.execute(pattern="needle", path=".", output="content")))
 
-    assert result["engine"] == "python"
-    assert result["fallback_reason"] == "ripgrep_timeout"
-    assert result["matches"] == [{"path": "fallback.txt", "line": 1, "text": "needle", "type": "match"}]
-    assert fallback_calls
+    assert result["error"]["type"] == "ripgrep_timeout"
+    assert len(processes) == 1
+    assert processes[0].terminated
 
 
 def test_grep_python_fallback_supports_regex_and_ignore_case(tmp_path, monkeypatch):

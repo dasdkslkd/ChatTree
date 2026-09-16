@@ -5,6 +5,7 @@ import locale
 import os
 import shlex
 import threading
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from fnmatch import fnmatch
@@ -168,7 +169,7 @@ def _windows_python_c_args(command: str) -> Optional[List[str]]:
 class CodeToolConfig:
     workspace_roots: List[Path]
     protected_paths: List[Path]
-    command_timeout_seconds: int = 120
+    command_timeout_seconds: int = 300
     shell_initial_wait_seconds: float = 900.0  # 15 分钟：命令超过此阈值未完成则自动后台化
     max_read_chars: int = 20000
     max_output_chars: int = 60000
@@ -181,7 +182,7 @@ class CodeToolConfig:
         return cls(
             workspace_roots=[Path(root).expanduser().resolve() for root in roots],
             protected_paths=[Path(path) for path in protected],
-            command_timeout_seconds=int(cfg.get("command_timeout_seconds", 120)),
+            command_timeout_seconds=int(cfg.get("command_timeout_seconds", 300)),
             shell_initial_wait_seconds=float(cfg.get("shell_initial_wait_seconds", 900.0)),
             max_read_chars=int(cfg.get("max_read_chars", 20000)),
             max_output_chars=int(cfg.get("max_output_chars", 60000)),
@@ -305,6 +306,62 @@ def _glob_for_search_root(workspace: Optional[CodeWorkspace], root: Path, patter
         if normalized.startswith(prefix):
             return normalized[len(prefix):] or "*"
     return normalized
+
+
+def _check_search_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise CodeToolError("search_timeout", "File search timed out; narrow path/glob or raise the tool timeout")
+
+
+def _glob_scan_roots(
+    root: Path,
+    patterns: List[str],
+    workspace: CodeWorkspace,
+    *,
+    exclude_globs: List[str],
+    include_hidden: bool,
+    respect_gitignore: bool,
+    ignore_matcher: "_GitIgnoreMatcher",
+    deadline: float,
+) -> List[Path]:
+    # 固定目录前缀只收缩遍历范围；匹配、忽略规则及结果仍以原 root 为基准。
+    candidates: set[Path] = set()
+    for pattern in patterns:
+        _check_search_deadline(deadline)
+        prefix: List[str] = []
+        for part in pattern.split("/")[:-1]:
+            if any(char in part for char in "*?[{"):
+                break
+            prefix.append(part)
+        candidate = root.joinpath(*prefix)
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root) or not workspace.is_visible(resolved):
+            continue
+        if not candidate.is_dir():
+            continue
+        ancestors = [candidate, *candidate.parents]
+        if any(path.is_symlink() for path in ancestors[:ancestors.index(root)]):
+            continue
+        if _should_skip_python_path(
+            candidate, root, hidden=include_hidden, no_ignore=not respect_gitignore,
+            ignore_matcher=ignore_matcher,
+        ):
+            continue
+        if any(
+            _matches_glob(path, pattern, root=root)
+            for path in ancestors[:ancestors.index(root)]
+            for pattern in exclude_globs
+        ):
+            continue
+        candidates.add(candidate)
+    roots: List[Path] = []
+    for candidate in sorted(candidates, key=lambda path: (len(path.parts), path.as_posix())):
+        if not any(candidate.is_relative_to(parent) for parent in roots):
+            roots.append(candidate)
+    return sorted(roots)
 
 
 def _matches_glob(

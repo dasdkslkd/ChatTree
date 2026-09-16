@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from typing import Any, Dict
 
 from . import common, python_fallback, ripgrep
@@ -58,9 +59,13 @@ class ListFilesTool(common._CodeTool):
         }
 
     async def execute(self, **kwargs) -> str:
-        return await asyncio.to_thread(self._execute_sync, dict(kwargs))
+        try:
+            return await asyncio.to_thread(self._execute_sync, dict(kwargs))
+        except common.CodeToolError as exc:
+            return common._error(exc.error_type, str(exc))
 
     def _execute_sync(self, kwargs: Dict[str, Any]) -> str:
+        deadline = time.monotonic() + self.config.command_timeout_seconds
         event_sink = common._tool_event_sink(kwargs)
         try:
             root = self.workspace.check_read(kwargs.get("path") or ".")
@@ -117,18 +122,13 @@ class ListFilesTool(common._CodeTool):
                 sort=sort,
                 limit=limit,
                 offset=offset,
-                timeout_seconds=self.config.command_timeout_seconds,
+                deadline=deadline,
                 event_sink=event_sink,
             )
             if rg_result is not None:
                 return common._json(rg_result)
             if fallback_reason != "ripgrep_not_installed":
-                common._emit_tool_observation(
-                    event_sink,
-                    "tool_progress",
-                    status="running",
-                    progress={"phase": "rg_failed", "engine": "rg", "reason": fallback_reason},
-                )
+                return common._ripgrep_error(fallback_reason)
 
         common._emit_tool_observation(
             event_sink,
@@ -148,6 +148,7 @@ class ListFilesTool(common._CodeTool):
             sort=sort,
             limit=limit,
             offset=offset,
+            deadline=deadline,
         )
         if fallback_reason:
             payload["fallback_reason"] = fallback_reason
