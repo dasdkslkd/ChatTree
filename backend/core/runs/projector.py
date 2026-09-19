@@ -209,7 +209,8 @@ def project_run(
         "metadata": metadata,
         "idempotency_key": opened.get("idempotency_key"),
         "request_fingerprint": opened.get("request_fingerprint"),
-        "record_count": len(records),
+        # 状态查询可以省略正文事件，日志序号仍保留完整记录数量。
+        "record_count": int(records[-1]["record_index"]) + 1,
         "stream_revision": 0,
         "created_at": float(created_at),
         "updated_at": updated_at,

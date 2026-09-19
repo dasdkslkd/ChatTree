@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -69,6 +71,127 @@ def _message(manager, message_id, role, content, **extra):
         "created_at": 1.0,
         **extra,
     })
+
+
+def test_live_status_and_progress_reuse_node_history(tmp_path, monkeypatch):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+    assembler = TranscriptAssembler(persistence)
+    queries = []
+    connect = persistence.connect
+
+    @contextmanager
+    def observed_connect():
+        with connect() as conn:
+            conn.set_trace_callback(queries.append)
+            yield conn
+
+    monkeypatch.setattr(persistence, "connect", observed_connect)
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "user-cache", "user", "question")],
+        )
+        assert assembler._load_node_projection(conversation_id, node_id)["runs"] == []
+        session = assembler.patch_session(run.to_dict())
+        session.restore(manager.timeline_snapshot(run.run_id))
+        session.restored_patch()
+        session.feed(await manager.append_event(run.run_id, _message(
+            manager, "tool-cache", "assistant", "", tool_calls=[{
+                "ref": 0, "tool_call_id": "cache-read", "name": "read",
+                "arguments": {"inline": '{"path":"hello.txt"}'},
+            }], round_index=0,
+        )))
+        events = [
+            {"event_type": "tool_execution_started", "ref": 0, "started_at": 2.0},
+            {"event_type": "tool_progress", "ref": 0, "phase": "read"},
+            {"event_type": "provider_status", "phase": "waiting", "started_at": 2.0, "retry_count": 0, "error_code": None},
+            {"event_type": "provider_status", "phase": "active", "started_at": 2.0, "retry_count": 0, "error_code": None},
+            {"event_type": "content_delta", "text": "正文"},
+            canonical_usage_event({"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}),
+        ]
+        for payload in events:
+            event = await manager.append_event(run.run_id, payload)
+            queries.clear()
+            session.feed(event)
+            assert queries == [], payload["event_type"]
+        event = await manager.append_event(run.run_id, canonical_run_record("tool_result_committed", {
+            "ref": 0, "result_id": "cache-result", "status": "completed", "output": "读取完成", "created_at": 3.0,
+        }))
+        session.feed(event)
+        session.feed(await manager.append_event(run.run_id, _message(manager, "answer-cache", "assistant", "正文", round_index=1)))
+        await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+        session.restore(manager.timeline_snapshot(run.run_id))
+        terminal = session.restored_patch()
+        assert [op["item"] for op in terminal["operations"] if op["op"] == "upsert"] == assembler.snapshot(conversation_id, node_id)["items"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED])
+def test_node_projection_does_not_read_sibling_records(tmp_path, monkeypatch, status):
+    persistence, repository, conversation_id, root, manager = _runtime(tmp_path)
+    target = repository.create_node(conversation_id, parent_id=root)
+    sibling = repository.create_node(conversation_id, parent_id=root)
+    run_repository = SQLiteRunRepository(persistence)
+
+    async def history():
+        for node in (root, target, sibling):
+            run = await manager.create_run(
+                conversation_id=conversation_id, kind="chat", target_node_id=node,
+                metadata={**CHAT_METADATA, "task_context_mode": "detached"},
+                initial_records=[
+                    _message(manager, "u-" + node, "user", "问题", slash_command={
+                        "name": "review", "args": "target", "tool_policy": "inherit",
+                        "persistence_policy": "record", "run_kind": "chat",
+                    }),
+                    _message(manager, "a-" + node, "assistant", "历史正文" * 1000, round_index=0),
+                ],
+            )
+            await manager.append_events(run.run_id, [
+                canonical_run_record("provider_status", {
+                    "phase": "retry_wait", "started_at": 2.0, "retry_count": 1, "error_code": "rate_limit",
+                }),
+                canonical_run_record("permission_mode_changed", {"permission_mode": "auto_approve", "changed_at": 3.0}),
+            ])
+            await manager.finish_run(run.run_id, status)
+
+    asyncio.run(history())
+    expected = [node for node in repository.list_nodes(conversation_id) if node["id"] in {root, target}]
+    assert repository.list_nodes(conversation_id, tip_node_id=target) == expected
+    for run in run_repository.list_runs(conversation_id):
+        assert run == run_repository.get_run(run["id"])
+    target_runs = run_repository.list_runs(conversation_id, node_ids=[target])
+    assert len(target_runs) == 1
+    assert target_runs[0]["target_node_id"] == target
+    allowed_runs = {run["id"] for run in run_repository.list_runs(conversation_id, node_ids=[root, target])}
+    connect = persistence.connect
+    records_read = []
+
+    @contextmanager
+    def observed_connect():
+        with connect() as conn:
+            def row_factory(cursor, values):
+                row = sqlite3.Row(cursor, values)
+                if "payload_json" in row.keys():
+                    if "node_id" in row.keys():
+                        assert row["node_id"] in {root, target}
+                    if "run_id" in row.keys():
+                        assert row["run_id"] in allowed_runs
+                    records_read.append(row["record_type"])
+                return row
+            conn.row_factory = row_factory
+            yield conn
+
+    monkeypatch.setattr(persistence, "connect", observed_connect)
+    assembler = TranscriptAssembler(persistence)
+    projection = assembler._load_node_projection(conversation_id, target)
+    assert projection["node"] == expected[-1]
+    assert len(projection["runs"]) == 1
+    records_read.clear()
+    assert run_repository.list_runs(conversation_id, node_ids=[target]) == target_runs
+    assert records_read == ["run_opened", "message_committed", "provider_status", "permission_mode_changed", "run_finished"]
 
 
 def test_conversation_transcript_projects_committed_v3_records(tmp_path):

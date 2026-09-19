@@ -422,10 +422,9 @@ export class StreamManager {
       ))
       .filter((state) => !activeRunIds.has(state.runId));
     if (unresolved.length === 0) return 0;
-    const unresolvedRunIds = new Set(unresolved.map((state) => state.runId));
-    const persistedRuns = await runsApi.listConversation(conversationId);
+    const persistedRuns = await Promise.all(unresolved.map((state) => runsApi.get(state.runId)));
     for (const run of persistedRuns) {
-      if (!unresolvedRunIds.has(run.run_id) || this.areRunsInactive([run.run_id])) continue;
+      if (this.areRunsInactive([run.run_id])) continue;
       this.trackRun(run);
       const status = mapRunStatus(run.status);
       if (run.kind === 'chat' && (status === 'completed' || status === 'error' || status === 'stopped')) {

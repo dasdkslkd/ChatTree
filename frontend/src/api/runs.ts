@@ -182,11 +182,6 @@ export const runsApi = {
     return response.data;
   },
 
-  listConversation: async (conversationId: string): Promise<RunRecord[]> => {
-    const response = await apiClient.get(`/conversations/${encodeURIComponent(conversationId)}/runs`);
-    return response.data;
-  },
-
   getTranscript: async (runId: string): Promise<RunTranscriptSnapshot> => {
     const response = await apiClient.get<RunTranscriptSnapshot>(
       `/runs/${encodeURIComponent(runId)}/transcript`,

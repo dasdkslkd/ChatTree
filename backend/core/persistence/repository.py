@@ -310,27 +310,50 @@ class ChatRepository:
                  node_id, parent_id, conversation_id),
             )
 
-    def list_nodes(self, conversation_id: str) -> list[dict[str, Any]]:
+    def list_nodes(self, conversation_id: str, *, tip_node_id: str | None = None) -> list[dict[str, Any]]:
+        # 节点投影依赖祖先的用量与权限，但不依赖兄弟分支的运行历史。
+        branch = "" if tip_node_id is None else """
+            WITH RECURSIVE branch(id, parent_id) AS (
+                SELECT id, parent_id FROM nodes WHERE conversation_id = ? AND id = ?
+                UNION ALL
+                SELECT n.id, n.parent_id FROM nodes AS n
+                JOIN branch AS b ON n.id = b.parent_id
+                WHERE n.conversation_id = ?
+            )
+        """
+        params = (conversation_id,) if tip_node_id is None else (
+            conversation_id, tip_node_id, conversation_id, conversation_id,
+        )
         with self.persistence.connect() as conn:
             rows = conn.execute(
-                """
+                branch + """
                 SELECT * FROM nodes
                 WHERE conversation_id = ?
+                """ + (" AND id IN (SELECT id FROM branch)" if tip_node_id is not None else "") + """
                 ORDER BY depth, child_order, created_at, id
                 """,
-                (conversation_id,),
+                params,
             ).fetchall()
             facts = conn.execute(
-                """
+                branch + """
                 SELECT nr.node_id, nr.ordinal, rr.record_index,
                        rr.record_type, rr.payload_json
                 FROM node_runs AS nr
                 JOIN runs AS r ON r.id = nr.run_id AND r.committed_at IS NOT NULL
                 JOIN run_records AS rr ON rr.run_id = nr.run_id
                 WHERE nr.conversation_id = ?
+                """ + (" AND nr.node_id IN (SELECT id FROM branch)" if tip_node_id is not None else "") + """
+                  AND rr.record_type IN ('run_opened', 'permission_mode_changed', 'message_committed')
                 ORDER BY nr.node_id, nr.ordinal, rr.record_index
                 """,
-                (conversation_id,),
+                params,
+            ).fetchall()
+            child_rows = rows if tip_node_id is None else conn.execute(
+                branch + """
+                SELECT id, parent_id FROM nodes
+                WHERE conversation_id = ? AND parent_id IN (SELECT id FROM branch)
+                ORDER BY depth, child_order, created_at, id
+                """, params,
             ).fetchall()
         node_facts: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         for row in facts:
@@ -339,8 +362,8 @@ class ChatRepository:
             )
         nodes = [dict(row) for row in rows]
         children: dict[str, list[str]] = {str(node["id"]): [] for node in nodes}
-        for node in nodes:
-            parent_id = node.get("parent_id")
+        for node in child_rows:
+            parent_id = node["parent_id"]
             if parent_id in children:
                 children[str(parent_id)].append(str(node["id"]))
 

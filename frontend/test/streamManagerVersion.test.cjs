@@ -25,7 +25,7 @@ class RetryableApiError extends Error {
   }
 }
 
-const calls = { start: 0, attach: [], listConversation: 0 };
+const calls = { start: 0, attach: [] };
 const messageApi = {
   async startRun() {
     calls.start += 1;
@@ -53,8 +53,7 @@ const runsApi = {
     };
   },
   async listConversation() {
-    calls.listConversation += 1;
-    return [];
+    throw new Error('状态校准不应加载整个会话历史');
   },
 };
 let matchedRunKind = null;
@@ -269,37 +268,41 @@ async function testParentControlEventDiscoversChildImmediately(StreamManager) {
   await started;
 }
 
-async function testReconcileUsesOneConversationSnapshot(StreamManager) {
-  calls.listConversation = 0;
-  const manager = new StreamManager();
-  manager.trackRun({
-    run_id: 'child-reconcile',
-    conversation_id: 'conv-1',
-    kind: 'subagent',
-    status: 'running',
-    event_count: 1,
-    created_at: 100,
-    updated_at: 100,
-  });
-  runsApi.listConversation = async () => {
-    calls.listConversation += 1;
-    return [{
-      run_id: 'child-reconcile',
-      conversation_id: 'conv-1',
-      kind: 'subagent',
-      status: 'completed',
-      event_count: 3,
-      created_at: 100,
-      updated_at: 200,
-    }];
-  };
+async function testReconcileQueriesOnlyMissingRuns(StreamManager) {
+  const previousGet = runsApi.get;
+  for (const historyCount of [0, 1000]) {
+    const manager = new StreamManager();
+    const active = {
+      run_id: 'still-active', conversation_id: 'conv-1', kind: 'subagent', status: 'running',
+    };
+    manager.trackRun(active);
+    for (let index = 0; index < historyCount; index += 1) {
+      manager.trackRun({ ...active, run_id: `history-${index}`, status: 'completed' });
+    }
+    for (const runId of ['child-reconcile', 'command-reconcile']) {
+      manager.trackRun({ ...active, run_id: runId, kind: runId.startsWith('command') ? 'command' : 'subagent' });
+    }
+    const queried = [];
+    runsApi.get = async (runId) => {
+      queried.push(runId);
+      return {
+        ...active, run_id: runId, status: 'completed',
+        kind: runId.startsWith('command') ? 'command' : 'subagent',
+        timeline: runId.startsWith('command') ? {
+          revision: 4, command_output: { stdout: '完整输出\n', stderr: '' },
+        } : undefined,
+      };
+    };
 
-  await manager.reconcileRuns('conv-1', []);
-  await manager.reconcileRuns('conv-1', []);
-
-  const state = manager.getConversationStates('conv-1')[0];
-  assert.equal(state.status, 'completed');
-  assert.equal(calls.listConversation, 1, 'terminal reconciliation must use one batch request');
+    assert.equal(await manager.reconcileRuns('conv-1', [active]), 1);
+    assert.equal(await manager.reconcileRuns('conv-1', [active]), 0);
+    assert.deepEqual(queried, ['child-reconcile', 'command-reconcile'], '仅查询未确认运行，历史增长和重复校准不增加查询');
+    const states = manager.getConversationStates('conv-1');
+    assert.equal(states.find(state => state.runId === 'child-reconcile').status, 'completed');
+    assert.deepEqual(states.find(state => state.runId === 'command-reconcile').timeline.command_output,
+      { stdout: '完整输出\n', stderr: '' });
+  }
+  runsApi.get = previousGet;
 }
 
 function testTrackRunConsumesCanonicalCommandAndWorkflowProjections(StreamManager) {
@@ -423,7 +426,7 @@ async function main() {
     await testForkRunIsVisibleWithoutAutomaticSubscription(StreamManager);
     testTrackRunRegistersSideRunWithoutSubscribing(StreamManager);
     await testParentControlEventDiscoversChildImmediately(StreamManager);
-    await testReconcileUsesOneConversationSnapshot(StreamManager);
+    await testReconcileQueriesOnlyMissingRuns(StreamManager);
     testTrackRunConsumesCanonicalCommandAndWorkflowProjections(StreamManager);
     console.log('streamManager version/no-duration/subscribe tests passed');
   } finally {

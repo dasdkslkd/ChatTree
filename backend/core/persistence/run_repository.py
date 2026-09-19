@@ -229,9 +229,20 @@ class SQLiteRunRepository:
             ).fetchone()
         return self._materialize_row(row) if row is not None else None
 
-    def list_runs(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
+    def list_runs(
+        self, conversation_id: str | None = None, *, node_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if node_ids == []:
+            return []
         where = "" if conversation_id is None else "WHERE conversation_id = ?"
         params: tuple[Any, ...] = () if conversation_id is None else (conversation_id,)
+        if node_ids is not None:
+            where += (" AND " if where else "WHERE ") + (
+                "id IN (SELECT run_id FROM node_runs WHERE "
+                + ("conversation_id = ? AND " if conversation_id is not None else "")
+                + "node_id IN (" + ",".join("?" for _ in node_ids) + "))"
+            )
+            params += (() if conversation_id is None else (conversation_id,)) + tuple(node_ids)
         with self.persistence.connect() as conn:
             rows = conn.execute(
                 f"SELECT {RUN_COLUMNS} FROM runs {where} ORDER BY created_at, id",
@@ -242,8 +253,7 @@ class SQLiteRunRepository:
             node_by_run = {
                 str(row["run_id"]): str(row["node_id"])
                 for row in conn.execute(
-                    "SELECT run_id, node_id FROM node_runs"
-                    + (" WHERE conversation_id = ?" if conversation_id is not None else ""),
+                    f"SELECT run_id, node_id FROM node_runs WHERE run_id IN (SELECT id FROM runs {where})",
                     params,
                 ).fetchall()
             }
@@ -532,6 +542,7 @@ class SQLiteRunRepository:
     def _records_by_run_in_connection(
         conn: Any, run_ids: Iterable[str]
     ) -> dict[str, list[dict[str, Any]]]:
+        """读取运行状态投影使用的事件；正文和工具结果不参与运行摘要。"""
         ids = list(run_ids)
         if not ids:
             return {}
@@ -541,6 +552,15 @@ class SQLiteRunRepository:
             SELECT run_id, record_index, record_type, payload_json
             FROM run_records
             WHERE run_id IN ({placeholders})
+              AND (
+                record_type IN (
+                    'run_opened', 'run_anchor_bound', 'run_target_bound',
+                    'run_cancellation_parent_updated', 'run_status_changed',
+                    'provider_status', 'permission_mode_changed', 'run_finished'
+                )
+                OR (record_type = 'message_committed'
+                    AND json_type(payload_json, '$.slash_command') = 'object')
+              )
             ORDER BY run_id, record_index
             """,
             ids,

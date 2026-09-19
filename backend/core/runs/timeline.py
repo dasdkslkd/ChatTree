@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from tempfile import SpooledTemporaryFile
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, TextIO
 
 from backend.core.chat.tool_result_format import tool_result_preview
 from backend.core.persistence.blob_store import BlobStore
@@ -69,7 +69,12 @@ class RunTimelineReducer:
         self.provider_status: dict[str, Any] | None = None
         self.usage_info: dict[str, Any] | None = None
         self.generation_rate: dict[str, float] | None = None
-        self.command_output = {"stdout": "", "stderr": ""}
+        self.command_output = {
+            channel: SpooledTemporaryFile(
+                max_size=INLINE_TEXT_LIMIT, mode="w+", encoding="utf-8", newline="\n",
+            )
+            for channel in ("stdout", "stderr")
+        }
         self.workflow_phases: list[dict[str, Any]] = []
         self.workflow_logs: list[dict[str, Any]] = []
         self.run_result: dict[str, Any] | None = None
@@ -79,12 +84,13 @@ class RunTimelineReducer:
         self.blobs = blobs
 
     def __del__(self) -> None:
-        self._text_buffer.close()
+        for buffer in (self._text_buffer, *self.command_output.values()):
+            buffer.close()
 
-    def _current_text(self) -> str:
-        self._text_buffer.seek(0)
-        content = self._text_buffer.read()
-        self._text_buffer.seek(0, 2)
+    def _current_text(self, buffer: TextIO) -> str:
+        buffer.seek(0)
+        content = buffer.read()
+        buffer.seek(0, 2)
         return content
 
     def apply(self, event: dict[str, Any]) -> tuple[str, str] | None:
@@ -130,7 +136,7 @@ class RunTimelineReducer:
         elif event_type == "command_output_committed":
             channel = str(payload["channel"])
             text = self._text(payload["content"])
-            self.command_output[channel] += text
+            self.command_output[channel].write(text)
             self._append_text("content", text)
         elif event_type == "workflow_phase":
             self.workflow_phases.append(
@@ -174,7 +180,7 @@ class RunTimelineReducer:
             else:
                 block = dict(entry.get("block") or {})
                 if entry is self.entries[-1] and self._active_block_type is not None:
-                    block["content"] = self._current_text()
+                    block["content"] = self._current_text(self._text_buffer)
                 block["streaming"] = self.status == "running"
                 entries.append({"type": "block", "block": block})
         return {
@@ -189,7 +195,7 @@ class RunTimelineReducer:
             "provider_status": self.provider_status,
             "usage_info": self.usage_info,
             "generation_rate": self.generation_rate,
-            "command_output": dict(self.command_output),
+            "command_output": {channel: self._current_text(buffer) for channel, buffer in self.command_output.items()},
             "workflow_phases": self.workflow_phases,
             "workflow_logs": self.workflow_logs,
             "run_result": self.run_result,
@@ -241,7 +247,8 @@ class RunTimelineReducer:
         reducer.provider_status = deepcopy(state.get("provider_status"))
         reducer.usage_info = deepcopy(state.get("usage_info"))
         reducer.generation_rate = deepcopy(state.get("generation_rate"))
-        reducer.command_output = deepcopy(state.get("command_output") or {"stdout": "", "stderr": ""})
+        for channel, text in (state.get("command_output") or {}).items():
+            reducer.command_output[channel].write(text)
         reducer.workflow_phases = deepcopy(state.get("workflow_phases") or [])
         reducer.workflow_logs = deepcopy(state.get("workflow_logs") or [])
         reducer.run_result = deepcopy(state.get("run_result"))
@@ -342,7 +349,7 @@ class RunTimelineReducer:
 
     def _seal_text(self) -> None:
         if self._active_block_type is not None:
-            self.entries[-1]["block"]["content"] = self._current_text()
+            self.entries[-1]["block"]["content"] = self._current_text(self._text_buffer)
             self._text_buffer.seek(0)
             self._text_buffer.truncate()
             self._active_block_type = None

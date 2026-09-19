@@ -325,6 +325,38 @@ def test_active_text_patch_reuses_static_projection_without_persistent_reads(
     assert snapshot()["entries"][-1]["block"]["content"] == "第一段第二段"
 
 
+def test_command_output_preserves_channels_and_appends_after_restore():
+    reducer = RunTimelineReducer("run-command-output", run_kind="command")
+    stdout = "标准输出\r\n" + "甲🙂" * 40
+    stderr = "错误输出\t" + "乙\n" * 40
+    for _ in range(2000):
+        for channel, text in (("stdout", stdout), ("stderr", stderr)):
+            reducer.apply(canonical_run_record("command_output_committed", {
+                "channel": channel, "content": {"inline": text}, "created_at": 1.0,
+            }))
+    exported = reducer.export(4000)
+    assert exported["state"]["command_output"] == {
+        "stdout": stdout * 2000, "stderr": stderr * 2000,
+    }
+    restored = RunTimelineReducer.restore(exported)
+    for target in (reducer, restored):
+        target.apply(canonical_run_record("command_output_committed", {
+            "channel": "stderr", "content": {"inline": "恢复后追加\r\n"}, "created_at": 2.0,
+        }))
+        target.apply(canonical_run_record("run_finished", {
+            "status": "completed", "finished_at": 3.0,
+        }))
+    assert restored.export(4002) == reducer.export(4002)
+    state = restored.snapshot()
+    assert state["command_output"] == {
+        "stdout": stdout * 2000, "stderr": stderr * 2000 + "恢复后追加\r\n",
+    }
+    assert state["answer"] == ((stdout + stderr) * 2000 + "恢复后追加\r\n").strip()
+    assert exported["state"]["command_output"]["stderr"] == stderr * 2000
+    state["command_output"]["stdout"] = "外部修改"
+    assert restored.snapshot()["command_output"]["stdout"] == stdout * 2000
+
+
 def test_exported_timeline_remains_independent_of_later_updates_and_consumers():
     reducer = RunTimelineReducer("run-export", run_kind="chat")
     reducer.apply(canonical_run_record("message_committed", {

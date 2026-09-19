@@ -11,7 +11,6 @@ from .persistence.database import SQLitePersistence
 from .persistence.repository import ChatRepository
 from .persistence.run_repository import SQLiteRunRepository
 from .chat.canonical_reader import messages_by_node, tool_history_by_node
-from .runs.events import TRANSIENT_EVENT_TYPES
 from .runs.projector import resolve_text
 from .runs.timeline import RunTimelineReducer, persistent_tool_call_id
 from .tool_visibility import is_housekeeping_tool
@@ -456,7 +455,7 @@ class TranscriptAssembler:
             node = next(
                 (
                     item
-                    for item in ChatRepository(self.persistence).list_nodes(conversation_id)
+                    for item in ChatRepository(self.persistence).list_nodes(conversation_id, tip_node_id=node_id)
                     if str(item["id"]) == node_id
                 ),
                 None,
@@ -778,7 +777,7 @@ class TranscriptAssembler:
     def _load_branch(self, conn: Any, conversation_id: str, tip_node_id: str) -> list[Any]:
         nodes = {
             str(node["id"]): node
-            for node in ChatRepository(self.persistence).list_nodes(conversation_id)
+            for node in ChatRepository(self.persistence).list_nodes(conversation_id, tip_node_id=tip_node_id)
         }
         branch: list[dict[str, Any]] = []
         current = nodes.get(tip_node_id)
@@ -899,11 +898,11 @@ class TranscriptAssembler:
         return [dict(row) for row in rows]
 
     def _load_runs(self, conn: Any, conversation_id: str, node_ids: list[str]) -> list[dict[str, Any]]:
-        targets = set(node_ids)
+        # 活动运行由流式状态合并，历史投影只使用已提交运行。
         return [
             run
-            for run in SQLiteRunRepository(self.persistence).list_runs(conversation_id)
-            if str(run.get("target_node_id") or run.get("anchor_node_id") or "") in targets
+            for run in SQLiteRunRepository(self.persistence).list_runs(conversation_id, node_ids=node_ids)
+            if run["committed_at"] is not None
         ]
 
     def _load_task_notifications(self, conn: Any, conversation_id: str, node_ids: list[str]) -> list[dict[str, Any]]:
@@ -1388,8 +1387,11 @@ class TranscriptPatchSession:
         return self._build_patch(
             emit=emit,
             force=event.get("event_type") == "run_finished",
-            refresh_static=str(event.get("event_type") or "")
-            not in TRANSIENT_EVENT_TYPES,
+            # 是否落日志与是否改变节点历史是两回事；运行状态由 reducer 更新。
+            refresh_static=event.get("event_type") in {
+                "message_committed", "tool_result_committed", "tool_approval",
+                "run_anchor_bound", "run_target_bound", "permission_mode_changed", "run_finished",
+            },
         )
 
     def restore(self, snapshot: dict[str, Any]) -> None:

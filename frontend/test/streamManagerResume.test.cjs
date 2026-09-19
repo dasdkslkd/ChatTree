@@ -34,7 +34,7 @@ let frozenStatus;
 let signalFrozenStreamReady;
 let releaseFrozenStream;
 let frozenControllerSignal;
-let beforeListReturn;
+let beforeStatusReturn;
 const messageApi = {
   async startRun() {
     calls.start += 1;
@@ -51,6 +51,7 @@ const messageApi = {
 const runsApi = {
   async get(runId) {
     calls.status.push(runId);
+    await beforeStatusReturn?.();
     if (scenario === 'frozen') {
       return { run_id: runId, conversation_id: 'conv-1', kind: 'chat',
         status: frozenStatus, target_node_id: 'node-1', anchor_node_id: 'node-old' };
@@ -64,8 +65,7 @@ const runsApi = {
     return { run_id: runId, status: 'running' };
   },
   async listConversation() {
-    await beforeListReturn?.();
-    return [await this.get('run-1')];
+    throw new Error('状态校准不应加载整个会话历史');
   },
   async *attach(runId, options = {}) {
     calls.attach.push(runId);
@@ -298,9 +298,9 @@ async function main() {
     const racingStream = racingManager.startStream('conv-1', { content: '终态与查询并发' });
     await racingReady;
     frozenStatus = 'completed';
-    beforeListReturn = async () => { releaseFrozenStream(); await racingStream; };
+    beforeStatusReturn = async () => { releaseFrozenStream(); await racingStream; };
     await racingManager.reconcileRuns('conv-1', []);
-    beforeListReturn = null;
+    beforeStatusReturn = null;
     assert.equal(calls.attach.length, 1, '状态查询期间原订阅已经结束时不再重新订阅');
     assert.equal(racingCompletions.length, 1);
 
