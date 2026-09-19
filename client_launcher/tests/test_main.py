@@ -27,6 +27,7 @@ def _run_main(
     settings: LauncherSettings,
     listener_port: int,
     bind_errors: int = 0,
+    bind_error_type: type[BaseException] = OSError,
 ) -> dict[str, object]:
     captured: dict[str, object] = {}
 
@@ -60,7 +61,7 @@ def _run_main(
         def bind_socket(self):
             captured["bound_ports"].append(captured["kwargs"]["port"])
             if len(captured["bound_ports"]) <= bind_errors:
-                raise OSError("port in use")
+                raise bind_error_type("port in use")
             return listener
 
     class FakeServer:
@@ -128,6 +129,27 @@ def test_main_falls_back_to_random_port_when_sticky_port_is_taken(
         settings=settings,
         listener_port=43127,
         bind_errors=1,
+    )
+
+    assert captured["bound_ports"] == [43126, 0]
+    assert captured["app_settings"].port == 43127
+    assert _sticky_file(tmp_path).read_text(encoding="utf-8").strip() == "43127"
+
+
+def test_main_falls_back_when_uvicorn_exits_on_sticky_bind_failure(
+    monkeypatch,
+    tmp_path: Path,
+):
+    settings = _make_settings(tmp_path)
+    settings.client_home.mkdir(parents=True)
+    _sticky_file(tmp_path).write_text("43126\n", encoding="utf-8", newline="\n")
+
+    captured = _run_main(
+        monkeypatch,
+        settings=settings,
+        listener_port=43127,
+        bind_errors=1,
+        bind_error_type=SystemExit,
     )
 
     assert captured["bound_ports"] == [43126, 0]

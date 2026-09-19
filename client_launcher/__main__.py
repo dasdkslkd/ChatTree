@@ -68,8 +68,9 @@ def main() -> None:
     config = make_config(requested_port or 0)
     try:
         listener = config.bind_socket()
-    except OSError:
-        # 显式端口或随机端口都失败时直接上抛；只有自动端口被占用时退回随机端口
+    except (OSError, SystemExit):
+        # 显式端口或随机端口都失败时直接上抛；只有自动端口被占用时退回随机端口。
+        # Uvicorn 的 bind_socket 在 Windows 上会把绑定错误转换为 SystemExit。
         if settings.port != 0 or requested_port is None:
             raise
         config = make_config(0)
