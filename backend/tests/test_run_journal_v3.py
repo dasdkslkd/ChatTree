@@ -6,6 +6,9 @@ import pytest
 
 from backend.api.routes.messages import RunEventBatcher
 from backend.core.chat.canonical_reader import messages_by_node
+from backend.core.chat.chat_manager import ChatManager
+from backend.core.chat.tool_result_format import apply_round_tool_result_budget
+from backend.core.config.types import Message
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
@@ -314,11 +317,11 @@ async def _subscribe_delivers_event_appended_while_previous_event_is_yielded(tmp
         await subscription.aclose()
 
 
-def test_tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
-    asyncio.run(_tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path))
+def test_tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path, monkeypatch):
+    asyncio.run(_tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path, monkeypatch))
 
 
-async def _tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
+async def _tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path, monkeypatch):
     persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
     run = await manager.create_run(
         conversation_id=conversation_id,
@@ -389,8 +392,10 @@ async def _tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
         "another-conversation", "result-1", offset=0, limit=12
     ) is None
 
-    tool = ReadFileTool(CodeToolConfig.from_dict({"workspace_roots": [str(tmp_path)]}))
-    payload = json.loads(await tool.execute(
+    tool = ReadFileTool(CodeToolConfig.from_dict({
+        "workspace_roots": [str(tmp_path)], "max_read_chars": 2,
+    }))
+    slice_result = await tool.execute(
         tool_result_id="result-1",
         offset=1,
         limit=3,
@@ -398,7 +403,8 @@ async def _tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
             "persistence": persistence,
             "conversation_id": conversation_id,
         },
-    ))
+    )
+    payload = json.loads(slice_result)
     assert payload["content"] == raw[1:4]
     assert payload["next_offset"] == 4
     assert payload["read_more"] == {
@@ -406,9 +412,66 @@ async def _tool_raw_result_is_owned_by_conversation_and_loaded_lazily(tmp_path):
         "offset": 4,
         "limit": 3,
     }
+    from backend.core.chat import tool_result_format
+
+    monkeypatch.setattr(tool_result_format, "tool_result_preview_chars", lambda: 30)
+    monkeypatch.setattr(tool_result_format, "round_tool_result_budget_chars", lambda: 35)
+    arguments = {"tool_result_id": "result-1", "offset": 1, "limit": 3}
+    visible = ChatManager.__new__(ChatManager)._model_visible_tool_message(
+        Message({"content": slice_result, "tool_call_id": "slice-call"}),
+        name="read", conversation_id=conversation_id, node_id=node_id,
+        tool_call_id="slice-call", arguments=arguments,
+    )
+    call = {"id": "slice-call", "function": {
+        "name": "read", "arguments": json.dumps(arguments),
+    }}
+    assert apply_round_tool_result_budget([visible], [call])[0]["content"] == slice_result
 
     error = json.loads(await tool.execute(tool_result_id="result-1"))
     assert error["error"]["type"] == "tool_result_unavailable"
+
+
+def test_read_explicit_lengths_survive_default_and_model_result_limits(tmp_path, monkeypatch):
+    from backend.core.chat import tool_result_format
+
+    monkeypatch.setattr(tool_result_format, "tool_result_preview_chars", lambda: 30)
+    monkeypatch.setattr(tool_result_format, "round_tool_result_budget_chars", lambda: 35)
+    (tmp_path / "long.txt").write_text("甲" * 80 + "\n尾\n", encoding="utf-8")
+    tool = ReadFileTool(CodeToolConfig.from_dict({
+        "workspace_roots": [str(tmp_path)], "max_read_chars": 20,
+    }))
+    manager = ChatManager.__new__(ChatManager)
+
+    for arguments, expected in (
+        ({"path": "long.txt", "line_count": 1}, "甲" * 80 + "\n"),
+        ({"path": "long.txt", "max_chars_per_file": 60}, "甲" * 60),
+        ({"targets": [{"path": "long.txt", "max_chars": 60}]}, "甲" * 60),
+    ):
+        raw = asyncio.run(tool.execute(**arguments, format="raw"))
+        payload = json.loads(raw)
+        file_result = payload["files"][0] if "files" in payload else payload
+        assert file_result["content"] == expected
+        visible = manager._model_visible_tool_message(
+            Message({"content": raw, "tool_call_id": "read-call"}),
+            name="read", conversation_id=None, node_id="node",
+            tool_call_id="read-call", arguments=arguments,
+        )
+        assert visible["content"] == raw
+        call = {"id": "read-call", "function": {
+            "name": "read", "arguments": json.dumps(arguments),
+        }}
+        assert apply_round_tool_result_budget([visible], [call])[0]["content"] == raw
+
+    default_raw = asyncio.run(tool.execute(path="long.txt", format="raw"))
+    assert json.loads(default_raw)["content"] == "甲" * 20
+    default_visible = manager._model_visible_tool_message(
+        Message({"content": default_raw, "tool_call_id": "default-call"}),
+        name="read", conversation_id=None, node_id="node",
+        tool_call_id="default-call", arguments={"path": "long.txt"},
+    )
+    assert default_visible["content"] != default_raw
+    assert "Explicit read lengths" in tool.description
+    assert "returned in full" in tool.parameters_schema()["properties"]["limit"]["description"]
 
 
 def test_schema_contains_only_v3_conversation_history_tables(tmp_path):

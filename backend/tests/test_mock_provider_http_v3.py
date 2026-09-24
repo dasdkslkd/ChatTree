@@ -1181,6 +1181,72 @@ def test_p0_10_11_12_tool_rounds_use_one_durable_lifecycle_per_ref(
         assert declaration < started_at < result_at
 
 
+@pytest.mark.parametrize("arguments, max_read_chars, expect_full", [
+    ({"path": "long.txt", "line_count": 1}, 128, True),
+    ({"path": "long.txt", "max_chars_per_file": 4000}, 128, True),
+    ({"path": "long.txt"}, 4000, False),
+])
+def test_mock_provider_read_result_length_contract(
+    http_v3_runtime, monkeypatch, arguments, max_read_chars, expect_full,
+):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall
+
+    runtime = http_v3_runtime
+    runtime.tool_manager._code_tools_config["max_read_chars"] = max_read_chars
+    content = "READ_START_" + "X" * 3000 + "_READ_END\n"
+    (runtime.home / "long.txt").write_text(content, encoding="utf-8")
+    scenario = "test_read_explicit_length_mock"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("read", json.dumps(arguments)), Finish("tool_calls")],
+        1: [Content("读取完成"), Finish("stop")],
+    })
+
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, scenario, scenario)
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    requests = [
+        request for request in runtime.mock_state.snapshot()["requests"]
+        if request["stream"]
+    ]
+    assert len(requests) == 2
+    read_schema = next(
+        tool["function"] for tool in requests[0]["tools"]
+        if tool["function"]["name"] == "read"
+    )
+    assert "Explicit read lengths" in read_schema["description"]
+    tool_output = next(
+        message["content"] for message in requests[1]["messages"]
+        if message["role"] == "tool"
+    )
+    if expect_full:
+        assert json.loads(tool_output)["content"] == "1\t" + content.rstrip("\n")
+    else:
+        assert json.loads(tool_output)["truncated"] is True
+        assert "READ_END" not in tool_output
+    result = next(
+        record for record in _records(runtime, run["run_id"])
+        if record["record_type"] == "tool_result_committed"
+    )
+    assert result["output"] == tool_output
+    history = tool_history_by_node(
+        runtime.app.state.chat_repository,
+        conversation["id"],
+        [run["target_node_id"]],
+    )[run["target_node_id"]]
+    assert history[0][1]["model_visible_content"] == tool_output
+
+    followup = _start_run(
+        runtime, conversation, "echo:继续", scenario + "-followup",
+        parent_node_id=run["target_node_id"],
+    )
+    assert _wait_finished(runtime, followup["run_id"])["status"] == "completed"
+    replayed = [
+        message["content"] for message in runtime.mock_state.snapshot()["requests"][-1]["messages"]
+        if message["role"] == "tool"
+    ]
+    assert replayed == [tool_output]
+
+
 def test_p0_12a_stop_before_command_background_keeps_effective_permission_for_retry(
     http_v3_runtime,
 ):

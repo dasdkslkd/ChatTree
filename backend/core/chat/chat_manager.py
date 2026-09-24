@@ -55,6 +55,7 @@ from .refer_context import (
 from .tool_result_format import (
     apply_round_tool_result_budget,
     format_persisted_tool_result,
+    read_has_explicit_length,
 )
 from ..config.types import (
     GenerationInfo,
@@ -2311,7 +2312,7 @@ class ChatManager:
                             await execute_task
                 if round_status != "completed":
                     break
-                model_tool_messages = apply_round_tool_result_budget(tool_messages)
+                model_tool_messages = apply_round_tool_result_budget(tool_messages, round_tool_calls)
                 messages.extend(model_tool_messages)
                 if has_blocking_plan_participation_result(tool_messages):
                     yield self._assistant_record_stream_chunk(
@@ -3760,8 +3761,10 @@ class ChatManager:
                         if model_route is not None and state["route_id"] == model_route["route_id"]
                     ] or None
                     append_message(assistant)
-                    for _, result_message in pairs:
-                        for tool_msg in apply_round_tool_result_budget([result_message]):
+                    for call_message, result_message in pairs:
+                        for tool_msg in apply_round_tool_result_budget(
+                            [result_message], call_message["tool_calls"]
+                        ):
                             append_message(tool_msg)
                 elif role == Role.SYSTEM.value:
                     append_message(message)
@@ -3882,6 +3885,7 @@ class ChatManager:
         node_id: str,
         tool_call_id: Optional[str],
         run_context: Optional[Dict[str, Any]] = None,
+        arguments: Optional[Dict[str, Any]] = None,
     ) -> Message:
         result = str(message.get("content") or "")
         raw_result = result
@@ -3889,6 +3893,7 @@ class ChatManager:
         result = format_persisted_tool_result(
             raw_result=raw_result,
             tool_result_id=tool_result_id,
+            preserve_full_result=name == "read" and read_has_explicit_length(arguments or {}),
         )
         out = Message(dict(message))
         out["content"] = result
@@ -4126,6 +4131,7 @@ class ChatManager:
                     node_id=node_id,
                     tool_call_id=tool_call.get("id"),
                     run_context=call_run_context,
+                    arguments=arguments,
                 )
             else:
                 if not self.tool_manager:
@@ -4164,6 +4170,7 @@ class ChatManager:
                     node_id=node_id,
                     tool_call_id=tool_call.get("id"),
                     run_context=call_run_context,
+                    arguments=arguments,
                 )
         except asyncio.CancelledError:
             await flush_tool_observations()

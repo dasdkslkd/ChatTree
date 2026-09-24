@@ -80,13 +80,27 @@ def read_tool_result_hint(tool_result_id: str, offset: int = 0) -> str:
     return f"read({args})"
 
 
+def read_has_explicit_length(arguments: Dict[str, Any]) -> bool:
+    if arguments.get("tool_result_id"):
+        return "limit" in arguments or "max_chars_per_file" in arguments
+    targets = arguments.get("targets")
+    if targets:
+        return all(
+            "line_count" in target or "max_chars" in target
+            or "line_count" in arguments or "max_chars_per_file" in arguments
+            for target in targets
+        )
+    return "line_count" in arguments or "max_chars_per_file" in arguments
+
+
 def format_persisted_tool_result(
     *,
     raw_result: str,
     tool_result_id: str,
+    preserve_full_result: bool = False,
 ) -> str:
     preview_chars = tool_result_preview_chars()
-    if len(raw_result) <= preview_chars:
+    if preserve_full_result or len(raw_result) <= preview_chars:
         return raw_result
     preview = raw_result[:preview_chars]
     payload: Dict[str, Any] = {
@@ -153,10 +167,26 @@ def summarize_persisted_tool_result(message: Message) -> str:
     ])
 
 
-def apply_round_tool_result_budget(tool_messages: List[Message]) -> List[Message]:
+def apply_round_tool_result_budget(
+    tool_messages: List[Message],
+    tool_calls: List[Dict[str, Any]],
+) -> List[Message]:
     budget = round_tool_result_budget_chars()
     if budget <= 0:
         return [Message(dict(message)) for message in tool_messages]
+
+    preserved_call_ids = set()
+    for call in tool_calls:
+        function = call.get("function") or {}
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            arguments = _parse_json_object(arguments)
+        if (
+            function.get("name") == "read"
+            and isinstance(arguments, dict)
+            and read_has_explicit_length(arguments)
+        ):
+            preserved_call_ids.add(call["id"])
 
     out = [Message(dict(message)) for message in tool_messages]
 
@@ -170,6 +200,7 @@ def apply_round_tool_result_budget(tool_messages: List[Message]) -> List[Message
             for index, message in enumerate(out)
             if (
                 message.get("tool_result_id")
+                and message.get("tool_call_id") not in preserved_call_ids
                 and not message.get("_round_budget_shortened")
                 and len(summarize_persisted_tool_result(message)) < visible_len(message)
             )

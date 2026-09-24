@@ -17,7 +17,8 @@ class ReadFileTool(common._CodeTool):
         return (
             "Read UTF-8 workspace files or a persisted tool-result slice. Choose exactly one input: path, "
             "non-empty targets, or tool_result_id. Use this instead of shell for cat/head/tail/type/Get-Content/sed. "
-            "File reads return numbered lines by default."
+            "File reads return numbered lines by default. Explicit read lengths are returned in full "
+            "without tool-result preview or round-budget truncation; omitted lengths use default limits."
         )
 
     def parameters_schema(self) -> Dict[str, Any]:
@@ -38,27 +39,27 @@ class ReadFileTool(common._CodeTool):
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Maximum characters for tool_result_id reads.",
+                    "description": "Maximum characters for tool_result_id reads. An explicit limit is returned in full.",
                 },
                 "targets": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Batch file reads. Do not combine with path or tool_result_id.",
+                    "description": "Batch file reads. Do not combine with path or tool_result_id. Specify a length for every target to keep the full batch result.",
                     "items": {
                         "type": "object",
                         "additionalProperties": False,
                         "properties": {
                             "path": {"type": "string"},
                             "start_line": {"type": "integer", "minimum": 1},
-                            "line_count": {"type": "integer", "minimum": 1},
-                            "max_chars": {"type": "integer", "minimum": 1},
+                            "line_count": {"type": "integer", "minimum": 1, "description": "Explicit line count is returned without the default character cap."},
+                            "max_chars": {"type": "integer", "minimum": 1, "description": "Explicit character limit is returned in full."},
                         },
                         "required": ["path"],
                     },
                 },
                 "start_line": {"type": "integer", "minimum": 1},
-                "line_count": {"type": "integer", "minimum": 1},
-                "max_chars_per_file": {"type": "integer", "minimum": 1},
+                "line_count": {"type": "integer", "minimum": 1, "description": "Explicit line count is returned without the default character cap."},
+                "max_chars_per_file": {"type": "integer", "minimum": 1, "description": "Explicit character limit per file is returned in full."},
                 "format": {"type": "string", "enum": ["numbered", "raw", "json"]},
             },
         }
@@ -92,9 +93,9 @@ class ReadFileTool(common._CodeTool):
             start_line = max(1, int(target_spec.get("start_line") or kwargs.get("start_line") or 1))
             line_count = target_spec.get("line_count", kwargs.get("line_count"))
             requested_max_chars = target_spec.get("max_chars", kwargs.get("max_chars_per_file"))
-            max_chars = max(
-                1,
-                min(int(requested_max_chars or self.config.max_read_chars), self.config.max_read_chars),
+            max_chars = (
+                max(1, int(requested_max_chars)) if requested_max_chars is not None
+                else None if line_count is not None else self.config.max_read_chars
             )
             with common._path_locks([target]):
                 payload = patch._read_payload(
@@ -136,7 +137,7 @@ class ReadFileTool(common._CodeTool):
             return common._error("invalid_path", "tool_result_id is required")
         offset = max(0, int(kwargs.get("offset") or 0))
         requested_limit = kwargs.get("limit") or kwargs.get("max_chars_per_file") or self.config.max_read_chars
-        limit = max(1, min(int(requested_limit), self.config.max_read_chars))
+        limit = max(1, int(requested_limit))
         try:
             result = repository.get_tool_result_slice(
                 conversation_id,

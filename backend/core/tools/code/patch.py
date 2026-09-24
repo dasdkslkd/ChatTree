@@ -59,7 +59,7 @@ def _read_payload(
     target: Path,
     start_line: int,
     line_count: Optional[int],
-    max_chars: int,
+    max_chars: Optional[int],
     output_format: str,
 ) -> Dict[str, Any]:
     if not target.exists() or not target.is_file():
@@ -79,15 +79,16 @@ def _read_payload(
                     if line_count is not None and len(selected) >= line_count:
                         truncated = True
                     continue
-                remaining = max_chars - chars
-                if remaining <= 0:
-                    truncated = True
-                    continue
-                if len(raw_line) > remaining:
-                    selected.append(raw_line[:remaining])
-                    chars += remaining
-                    truncated = True
-                    continue
+                if max_chars is not None:
+                    remaining = max_chars - chars
+                    if remaining <= 0:
+                        truncated = True
+                        continue
+                    if len(raw_line) > remaining:
+                        selected.append(raw_line[:remaining])
+                        chars += remaining
+                        truncated = True
+                        continue
                 selected.append(raw_line)
                 chars += len(raw_line)
     except UnicodeDecodeError:

@@ -927,7 +927,7 @@ class SubagentExecutor:
                     execute_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await execute_task
-            model_tool_messages = apply_round_tool_result_budget(tool_messages)
+            model_tool_messages = apply_round_tool_result_budget(tool_messages, round_tool_calls)
             messages.extend(model_tool_messages)
         self._validate_output_schema(agent.output_schema, total_content)
 
