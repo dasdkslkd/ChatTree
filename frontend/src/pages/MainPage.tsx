@@ -2922,29 +2922,30 @@ export default function ChatPage() {
                     <TextTooltip content={group.path} side="right">
                       <div
                         className={cn('app-project-row', selectedProject && 'is-active')}
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={!group.isCollapsed}
+                        draggable
+                        onDragStart={(event) => handleProjectDragStart(event, group.id)}
+                        onDragEnd={handleProjectDragEnd}
+                        onClick={() => {
+                          if (projectDragMovedRef.current) return;
+                          setSelectedProjectId(group.id);
+                          toggleProjectCollapsed(group.id);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) return;
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            event.currentTarget.click();
+                          }
+                        }}
                       >
-                        <ChevronRight
-                          className={cn('h-3.5 w-3.5 shrink-0 transition-transform', !group.isCollapsed && 'rotate-90')}
-                          onClick={toggleProjectCollapsed.bind(null, group.id)}
-                        />
-                        <button
-                          type="button"
-                          className="min-w-0 flex flex-1 items-center gap-0.5"
-                          draggable
-                          onDragStart={(event) => handleProjectDragStart(event, group.id)}
-                          onDragEnd={handleProjectDragEnd}
-                          onClick={(event) => {
-                            if (projectDragMovedRef.current) {
-                              event.preventDefault();
-                              return;
-                            }
-                            setSelectedProjectId(group.id);
-                          }}
-                        >
+                        <div className="min-w-0 flex flex-1 items-center gap-0.5">
                           <FolderOpen className="h-4 w-4 shrink-0" />
                           <span className="app-project-name">{group.label}</span>
                           <span className="app-project-count">{group.conversations.length}</span>
-                        </button>
+                        </div>
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
                             <Button

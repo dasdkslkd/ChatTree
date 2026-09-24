@@ -478,7 +478,7 @@
 .app-project-row {
   position: relative;
   width: 100%;
-  min-height: 34px;
+  min-height: 30px;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -487,12 +487,8 @@
   border-radius: 7px;
   background: transparent;
   color: var(--fg-secondary);
-  cursor: grab;
+  cursor: default;
   transition: background-color var(--transition-basic), color var(--transition-basic);
-}
-
-.app-project-row:active {
-  cursor: grabbing;
 }
 
 .app-project-row:hover {
@@ -526,16 +522,21 @@
 }
 
 .app-project-name {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
   min-width: 0;
-  flex: 1;
+  max-width: calc(100% - 110px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: center;
   font-size: 13px;
   font-weight: 600;
 }
 
 .app-project-count {
+  margin-left: auto;
   min-width: 18px;
   height: 18px;
   display: inline-flex;
@@ -555,14 +556,14 @@
 }
 
 .app-session-list {
-  padding: 2px 0 5px 28px;
+  padding: 2px 0 5px 16px;
 }
 
 .app-session-row {
   position: relative;
   min-height: 30px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 6px;
   padding: 0 4px 0 9px;
@@ -635,9 +636,18 @@
 }
 
 .app-session-time {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
   color: var(--fg-tertiary);
   font-size: 12px;
   white-space: nowrap;
+  transition: opacity var(--transition-basic);
+}
+
+.app-session-row:hover .app-session-time,
+.app-session-row:focus-within .app-session-time {
+  opacity: 0;
 }
 
 .app-session-running {
@@ -653,11 +663,23 @@
   transition: opacity var(--transition-basic), background-color var(--transition-basic);
 }
 
+.app-session-row .app-session-more {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+  pointer-events: none;
+}
+
 .app-session-row:hover .app-session-more,
-.app-session-row.is-active .app-session-more,
+.app-session-row:focus-within .app-session-more,
 .app-project-row:hover .app-session-more,
 .app-project-row.is-active .app-session-more {
   opacity: 1;
+}
+
+.app-session-row:hover .app-session-more,
+.app-session-row:focus-within .app-session-more {
+  pointer-events: auto;
 }
 
 .app-sidebar-inline-action {
