@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 
 from backend.api.routes import agents as agents_route
 from backend.api.routes import notifications as notifications_route
+from backend.core.agents.runtime import AgentRuntime
+from backend.core.agents.types import AgentSource
 from backend.core.notifications import TaskNotificationService, TaskNotificationTransitionError
 from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.repository import ChatRepository
@@ -116,19 +118,34 @@ def test_notification_state_machine_rejects_illegal_transitions(tmp_path):
     )
 
     bound = service.bind(conversation_id, "notification-1", node_id)
-    delivering = service.start_delivery(conversation_id, "notification-1", delivery_run_id)
-    delivered = service.mark_delivered(conversation_id, "notification-1")
+    service.consume(conversation_id, source_run_id, delivery_run_id)
+    delivered = service.get(conversation_id, "notification-1")
 
-    assert [bound["status"], delivering["status"], delivered["status"]] == [
-        "bound",
-        "delivering",
-        "delivered",
-    ]
-    assert delivering["delivery_run_id"] == delivery_run_id
+    assert bound["status"] == "bound"
+    assert delivered["status"] == "delivered"
+    assert delivered["delivery_run_id"] == delivery_run_id
     with pytest.raises(TaskNotificationTransitionError):
         service.delete(conversation_id, "notification-1")
     with pytest.raises(TaskNotificationTransitionError):
         service.bind(conversation_id, "notification-1", node_id)
+
+
+def test_consumed_notification_can_bind_later(tmp_path):
+    _, conversation_id, node_id, runs, service = _storage(tmp_path)
+    source_run_id = _create_run(runs, conversation_id, node_id, "subagent")
+    delivery_run_id = _create_run(runs, conversation_id, node_id, "chat")
+    service.create(
+        conversation_id=conversation_id,
+        source_run_id=source_run_id,
+        notification_id="notification-1",
+    )
+
+    service.consume(conversation_id, source_run_id, delivery_run_id)
+    bound = service.bind(conversation_id, "notification-1", node_id)
+
+    assert bound["status"] == "delivered"
+    assert bound["delivery_node_id"] == node_id
+    assert bound["delivery_run_id"] == delivery_run_id
 
 
 def test_bind_delete_do_not_create_messages_or_nodes(tmp_path):
@@ -239,6 +256,74 @@ async def _finished_run_creates_canonical_notification(tmp_path):
 
 def test_finished_run_creates_canonical_notification(tmp_path):
     asyncio.run(_finished_run_creates_canonical_notification(tmp_path))
+
+
+async def _wait_agent_consumes_persisted_notification(tmp_path):
+    persistence, conversation_id, node_id, runs, service = _storage(tmp_path)
+    run_manager = RunManager(repository=runs)
+    run_manager.add_finish_listener(service.create_from_finished_run)
+    parent = await run_manager.create_run(
+        conversation_id=conversation_id,
+        kind=RunKind.CHAT,
+        anchor_node_id=node_id,
+        metadata={
+            "provider_id": "provider",
+            "model_id": "model",
+            "permission_mode": "default",
+            "task_context_mode": "attached",
+        },
+    )
+    child = await run_manager.create_run(
+        conversation_id=conversation_id,
+        kind=RunKind.SUBAGENT,
+        anchor_node_id=node_id,
+        metadata={
+            "agent_name": "implementer",
+            "provider_id": "provider",
+            "model_id": "model",
+            "context_mode": "fresh",
+            "task_context_mode": "detached",
+            "delivery_policy": "notify",
+            "permission_mode": "default",
+        },
+    )
+    await run_manager.append_event(
+        child.run_id,
+        {
+            "event_type": "message_committed",
+            "message_id": "assistant-final",
+            "role": "assistant",
+            "content": run_manager.stored_text("子任务完成"),
+            "audience": "both",
+            "created_at": 1.0,
+            "round_index": 0,
+        },
+    )
+    await run_manager.finish_run(child.run_id, RunStatus.COMPLETED)
+    notification_id = f"task_notification_{child.run_id}"
+    service.bind(conversation_id, notification_id, node_id)
+    runtime = AgentRuntime(
+        run_manager=run_manager,
+        mailbox=None,
+        subagent_executor=object(),
+        capability_registry=object(),
+        task_notification_service=service,
+    )
+
+    result = await runtime.wait_agent(
+        source=AgentSource(conversation_id=conversation_id, run_id=parent.run_id, run_kind="chat"),
+        run_ids=[child.run_id],
+    )
+
+    assert result["runs"][0]["status"] == "completed"
+    persisted = TaskNotificationService(persistence).get(conversation_id, notification_id)
+    assert persisted["status"] == "delivered"
+    assert persisted["delivery_node_id"] == node_id
+    assert persisted["delivery_run_id"] == parent.run_id
+
+
+def test_wait_agent_consumes_persisted_notification(tmp_path):
+    asyncio.run(_wait_agent_consumes_persisted_notification(tmp_path))
 
 
 async def _silent_finished_run_does_not_create_notification(tmp_path):

@@ -26,6 +26,7 @@ from backend.core.runs import (
     RunStartReservationError,
     RunStartSchedulingError,
     RunStartValidationError,
+    SubagentConcurrencyLimitError,
     fingerprint_run_request,
 )
 from backend.core.runs.public import public_run_dict
@@ -146,6 +147,7 @@ async def start_agent_run(
         RunStartReservationError,
         RunStartSchedulingError,
         RunStartValidationError,
+        SubagentConcurrencyLimitError,
     ) as exc:
         raise run_start_api_error(exc) from exc
 

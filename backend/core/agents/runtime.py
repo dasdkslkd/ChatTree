@@ -6,6 +6,7 @@ import time
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 from backend.core.capabilities.registry import CapabilityRegistry
+from backend.core.notifications import TaskNotificationService
 from backend.core.runs import (
     FINISHED_RUN_STATUSES,
     RunIdempotency,
@@ -38,6 +39,7 @@ class AgentRuntime:
         workflow_manager: Any = None,
         capability_registry: CapabilityRegistry,
         task_service: ActiveTaskService | None = None,
+        task_notification_service: TaskNotificationService | None = None,
         default_wait_timeout_seconds: float = 900.0,  # 15 分钟：wait_agent 单次等待默认上限
     ) -> None:
         self.run_manager = run_manager
@@ -46,6 +48,7 @@ class AgentRuntime:
         self.workflow_manager = workflow_manager
         self.capability_registry = capability_registry
         self.task_service = task_service
+        self.task_notification_service = task_notification_service
         self.default_wait_timeout_seconds = default_wait_timeout_seconds
 
     async def spawn_agent(
@@ -393,6 +396,8 @@ class AgentRuntime:
                 observer_run_id=source.run_id,
                 via="wait_agent",
             )
+            if self.task_notification_service is not None:
+                self.task_notification_service.consume(source.conversation_id, run_id, source.run_id)
             public_result: Dict[str, Any] = {
                 "run_id": run_id,
                 "status": str(terminal.get("status") or current.get("status") or "missing"),

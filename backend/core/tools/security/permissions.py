@@ -13,6 +13,7 @@ PermissionMode = Literal[
     "dont_ask",
     "bypass_permissions",
     "auto_approve",
+    "full_allow",
     "modify_only",
     "ask_always",
     "plan",
@@ -77,6 +78,9 @@ class PermissionEngine:
             *self._rules,
         ]
         matched = [rule for rule in rules if rule.enabled and self._matches(rule, context)]
+
+        if mode == "full_allow":
+            return PermissionDecision("allow", "full_allow mode allows tool calls", matched)
 
         deny = self._first_behavior(matched, "deny")
         if deny:
@@ -238,6 +242,8 @@ def default_permission_rules() -> List[PermissionRule]:
 
 
 def normalize_permission_mode(value: Any) -> PermissionMode:
+    if value == "full_allow":
+        return "full_allow"
     if value in ("auto_approve", "auto", "bypass_permissions"):
         return "auto_approve"
     if value in ("modify_only", "ask_on_modify", "ask_modify", "modify", None, ""):

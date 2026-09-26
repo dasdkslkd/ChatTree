@@ -56,13 +56,14 @@ function testTopLevelRunsAreGroupedInDefinitionOrderAndSortedNewestFirst() {
     run({ runId: 'workflow-new', kind: 'workflow', createdAt: 4000 }),
   ]);
 
-  assert.deepEqual(SIDE_RUN_GROUP_ORDER, ['side_question', 'subagent', 'command', 'workflow', 'direct_response']);
-  assert.deepEqual(groups.map((group) => group.kind), ['side_question', 'subagent', 'command', 'workflow', 'direct_response']);
+  assert.deepEqual(SIDE_RUN_GROUP_ORDER, ['side_question', 'subagent', 'command', 'workflow', 'workflow_step', 'direct_response']);
+  assert.deepEqual(groups.map((group) => group.kind), ['side_question', 'subagent', 'command', 'workflow', 'workflow_step', 'direct_response']);
   assert.deepEqual(groups[0].runs.map((draft) => draft.run.runId), ['btw-new']);
   assert.deepEqual(groups[1].runs.map((draft) => draft.run.runId), ['fork-new', 'fork-old']);
   assert.deepEqual(groups[2].runs.map((draft) => draft.run.runId), ['command-new']);
   assert.deepEqual(groups[3].runs.map((draft) => draft.run.runId), ['workflow-new', 'workflow-old']);
-  assert.deepEqual(groups[4].runs.map((draft) => draft.run.runId), ['status-new']);
+  assert.deepEqual(groups[4].runs.map((draft) => draft.run.runId), ['workflow-step-a']);
+  assert.deepEqual(groups[5].runs.map((draft) => draft.run.runId), ['status-new']);
 }
 
 function testWorkflowStepsAttachToParentWorkflowAndUseDefinitionOrder() {
@@ -78,6 +79,15 @@ function testWorkflowStepsAttachToParentWorkflowAndUseDefinitionOrder() {
   const workflow = workflowGroup.runs[0];
   assert.deepEqual(workflow.steps.map((step) => step.run.runId), ['step-first', 'step-second', 'step-third']);
   assert.deepEqual(workflow.steps.map((step) => getWorkflowStepOrder(step.run)), [0, 1, 2]);
+}
+
+function testWorkflowStepWithoutVisibleParentRemainsVisible() {
+  const groups = groupDetachedSideRuns([
+    run({ runId: 'step-only', kind: 'workflow_step', createdByRunId: 'hidden-workflow' }),
+  ]);
+
+  assert.deepEqual(groups.map((group) => group.kind), ['workflow_step']);
+  assert.deepEqual(groups[0].runs.map((item) => item.run.runId), ['step-only']);
 }
 
 function testParentedSubagentRunsAttachToWorkflowInsteadOfTopLevelForks() {
@@ -141,6 +151,7 @@ function testWorkflowProgressUsesCanonicalReducerPhases() {
 
 testTopLevelRunsAreGroupedInDefinitionOrderAndSortedNewestFirst();
 testWorkflowStepsAttachToParentWorkflowAndUseDefinitionOrder();
+testWorkflowStepWithoutVisibleParentRemainsVisible();
 testParentedSubagentRunsAttachToWorkflowInsteadOfTopLevelForks();
 testParentedSubagentFromMainRunStillAppearsAsTopLevelFork();
 testWorkflowProgressUsesCanonicalReducerPhases();

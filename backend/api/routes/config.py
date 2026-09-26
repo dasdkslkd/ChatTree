@@ -2,11 +2,11 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Literal
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ...core.capabilities.bootstrap import build_runtime_config_with_plugin_mcp
 from ...core.agents import AgentMailbox, AgentRuntime
 from ...core.auth import subscription as sub_mod
-from ...core.config.config import Config, cfg, normalize_model_transport
+from ...core.config.config import Config, cfg, DEFAULT_SUBAGENT_CONCURRENCY_LIMIT, normalize_model_transport
 from ...core.model.model_manager import ModelManager
 from ...core.projects import detect_tool_path, normalize_dev_environment, normalize_projects_config
 from ...core.persistence import SQLitePersistence, SQLitePlanRepository, SQLiteTaskRepository
@@ -47,12 +47,23 @@ class ConfigUpdateRequest(BaseModel):
     dev_environment: Optional[Dict[str, Any]] = None
     memory: Optional[MemoryConfigUpdateRequest] = None
 
+    @field_validator('provider_configs')
+    @classmethod
+    def validate_subagent_limits(cls, providers):
+        if providers:
+            for provider in providers.values():
+                limit = provider.get('max_concurrent_subagents')
+                if 'max_concurrent_subagents' in provider and (type(limit) is not int or limit < 1):
+                    raise ValueError('子代理并发上限必须是大于 0 的整数')
+        return providers
+
 
 class AddProviderRequest(BaseModel):
     id: str
     name: str
     base_url: str = ""
     api_key: str = ""
+    max_concurrent_subagents: int = Field(default=DEFAULT_SUBAGENT_CONCURRENCY_LIMIT, strict=True, ge=1)
     auth: Optional[Dict[str, Any]] = None
 
 
@@ -122,6 +133,11 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
         chat_manager.capability_registry = capability_registry
     subagent_executor = getattr(app.state, 'subagent_executor', None)
     run_manager = getattr(app.state, 'run_manager', None)
+    if run_manager is not None:
+        run_manager.subagent_concurrency_limits = {
+            provider_id: provider.get('max_concurrent_subagents', DEFAULT_SUBAGENT_CONCURRENCY_LIMIT)
+            for provider_id, provider in config_data.get('provider', {}).items()
+        }
     plan_ledger = getattr(app.state, 'plan_ledger', None)
     if plan_ledger is None:
         plan_repository = getattr(app.state, 'plan_repository', None)
@@ -190,6 +206,7 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
             workflow_manager=workflow_manager,
             capability_registry=capability_registry,
             task_service=task_service,
+            task_notification_service=task_notification_service,
             default_wait_timeout_seconds=wait_agent_timeout,
         )
         app.state.agent_runtime = agent_runtime
@@ -200,6 +217,7 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
         agent_runtime.workflow_manager = workflow_manager
         agent_runtime.capability_registry = capability_registry
         agent_runtime.task_service = task_service
+        agent_runtime.task_notification_service = task_notification_service
         agent_runtime.default_wait_timeout_seconds = wait_agent_timeout
     if workflow_manager is not None:
         workflow_manager.agent_runtime = agent_runtime
@@ -414,6 +432,7 @@ async def add_provider(
             'name': request.name,
             'base_url': request.base_url,
             'api_key': request.api_key,
+            'max_concurrent_subagents': request.max_concurrent_subagents,
         }
         if request.auth:
             new_config['auth'] = request.auth

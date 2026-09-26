@@ -620,6 +620,7 @@ def test_conversation_transcript_uses_run_status_for_cancelled_process(tmp_path)
 
 def test_subagent_transcript_is_run_scoped_and_restart_stable(tmp_path):
     persistence, _repository, conversation_id, root_node_id, manager = _runtime(tmp_path)
+    input_text = "检查完整输入。\n" + "子代理必须读取这段完整任务说明。" * 2500
 
     async def create_child():
         run = await manager.create_run(
@@ -628,9 +629,22 @@ def test_subagent_transcript_is_run_scoped_and_restart_stable(tmp_path):
             anchor_node_id=root_node_id,
             summary="inspect",
             metadata=SUBAGENT_METADATA,
-            initial_records=[_message(manager, "child-user", "user", "inspect")],
+            initial_records=[_message(manager, "child-user", "user", input_text)],
         )
-        await manager.append_event(run.run_id, _message(
+        assembler = TranscriptAssembler(persistence)
+        live_events = manager.read_events(run.run_id, 0)
+        initial_records = manager.read_records(run.run_id, 0)[:2]
+        live_snapshot = assembler.run_snapshot(
+            manager.get_run(run.run_id), live_events,
+            initial_records=initial_records,
+        )
+        assert live_snapshot["items"][0]["content"] == input_text
+        session = assembler.run_patch_session(
+            manager.get_run(run.run_id), initial_records=initial_records,
+        )
+        session.prime(live_events)
+        assert session.items[0]["content"] == input_text
+        first_event = await manager.append_event(run.run_id, _message(
             manager,
             "child-tool-round",
             "assistant",
@@ -643,6 +657,8 @@ def test_subagent_transcript_is_run_scoped_and_restart_stable(tmp_path):
                 "arguments": manager.stored_text('{"path":"hello.txt"}'),
             }],
         ))
+        session.feed(first_event, run=manager.get_run(run.run_id))
+        assert session.items[0]["content"] == input_text
         await manager.append_event(run.run_id, canonical_run_record(
             "tool_execution_started", {"ref": 0, "started_at": 2.0}
         ))
@@ -672,13 +688,13 @@ def test_subagent_transcript_is_run_scoped_and_restart_stable(tmp_path):
     assert snapshot["scope"] == "run"
     assert snapshot["node_id"] is None
     assert snapshot["status"] == "completed"
-    tool_block = next(
-        block
-        for block in snapshot["items"][0]["blocks"]
-        if block["type"] == "tool_call"
-    )
+    assert snapshot["items"][0]["type"] == "user_message"
+    assert snapshot["items"][0]["content"] == input_text
+    assert sum(item["type"] == "user_message" for item in snapshot["items"]) == 1
+    process = next(item for item in snapshot["items"] if item["type"] == "assistant_process")
+    tool_block = next(block for block in process["blocks"] if block["type"] == "tool_call")
     assert tool_block["result_preview"] == "MOCK_FILE_SENTINEL_HELLO"
-    assert snapshot["items"][1]["content"] == "final child answer"
+    assert next(item for item in snapshot["items"] if item["type"] == "assistant_answer")["content"] == "final child answer"
 
     restarted = RunManager(repository=SQLiteRunRepository(persistence))
     assert _client(persistence, restarted).get(

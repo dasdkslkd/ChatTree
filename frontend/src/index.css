@@ -639,6 +639,7 @@
   grid-column: 3;
   grid-row: 1;
   justify-self: end;
+  pointer-events: none;
   color: var(--fg-tertiary);
   font-size: 12px;
   white-space: nowrap;
@@ -667,7 +668,6 @@
   grid-column: 3;
   grid-row: 1;
   justify-self: end;
-  pointer-events: none;
 }
 
 .app-session-row:hover .app-session-more,
@@ -675,11 +675,6 @@
 .app-project-row:hover .app-session-more,
 .app-project-row.is-active .app-session-more {
   opacity: 1;
-}
-
-.app-session-row:hover .app-session-more,
-.app-session-row:focus-within .app-session-more {
-  pointer-events: auto;
 }
 
 .app-sidebar-inline-action {

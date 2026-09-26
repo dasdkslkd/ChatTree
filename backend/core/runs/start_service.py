@@ -7,7 +7,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 
 from .idempotency import RunIdempotency, RunIdempotencyConflictError, RunStartResult
 from .producer_registry import ProducerRegistry
-from .run_manager import RunManager
+from .run_manager import RunManager, SubagentConcurrencyLimitError
 from .types import RunKind, RunRecord, RunStatus
 
 
@@ -225,8 +225,9 @@ class RunStartCoordinator:
             if not barrier.future.done():
                 barrier.future.set_result(record)
             return RunStartResult(record, created)
-        except RunIdempotencyConflictError as exc:
-            barrier.run_id = exc.existing_run_id
+        except (RunIdempotencyConflictError, SubagentConcurrencyLimitError) as exc:
+            if isinstance(exc, RunIdempotencyConflictError):
+                barrier.run_id = exc.existing_run_id
             if not barrier.future.done():
                 barrier.future.set_exception(exc)
             raise

@@ -24,6 +24,8 @@ const {
   syncToolPermissionDraftFromBranch,
   selectToolPermissionMode,
   getConfiguredDefaultToolPermissionMode,
+  normalizeToolPermissionMode,
+  TOOL_PERMISSION_MODE_OPTIONS,
 } = require(path.join(__dirname, '../src/utils/toolPermissionDraft.ts'));
 
 function testInitialDraftDoesNotOverrideParent() {
@@ -78,6 +80,12 @@ function testConfiguredDefaultMode() {
     getConfiguredDefaultToolPermissionMode({ tools: { default_permission_mode: 'bogus' } }),
     'auto_approve',
   );
+  assert.equal(
+    getConfiguredDefaultToolPermissionMode({ tools: { default_permission_mode: 'full_allow' } }),
+    'full_allow',
+  );
+  assert.equal(normalizeToolPermissionMode('full_allow'), 'full_allow');
+  assert.ok(TOOL_PERMISSION_MODE_OPTIONS.some(option => option.value === 'full_allow'));
 }
 
 function main() {

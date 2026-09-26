@@ -42,6 +42,8 @@ const AUTH_OPTIONS: {
   { value: 'claude', label: 'Claude (Anthropic)', description: '从 Claude CLI 导入' },
 ];
 
+const DEFAULT_SUBAGENT_CONCURRENCY_LIMIT = 4;
+
 const DEFAULT_PROVIDER_CONFIG: ModelProviderConfig = {
   name: '',
   models: [],
@@ -51,6 +53,7 @@ const DEFAULT_PROVIDER_CONFIG: ModelProviderConfig = {
   project: '',
   hidden_models: [],
   enabled: false,
+  max_concurrent_subagents: DEFAULT_SUBAGENT_CONCURRENCY_LIMIT,
 };
 
 function slugify(text: string): string {
@@ -274,6 +277,11 @@ export function ProvidersSection() {
 
   const handleSaveProvider = async () => {
     try {
+      const limit = editForm.max_concurrent_subagents ?? DEFAULT_SUBAGENT_CONCURRENCY_LIMIT;
+      if (!Number.isInteger(limit) || limit < 1) {
+        toast.error('子代理并发上限必须是大于 0 的整数');
+        return;
+      }
       setEditSaving(true);
       const providerConfig = { ...editForm };
 
@@ -302,6 +310,7 @@ export function ProvidersSection() {
           name: providerConfig.name,
           base_url: providerConfig.base_url,
           api_key: providerConfig.api_key,
+          max_concurrent_subagents: providerConfig.max_concurrent_subagents,
           auth: providerConfig.auth,
         });
       }
@@ -747,6 +756,17 @@ export function ProvidersSection() {
                 <Label>启用此提供商</Label>
               </div>
               <div className="h-px" style={{ background: 'var(--border)' }} />
+
+              <div className="space-y-2">
+                <Label>子代理并发上限</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={editForm.max_concurrent_subagents ?? DEFAULT_SUBAGENT_CONCURRENCY_LIMIT}
+                  onChange={(e) => setEditForm(f => ({ ...f, max_concurrent_subagents: Number(e.target.value) }))}
+                />
+              </div>
 
               {isReverseProxy ? (
                 <div className="space-y-3 p-3 rounded-lg text-xs" style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)' }}>

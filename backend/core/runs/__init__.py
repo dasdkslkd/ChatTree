@@ -25,6 +25,7 @@ from .run_manager import (
     RunManagerClosingError,
     RunNotFoundError,
     RunWriterConflictError,
+    SubagentConcurrencyLimitError,
 )
 from .producer_registry import ProducerRegistry, ProducerRegistryClosingError
 from .start_service import (
@@ -73,6 +74,7 @@ __all__ = [
     "RunStatus",
     "TerminalRunResult",
     "RunWriterConflictError",
+    "SubagentConcurrencyLimitError",
     "FINISHED_RUN_STATUSES",
     "fingerprint_run_request",
     "canonical_run_event",

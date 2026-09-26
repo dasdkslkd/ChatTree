@@ -7,7 +7,7 @@ import shlex
 import threading
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -169,6 +169,7 @@ def _windows_python_c_args(command: str) -> Optional[List[str]]:
 class CodeToolConfig:
     workspace_roots: List[Path]
     protected_paths: List[Path]
+    unrestricted: bool = False
     command_timeout_seconds: int = 300
     shell_initial_wait_seconds: float = 900.0  # 15 分钟：命令超过此阈值未完成则自动后台化
     max_read_chars: int = 20000
@@ -193,11 +194,13 @@ class CodeToolConfig:
         cls,
         raw: Optional[Dict[str, Any]],
         workspace: Dict[str, Any],
+        *,
+        unrestricted: bool = False,
     ) -> "CodeToolConfig":
         cfg = dict(raw or {})
         cfg["workspace_roots"] = workspace.get("workspace_roots") or [workspace.get("cwd")]
         cfg["protected_paths"] = workspace.get("protected_paths") or cfg.get("protected_paths") or DEFAULT_PROTECTED_PATHS
-        return cls.from_dict(cfg)
+        return replace(cls.from_dict(cfg), unrestricted=unrestricted)
 
 
 class CodeWorkspace:
@@ -224,17 +227,23 @@ class CodeWorkspace:
 
     def check_read(self, path: str | os.PathLike[str] | None = ".") -> Path:
         target = self.resolve(path)
+        if self.config.unrestricted:
+            return target
         self._check_contained(target)
         self._check_unprotected(target)
         return target
 
     def check_write(self, path: str | os.PathLike[str]) -> Path:
         target = self.resolve(path)
+        if self.config.unrestricted:
+            return target
         self._check_contained(target)
         self._check_unprotected(target)
         return target
 
     def is_visible(self, path: Path) -> bool:
+        if self.config.unrestricted:
+            return True
         try:
             self._check_contained(path)
             self._check_unprotected(path)

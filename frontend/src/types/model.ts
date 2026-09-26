@@ -50,6 +50,7 @@ export interface ModelProviderConfig {
   project?: string;
   hidden_models: string[];
   enabled: boolean;
+  max_concurrent_subagents?: number;
   auth?: AuthInfo;
   models_url_override?: string;
   custom_user_agent?: string;
@@ -121,7 +122,7 @@ export interface WebSearchConfig {
 export interface ToolsConfig {
   enabled?: boolean;
   max_result_length?: number;
-  default_permission_mode?: 'auto_approve' | 'modify_only' | 'ask_always' | 'plan';
+  default_permission_mode?: 'auto_approve' | 'full_allow' | 'modify_only' | 'ask_always' | 'plan';
   default_multi_agent_mode?: 'none' | 'explicit_request_only' | 'proactive';
   enabled_tools?: string[] | null;
   disabled_tools?: string[];
@@ -337,5 +338,6 @@ export interface AddProviderRequest {
   name: string;
   base_url?: string;
   api_key?: string;
+  max_concurrent_subagents?: number;
   auth?: AuthInfo;
 }

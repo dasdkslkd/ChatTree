@@ -106,4 +106,4 @@ export interface SendMessageRequest {
   }>;
 }
 
-export type ToolPermissionMode = 'auto_approve' | 'modify_only' | 'ask_always' | 'plan';
+export type ToolPermissionMode = 'auto_approve' | 'full_allow' | 'modify_only' | 'ask_always' | 'plan';

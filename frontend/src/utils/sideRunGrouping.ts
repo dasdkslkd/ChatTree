@@ -2,7 +2,7 @@ import type { StreamState } from '../services/streamManager';
 import type { RunTimelineProjection } from '../types/run';
 import { getSlashRunLabel } from './slashRuntime';
 
-export const SIDE_RUN_GROUP_ORDER = ['side_question', 'subagent', 'command', 'workflow', 'direct_response'] as const;
+export const SIDE_RUN_GROUP_ORDER = ['side_question', 'subagent', 'command', 'workflow', 'workflow_step', 'direct_response'] as const;
 
 export type SideRunGroupKind = typeof SIDE_RUN_GROUP_ORDER[number];
 
@@ -77,7 +77,6 @@ function compareWorkflowSteps<TDraft extends SideRunDraftLike>(a: TDraft, b: TDr
 }
 
 function isWorkflowChildRun<TDraft extends SideRunDraftLike>(draft: TDraft, workflowRunIds: Set<string>): boolean {
-  if (draft.run.kind === 'workflow_step') return Boolean(draft.run.createdByRunId);
   return Boolean(draft.run.createdByRunId && workflowRunIds.has(draft.run.createdByRunId));
 }
 
@@ -158,6 +157,7 @@ export function getSideRunGroupLabel(kind: string): string {
   if (kind === 'subagent') return '后台分支';
   if (kind === 'command') return '后台命令';
   if (kind === 'workflow') return 'Workflow';
+  if (kind === 'workflow_step') return '工作流步骤';
   if (kind === 'direct_response') return '命令响应';
   return kind;
 }

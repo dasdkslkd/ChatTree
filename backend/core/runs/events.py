@@ -58,6 +58,7 @@ PERMISSION_MODES = frozenset({
     "dont_ask",
     "bypass_permissions",
     "auto_approve",
+    "full_allow",
     "modify_only",
     "ask_always",
     "plan",

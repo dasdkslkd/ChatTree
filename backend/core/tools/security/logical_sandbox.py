@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Mapping
 
 
@@ -13,9 +14,47 @@ DEFAULT_PROTECTED_PATHS = [
     "data/conversations",
 ]
 
+LINUX_SYSTEM_PATHS = (
+    "/boot", "/dev", "/etc", "/proc", "/run", "/sys", "/usr", "/var",
+    "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+)
+
 
 class SandboxViolation(RuntimeError):
     pass
+
+
+def is_system_sensitive_path(
+    target: str | Path,
+    *,
+    platform: str | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> bool:
+    platform = platform or os.name
+    if platform == "nt":
+        environment = environment if environment is not None else os.environ
+        root = environment["SystemRoot"]
+        system_root = PureWindowsPath(root)
+        system_drive = PureWindowsPath(system_root.anchor)
+        protected = [
+            system_root,
+            *(
+                PureWindowsPath(environment[name])
+                for name in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData")
+                if name in environment
+            ),
+            *(system_drive / name for name in ("Boot", "Recovery", "System Volume Information")),
+        ]
+        path = PureWindowsPath(Path(target).resolve() if os.name == "nt" else target)
+        return path in {system_drive, system_drive / "Users"} or any(
+            path == root or root in path.parents for root in protected
+        )
+
+    path = PurePosixPath(Path(target).resolve() if os.name == "posix" else target)
+    return path == PurePosixPath("/") or any(
+        path == root or root in path.parents
+        for root in (PurePosixPath(item) for item in LINUX_SYSTEM_PATHS)
+    )
 
 
 class LogicalSandbox:

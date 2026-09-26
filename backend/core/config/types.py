@@ -6,6 +6,7 @@ from typing_extensions import TypedDict, Required, NotRequired
 
 # 持久化 schema 版本。新写入打此版本；加载时若数据版本高于此值则拒绝。
 SCHEMA_VERSION = 1
+DEFAULT_SUBAGENT_CONCURRENCY_LIMIT = 4
 
 
 class Role(str, Enum):
@@ -174,6 +175,7 @@ class ModelProviderConfig(TypedDict, total=False):
     project: Optional[str]
     hidden_models: List[str]  # 被隐藏的模型名称列表
     enabled: bool
+    max_concurrent_subagents: int
     # 订阅登录（与 api_key 二选一）：codex/copilot 走 OAuth；claude/gemini 走 CLI 凭据复用
     auth: Dict[str, Any]
     # 覆写 /v1/models 端点；为空时按 base_url 自动构造候选列表

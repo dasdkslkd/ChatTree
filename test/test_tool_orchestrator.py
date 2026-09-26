@@ -825,6 +825,93 @@ def test_shell_auto_approve_bypasses_unknown_command_policy_prompt(tmp_path):
     asyncio.run(_shell_auto_approve_bypasses_unknown_command_policy_prompt(tmp_path))
 
 
+async def _full_allow_executes_recursive_delete_without_approval(tmp_path):
+    orchestrator, manager = make_orchestrator(
+        PermissionEngine.default(),
+        LogicalSandbox(workspace_roots=[tmp_path], protected_paths=[".git"]),
+    )
+    events = []
+    command = f"rm -rf {tmp_path / 'ordinary'}"
+    message = await orchestrator.execute_tool_call(
+        make_tool_call("shell", {"command": command}),
+        conversation_id="conv-1",
+        node_id="node-1",
+        permission_mode="full_allow",
+        emit_event=events.append,
+    )
+    assert manager.calls == [("shell", {"command": command})]
+    assert approval_events(events) == []
+    assert json.loads(message["content"])["ok"] is True
+
+
+def test_full_allow_executes_recursive_delete_without_approval(tmp_path):
+    asyncio.run(_full_allow_executes_recursive_delete_without_approval(tmp_path))
+
+
+async def _full_allow_asks_for_system_directory(tmp_path):
+    approval_manager = ApprovalManager(timeout_seconds=1)
+    orchestrator, manager = make_orchestrator(
+        PermissionEngine.default(),
+        LogicalSandbox(workspace_roots=[tmp_path], protected_paths=[".git"]),
+        approval_manager=approval_manager,
+    )
+    events = []
+    target = os.environ["SystemRoot"] if os.name == "nt" else "/etc"
+
+    async def emit_event(event):
+        events.append(event)
+        if is_approval_request(event):
+            approval_manager.decide(event["approval_id"], "approve", "once")
+
+    command = f'rm -rf "{target}"'
+    await orchestrator.execute_tool_call(
+        make_tool_call("shell", {"command": command}),
+        conversation_id="conv-1",
+        node_id="node-1",
+        permission_mode="full_allow",
+        emit_event=emit_event,
+        tool_ref=0,
+    )
+    assert approval_phases(events) == ["requested", "resolved"]
+    assert manager.calls == [("shell", {"command": command})]
+
+
+def test_full_allow_asks_for_system_directory(tmp_path):
+    asyncio.run(_full_allow_asks_for_system_directory(tmp_path))
+
+
+async def _full_allow_asks_for_mcp_directory_argument(tmp_path):
+    approval_manager = ApprovalManager(timeout_seconds=1)
+    orchestrator, manager = make_orchestrator(
+        PermissionEngine.default(),
+        LogicalSandbox(workspace_roots=[tmp_path], protected_paths=[".git"]),
+        approval_manager=approval_manager,
+    )
+    events = []
+    target = os.environ["SystemRoot"] if os.name == "nt" else "/etc"
+    arguments = {"options": {"disk_target": target}}
+
+    async def emit_event(event):
+        events.append(event)
+        if is_approval_request(event):
+            approval_manager.decide(event["approval_id"], "approve", "once")
+
+    await orchestrator.execute_tool_call(
+        make_tool_call("mcp__filesystem__read", arguments),
+        conversation_id="conv-1",
+        node_id="node-1",
+        permission_mode="full_allow",
+        emit_event=emit_event,
+        tool_ref=0,
+    )
+    assert approval_phases(events) == ["requested", "resolved"]
+    assert manager.calls == [("mcp__filesystem__read", arguments)]
+
+
+def test_full_allow_asks_for_mcp_directory_argument(tmp_path):
+    asyncio.run(_full_allow_asks_for_mcp_directory_argument(tmp_path))
+
+
 async def _explicit_background_terminal_task_allows_sync_shell_fallback(tmp_path):
     orchestrator, tool_manager = make_orchestrator(
         PermissionEngine.default(),

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -612,8 +613,9 @@ def test_p0_01_test1_runs_through_production_http_and_reloads_from_v3_sql(
         (None, (None,), ("auto_approve",)),
         ("ask_always", (None,), ("ask_always",)),
         (None, ("ask_always", None), ("ask_always", "ask_always")),
+        (None, ("full_allow", None), ("full_allow", "full_allow")),
     ],
-    ids=["explicit-per-node", "default-auto-approve", "configured-default", "inherit-parent"],
+    ids=["explicit-per-node", "default-auto-approve", "configured-default", "inherit-parent", "full-allow-inherit"],
 )
 def test_message_permission_mode_persists_through_v3_run_records(
     http_v3_runtime,
@@ -652,6 +654,101 @@ def test_message_permission_mode_persists_through_v3_run_records(
         assert records[0]["context"]["permission_mode"] == expected_mode
         assert records[-1]["record_type"] == "run_finished"
         assert nodes[run["target_node_id"]]["tool_permission_mode"] == expected_mode
+
+
+def test_full_allow_mock_provider_executes_ordinary_recursive_delete_without_approval(
+    http_v3_runtime, monkeypatch,
+):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall
+
+    runtime = http_v3_runtime
+    target = runtime.home / "ordinary-delete"
+    target.mkdir()
+    (target / "marker.txt").write_text("delete me", encoding="utf-8")
+    command = (
+        f"Remove-Item -LiteralPath '{target}' -Recurse -Force"
+        if os.name == "nt" else f"rm -rf '{target}'"
+    )
+    monkeypatch.setitem(SCENARIOS, "test_full_allow_delete", {
+        0: [ToolCall("shell", json.dumps({"command": command})), Finish("tool_calls")],
+        1: [Content("删除完成。"), Finish("stop")],
+    })
+
+    conversation = _create_conversation(runtime, "完全允许普通目录验收")
+    run = _start_run(
+        runtime, conversation, "test_full_allow_delete", "full-allow-delete",
+        permission_mode="full_allow",
+    )
+    assert _wait_finished(runtime, run["run_id"], timeout=12)["status"] == "completed"
+    assert not target.exists()
+
+    records = _records(runtime, run["run_id"])
+    assert records[0]["context"]["permission_mode"] == "full_allow"
+    assert not any(record["record_type"] == "tool_approval" for record in records)
+    assert any(record["record_type"] == "tool_execution_started" for record in records)
+    assert any(
+        record["record_type"] == "tool_result_committed" and record["status"] == "completed"
+        for record in records
+    )
+    result = next(record for record in records if record["record_type"] == "tool_result_committed")
+    assert json.loads(result["output"])["exit_code"] == 0
+    node = next(
+        node for node in ChatRepository(runtime.persistence).list_nodes(conversation["id"])
+        if node["id"] == run["target_node_id"]
+    )
+    assert node["tool_permission_mode"] == "full_allow"
+    assert runtime.mock_state.errors == 0
+
+
+def test_full_allow_mock_provider_asks_before_system_directory_read(
+    http_v3_runtime, monkeypatch,
+):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall
+
+    runtime = http_v3_runtime
+    target = os.environ["SystemRoot"] if os.name == "nt" else "/etc"
+    command = f"Get-Item -LiteralPath '{target}'" if os.name == "nt" else f"ls -ld '{target}'"
+    monkeypatch.setitem(SCENARIOS, "test_full_allow_system", {
+        0: [ToolCall("shell", json.dumps({"command": command})), Finish("tool_calls")],
+        1: [Content("系统目录读取完成。"), Finish("stop")],
+    })
+
+    conversation = _create_conversation(runtime, "完全允许系统目录验收")
+    run = _start_run(
+        runtime, conversation, "test_full_allow_system", "full-allow-system",
+        permission_mode="full_allow",
+    )
+    pending = _wait_value(
+        lambda: runtime.approval_manager.list_pending(conversation["id"])
+    )[0]
+    records = _records(runtime, run["run_id"])
+    assert any(
+        record["record_type"] == "tool_approval" and record["phase"] == "requested"
+        for record in records
+    )
+    assert not any(record["record_type"] == "tool_execution_started" for record in records)
+
+    response = runtime.client.post(
+        f"/api/v1/tool-approvals/tool-calls/{pending['tool_call_id']}/decide",
+        json={
+            "decision": "approve",
+            "conversation_id": conversation["id"],
+            "node_id": pending["node_id"],
+            "scope": "once",
+        },
+    )
+    assert response.status_code == 200
+    assert _wait_finished(runtime, run["run_id"], timeout=12)["status"] == "completed"
+    records = _records(runtime, run["run_id"])
+    requested = next(i for i, item in enumerate(records) if item["record_type"] == "tool_approval" and item["phase"] == "requested")
+    resolved = next(i for i, item in enumerate(records) if item["record_type"] == "tool_approval" and item["phase"] == "resolved")
+    started = next(i for i, item in enumerate(records) if item["record_type"] == "tool_execution_started")
+    assert requested < resolved < started
+    result = next(record for record in records if record["record_type"] == "tool_result_committed")
+    assert result["status"] == "completed"
+    assert json.loads(result["output"])["exit_code"] == 0
+    assert runtime.approval_manager.list_pending(conversation["id"]) == []
+    assert runtime.mock_state.errors == 0
 
 
 def test_concurrent_message_runs_keep_sibling_history_and_model_context_isolated(
@@ -1728,6 +1825,72 @@ def test_p0_16f_subagent_stop_during_tool_execution_closes_unknown_result(
     assert result["data"]["cause"] == "user_stop"
 
 
+def test_http_subagent_limit_is_scoped_to_resolved_provider(http_v3_runtime):
+    runtime = http_v3_runtime
+    runtime.mock_state.config["first_token_delay_ms"] = 2000
+    runtime.chat_manager.capability_registry.add_agents([
+        AgentDefinition(name="implementer", tools=[]),
+    ])
+    mock_provider = runtime.app.state.config_manager.data["provider"]["mock"]
+    configured = runtime.client.put("/api/v1/config", json={"provider_configs": {
+        "mock": {**mock_provider, "max_concurrent_subagents": 1},
+        "mock2": {**mock_provider, "name": "Mock 2", "max_concurrent_subagents": 1},
+    }})
+    assert configured.status_code == 200
+    assert runtime.run_manager.subagent_concurrency_limits == {"mock": 1, "mock2": 1}
+    assert runtime.app.state.config_manager._load_config()["provider"]["mock"]["max_concurrent_subagents"] == 1
+    conversation = _create_conversation(runtime)
+    url = f"/api/v1/conversations/{conversation['id']}/messages/runs"
+
+    def start(key: str, provider_id: str):
+        return runtime.client.post(
+            url,
+            headers={"Idempotency-Key": key},
+            json={
+                "content": "/fork test1",
+                "parent_node_id": conversation["current_node_id"],
+                "provider_id": provider_id,
+                "model_id": "mock-model",
+            },
+        )
+
+    first = start("provider-limit-first", "mock")
+    assert first.status_code == 202
+    replay = start("provider-limit-first", "mock")
+    assert replay.status_code == 200
+    assert replay.json()["run_id"] == first.json()["run_id"]
+
+    blocked = start("provider-limit-blocked", "mock")
+    assert blocked.status_code == 409
+    error = blocked.json()["error"]
+    assert error["code"] == "subagent_concurrency_limit"
+    assert "mock" in error["message"] and "1" in error["message"]
+    agent_blocked = runtime.client.post(
+        f"/api/v1/conversations/{conversation['id']}/agents/implementer/runs",
+        headers={"Idempotency-Key": "provider-limit-agent"},
+        json={
+            "input": "test1",
+            "parent_node_id": conversation["current_node_id"],
+            "provider_id": "mock",
+            "model_id": "mock-model",
+        },
+    )
+    assert agent_blocked.status_code == 409
+    assert agent_blocked.json()["error"]["code"] == "subagent_concurrency_limit"
+    assert len(runtime.run_manager.list_runs(conversation["id"])) == 1
+
+    second = start("provider-limit-second", "mock2")
+    assert second.status_code == 202
+    assert runtime.run_manager.get_run(second.json()["run_id"])["metadata"]["provider_id"] == "mock2"
+    assert len(runtime.run_manager.list_active(conversation["id"])) == 2
+
+    _wait_finished(runtime, first.json()["run_id"])
+    _wait_finished(runtime, second.json()["run_id"])
+    resumed = start("provider-limit-blocked", "mock")
+    assert resumed.status_code == 202
+    _wait_finished(runtime, resumed.json()["run_id"])
+
+
 @pytest.mark.parametrize(
     ("scenario", "command_status", "exit_code", "output"),
     [
@@ -2414,30 +2577,40 @@ def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runt
     assert dict(binding) == {"node_id": run["target_node_id"], "ordinal": 0}
 
 
-def test_p1_02_side_question_uses_visible_side_node_without_polluting_anchor_transcript(
+def test_p1_02_side_question_stays_in_run_without_creating_tree_node(
     http_v3_runtime,
 ):
     runtime = http_v3_runtime
     conversation = _create_conversation(runtime, "P1 side question")
     anchor_node_id = conversation["current_node_id"]
+    main_run = _start_run(runtime, conversation, "test1", "p1-side-question-main")
+    _wait_finished(runtime, main_run["run_id"])
+    tree_before = runtime.client.get(f"/api/v1/conversations/{conversation['id']}/tree").json()
+    assert tree_before["current_node_id"] == main_run["target_node_id"]
     assembler = TranscriptAssembler(runtime.persistence)
     anchor_before = assembler.snapshot(conversation["id"], anchor_node_id)
+    requests_before = runtime.mock_state.stream_request_count
     run = _start_run(runtime, conversation, "/btw test1", "p1-side-question")
 
     finished = _wait_finished(runtime, run["run_id"])
-    side_snapshot = assembler.snapshot(conversation["id"], run["target_node_id"])
+    records = runtime.run_manager.read_records(run["run_id"], 0)
+    run_snapshot = assembler.run_snapshot(finished, records)
     anchor_after = assembler.snapshot(conversation["id"], anchor_node_id)
+    tree = runtime.client.get(f"/api/v1/conversations/{conversation['id']}/tree")
 
     assert finished["kind"] == RunKind.SIDE_QUESTION.value
     assert finished["status"] == RunStatus.COMPLETED.value
-    assert run["target_node_id"] != anchor_node_id
-    assert [item["type"] for item in side_snapshot["items"]] == [
-        "user_message",
-        "assistant_answer",
-    ]
-    assert side_snapshot["items"][0]["content"] == "/btw test1"
-    assert "这是 test1 的固定回答。" in side_snapshot["items"][1]["content"]
+    assert run["anchor_node_id"] == anchor_node_id
+    assert run["target_node_id"] is None
+    assert runtime.mock_state.stream_request_count == requests_before + 1
+    with runtime.persistence.connect() as conn:
+        assert conn.execute("SELECT 1 FROM node_runs WHERE run_id = ?", (run["run_id"],)).fetchone() is None
+    assert next(record for record in records if record.get("role") == "user")["content"] == {"inline": "/btw test1"}
+    assert [item["type"] for item in run_snapshot["items"]] == ["assistant_answer"]
+    assert "这是 test1 的固定回答。" in run_snapshot["items"][0]["content"]
     assert anchor_after["items"] == anchor_before["items"]
+    assert tree.status_code == 200
+    assert tree.json() == tree_before
 
 
 def test_p1_03_direct_response_bypasses_model_and_reloads_from_completed_sql(

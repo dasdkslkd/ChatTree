@@ -192,7 +192,10 @@ async def _subscribe_run_transcript_sse(
         raise RuntimeError("completed run transcript requires a snapshot")
 
     history = run_manager.read_events(run_id, 0)
-    session = transcript_assembler.run_patch_session(run, from_revision)
+    session = transcript_assembler.run_patch_session(
+        run, from_revision,
+        initial_records=run_manager.read_records(run_id, 0)[:2],
+    )
     session.prime([
         event
         for event in history
@@ -263,12 +266,13 @@ async def get_run_transcript(
         raise HTTPException(status_code=404, detail="运行不存在")
     if run.get("kind") != "subagent":
         raise HTTPException(status_code=400, detail="当前仅支持 subagent transcript")
-    events = (
-        run_manager.read_records(run_id, 0)
-        if run.get("status") in {status.value for status in FINISHED_RUN_STATUSES}
-        else run_manager.read_events(run_id, 0)
+    records = run_manager.read_records(run_id, 0)
+    finished = run.get("status") in {status.value for status in FINISHED_RUN_STATUSES}
+    events = records if finished else run_manager.read_events(run_id, 0)
+    return transcript_assembler.run_snapshot(
+        run, events,
+        initial_records=None if finished else records[:2],
     )
-    return transcript_assembler.run_snapshot(run, events)
 
 
 @router.get("/runs/{run_id}/transcript/events")

@@ -663,7 +663,7 @@ def test_send_message_stream_allows_final_after_real_agent_workflow(tmp_path: Pa
     assert assistant["content"] == "workflow done"
 
 
-def test_send_message_stream_btw_creates_visible_side_node_without_tools(tmp_path: Path):
+def test_send_message_stream_btw_uses_anchor_without_creating_node(tmp_path: Path):
     skill_path = tmp_path / "tools" / "SKILL.md"
     skill_path.parent.mkdir()
     skill_path.write_text("# Tools\n\nThis injected skill mentions shell.", encoding="utf-8")
@@ -683,10 +683,12 @@ def test_send_message_stream_btw_creates_visible_side_node_without_tools(tmp_pat
     manager.capability_registry = registry
     conversation = manager.create_conversation("slash btw")
     original_node_ids = set(conversation.nodes)
+    anchor_node_id = conversation.current_node_id
+    original_messages = node_messages(manager, conversation.metadata["id"], anchor_node_id)
 
     chunks = asyncio.run(
         collect_chunks(
-            stream_run(manager,
+            manager.send_message_stream(
                 conversation.metadata["id"],
                 "/btw what changed here?",
                 model_id="fake-model",
@@ -696,10 +698,8 @@ def test_send_message_stream_btw_creates_visible_side_node_without_tools(tmp_pat
     )
 
     assert chunks[-1]["status"] == StreamStatus.COMPLETE
-    side_node_id = chunks[0]["node_id"]
-    assert side_node_id not in original_node_ids
-    assert all(chunk.get("node_id") == side_node_id for chunk in chunks)
-    assert all(chunk.get("target_node_id") == side_node_id for chunk in chunks)
+    assert all(chunk.get("node_id") == anchor_node_id for chunk in chunks)
+    assert all(chunk.get("target_node_id") == anchor_node_id for chunk in chunks)
     assert model_manager.provider.messages is not None
     assert model_manager.provider.kwargs["tools"] is None
     assert model_manager.provider.kwargs["tool_choice"] is None
@@ -714,10 +714,9 @@ def test_send_message_stream_btw_creates_visible_side_node_without_tools(tmp_pat
     assert "Do not call tools" in sent_user_messages[-1]["content"]
     assert "what changed here?" in sent_user_messages[-1]["content"]
     reloaded = manager.get_conversation(conversation.metadata["id"])
-    assert reloaded.current_node_id == side_node_id
-    assert set(reloaded.nodes) == original_node_ids | {side_node_id}
-    assert latest_node_message(manager, conversation.metadata["id"], side_node_id, Role.USER)["content"]
-    assert latest_node_message(manager, conversation.metadata["id"], side_node_id, Role.ASSISTANT)["content"]
+    assert reloaded.current_node_id == anchor_node_id
+    assert set(reloaded.nodes) == original_node_ids
+    assert node_messages(manager, conversation.metadata["id"], anchor_node_id) == original_messages
 
 
 def test_send_message_stream_removed_side_command_is_plain_message(tmp_path: Path):

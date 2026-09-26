@@ -21,7 +21,7 @@ from backend.core.tools.security.capabilities import (
     capabilities_for_tool,
 )
 from backend.core.tools.security.command_policy import CommandPolicy
-from backend.core.tools.security.logical_sandbox import LogicalSandbox, SandboxViolation
+from backend.core.tools.security.logical_sandbox import LogicalSandbox, SandboxViolation, is_system_sensitive_path
 
 
 def make_context(tool_name="mcp__filesystem__write", arguments=None, mode="default"):
@@ -109,6 +109,52 @@ def test_auto_approve_mode_still_asks_for_explicit_delete(tool_name, arguments):
 
     assert decision.behavior == "ask"
     assert "delete" in decision.reason.lower() or "remove" in decision.reason.lower()
+
+
+def test_full_allow_mode_overrides_delete_and_explicit_deny():
+    engine = PermissionEngine(rules=[
+        PermissionRule("deny-delete", "deny", "tool", "delete_file")
+    ])
+    decision = engine.evaluate(make_context(
+        tool_name="delete_file", arguments={"path": "notes.txt"}, mode="full_allow"
+    ))
+    assert decision.behavior == "allow"
+    assert normalize_permission_mode("full_allow") == "full_allow"
+
+
+@pytest.mark.parametrize(
+    ("path", "sensitive"),
+    [
+        ("/etc/systemd/system", True),
+        ("/usr/bin", True),
+        ("/var/lib", True),
+        ("/home/alice/project", False),
+        ("/tmp/project", False),
+    ],
+)
+def test_linux_system_sensitive_paths(path, sensitive):
+    assert is_system_sensitive_path(path, platform="posix") is sensitive
+
+
+@pytest.mark.parametrize(
+    ("path", "sensitive"),
+    [
+        (r"C:\Windows\System32", True),
+        (r"c:\PROGRAM FILES\Tool", True),
+        (r"C:\ProgramData\Microsoft", True),
+        ("C:\\", True),
+        (r"C:\Users\alice\project", False),
+        (r"D:\Workspace\project", False),
+    ],
+)
+def test_windows_system_sensitive_paths(path, sensitive):
+    environment = {
+        "SystemRoot": r"C:\Windows",
+        "ProgramFiles": r"C:\Program Files",
+        "ProgramFiles(x86)": r"C:\Program Files (x86)",
+        "ProgramData": r"C:\ProgramData",
+    }
+    assert is_system_sensitive_path(path, platform="nt", environment=environment) is sensitive
 
 
 @pytest.mark.parametrize("tool_name", ["web", "read", "grep"])

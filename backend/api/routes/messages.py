@@ -44,6 +44,7 @@ from ...core.runs import (
     RunStartSchedulingError,
     RunStartSpec,
     RunStartValidationError,
+    SubagentConcurrencyLimitError,
     RunStatus,
     fingerprint_run_request,
     STREAM_TEXT_EVENT_TYPES,
@@ -341,7 +342,7 @@ async def _consume_chat_stream(
         async for chunk in chat_manager.send_message_stream(**stream_kwargs):
             chunk_status = str(_enum_value(chunk.get("status")) or "")
             node_id = chunk.get("node_id")
-            if node_id and node_id != bound_node_id:
+            if run.kind == RunKind.CHAT and node_id and node_id != bound_node_id:
                 bound_node_id = str(node_id)
                 await run_manager.bind_target_node(run.run_id, bound_node_id)
                 if await run_manager.is_stop_requested(run.run_id):
@@ -678,8 +679,8 @@ async def start_message_run(
                 )
             except ValueError as exc:
                 raise RunStartValidationError(str(exc)) from exc
-            target_node_id: str | None = str(uuid4())
-            create_target_node = True
+            target_node_id: str | None = str(uuid4()) if run_kind != RunKind.SIDE_QUESTION else None
+            create_target_node = run_kind != RunKind.SIDE_QUESTION
             if (
                 slash_result.kind == SlashDispatchKind.DIRECT_RESPONSE
                 and slash_result.canonical_name == "prune-summary"
@@ -774,5 +775,6 @@ async def start_message_run(
             RunStartReservationError,
             RunStartSchedulingError,
             RunStartValidationError,
+            SubagentConcurrencyLimitError,
         ) as exc:
             raise run_start_api_error(exc) from exc

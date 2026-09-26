@@ -32,7 +32,7 @@ from backend.core.model.model_manager import ModelManager
 from backend.core.memory import MemoryStore
 from backend.core.tools.memory import MemoryTool
 from backend.core.model.model_metadata import initialize_model_metadata
-from backend.core.config.config import Config, cfg
+from backend.core.config.config import Config, cfg, DEFAULT_SUBAGENT_CONCURRENCY_LIMIT
 from backend.core.agents import AgentMailbox, AgentRuntime, SubagentExecutor
 from backend.core.runs import ProducerRegistry, RunJournal, RunManager, RunStartCoordinator
 from backend.core.plans import PlanLedger
@@ -308,6 +308,10 @@ async def _initialize_server() -> None:
     await tool_manager.init()
     approval_manager = ApprovalManager()
     run_manager = RunManager(repository=run_repository)
+    run_manager.subagent_concurrency_limits = {
+        provider_id: provider.get('max_concurrent_subagents', DEFAULT_SUBAGENT_CONCURRENCY_LIMIT)
+        for provider_id, provider in config_manager.get_all_providers().items()
+    }
     app.state.run_manager = run_manager
     producer_registry = ProducerRegistry.for_run_manager(run_manager)
     app.state.producer_registry = producer_registry
@@ -366,6 +370,7 @@ async def _initialize_server() -> None:
         workflow_manager=workflow_manager,
         capability_registry=capability_registry,
         task_service=task_service,
+        task_notification_service=task_notification_service,
     )
     workflow_manager.agent_runtime = agent_runtime
     register_agent_management_tools(

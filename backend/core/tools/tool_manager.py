@@ -364,7 +364,11 @@ class ToolManager:
                 result = await self._connection_manager.call_tool(name, arguments)
                 return result
 
-            tool = self._tool_for_execution(name, workspace)
+            tool = self._tool_for_execution(
+                name,
+                workspace,
+                unrestricted=bool(runtime_context and runtime_context.get("permission_mode") == "full_allow"),
+            )
             if not tool:
                 logger.error(f"Tool not found: {name}")
                 return json.dumps({"error": f"Tool '{name}' not found"}, ensure_ascii=False)
@@ -403,14 +407,20 @@ class ToolManager:
             logger.error(f"Tool {name} execution failed: {error['type']}: {error['message']}")
             return json.dumps({"error": error}, ensure_ascii=False)
 
-    def _tool_for_execution(self, name: str, workspace: Optional[Dict[str, Any]]) -> Optional[BaseTool]:
+    def _tool_for_execution(
+        self,
+        name: str,
+        workspace: Optional[Dict[str, Any]],
+        *,
+        unrestricted: bool = False,
+    ) -> Optional[BaseTool]:
         if workspace and name in BUILTIN_CODE_TOOL_CLASSES:
             source_config = (
                 self._command_tools_config
                 if name in {"shell", "wait_command"}
                 else self._code_tools_config
             )
-            config = CodeToolConfig.for_workspace(source_config, workspace)
+            config = CodeToolConfig.for_workspace(source_config, workspace, unrestricted=unrestricted)
             if name == "read":
                 return ReadFileTool(config)
             return BUILTIN_CODE_TOOL_CLASSES[name](config)

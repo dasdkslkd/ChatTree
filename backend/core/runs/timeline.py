@@ -177,6 +177,8 @@ class RunTimelineReducer:
             elif entry.get("type") == "compact":
                 if entry.get("summary_message_id"):
                     entries.append(dict(entry))
+            elif entry.get("type") == "user_message":
+                entries.append(dict(entry))
             else:
                 block = dict(entry.get("block") or {})
                 if entry is self.entries[-1] and self._active_block_type is not None:
@@ -285,6 +287,15 @@ class RunTimelineReducer:
                 "created_at": payload["created_at"],
                 "metadata": {"run_id": self.run_id, **deepcopy(payload["data"])},
             }
+            return
+        if payload["role"] == "user" and self.run_kind == "subagent":
+            self._seal_text()
+            self.entries.append({
+                "type": "user_message",
+                "message_id": str(payload["message_id"]),
+                "content": self._text(payload["content"]),
+                "created_at": payload["created_at"],
+            })
             return
         if payload["role"] != "assistant" or self.prune_summary is not None:
             return

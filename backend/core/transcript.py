@@ -133,6 +133,8 @@ class TranscriptAssembler:
         self,
         run: dict[str, Any],
         events: list[dict[str, Any]],
+        *,
+        initial_records: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         run_id = str(run.get("run_id") or run.get("id") or "")
         reducer = RunTimelineReducer(
@@ -143,6 +145,8 @@ class TranscriptAssembler:
             assistant_message_id=f"run-answer:{run_id}",
             blobs=self.blobs,
         )
+        for record in initial_records or []:
+            reducer.apply(record)
         for event in events:
             reducer.apply(event)
         return self._run_snapshot_from_reducer(run, reducer, revision=len(events))
@@ -175,8 +179,10 @@ class TranscriptAssembler:
         self,
         run: dict[str, Any],
         revision_floor: int = 0,
+        *,
+        initial_records: list[dict[str, Any]] | None = None,
     ) -> "RunTranscriptPatchSession":
-        return RunTranscriptPatchSession(self, run, revision_floor)
+        return RunTranscriptPatchSession(self, run, revision_floor, initial_records=initial_records)
 
     def _run_items(
         self,
@@ -228,6 +234,17 @@ class TranscriptAssembler:
         result_by_call_id.update(state["result_overrides_by_call_id"])
         node_id = str(run.get("anchor_node_id") or run.get("target_node_id") or f"run:{run_id}")
         run_view = {**run, "target_node_id": node_id}
+        messages = [
+            {
+                "id": entry["message_id"],
+                "role": "user",
+                "node_id": node_id,
+                "content": entry["content"],
+                "created_at": entry["created_at"],
+            }
+            for entry in state["entries"]
+            if entry.get("type") == "user_message"
+        ]
         return self._node_items(
             conversation_id=conversation_id,
             node={
@@ -240,7 +257,7 @@ class TranscriptAssembler:
                 "created_at": run.get("created_at"),
                 "updated_at": run.get("finished_at"),
             },
-            messages=[],
+            messages=messages,
             tool_calls=calls,
             result_by_call_id=result_by_call_id,
             plans_by_question={},
@@ -1497,6 +1514,8 @@ class RunTranscriptPatchSession:
         assembler: TranscriptAssembler,
         run: dict[str, Any],
         revision_floor: int = 0,
+        *,
+        initial_records: list[dict[str, Any]] | None = None,
     ) -> None:
         self.assembler = assembler
         self.run = dict(run)
@@ -1510,6 +1529,8 @@ class RunTranscriptPatchSession:
             assistant_message_id=f"run-answer:{run_id}",
             blobs=assembler.blobs,
         )
+        for record in initial_records or []:
+            self.reducer.apply(record)
         self.stored_calls, self.stored_results = assembler._load_run_tool_data(run)
         self.items: list[dict[str, Any]] = []
         self._text_target: tuple[str, str] | None = None

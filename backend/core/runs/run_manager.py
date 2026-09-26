@@ -10,6 +10,7 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterable, Optional
 
 from backend.core.persistence.blob_store import BlobStore
 from backend.core.perf import get_profiler
+from backend.core.config.types import DEFAULT_SUBAGENT_CONCURRENCY_LIMIT
 
 from .events import (
     RECORD_TYPES,
@@ -44,6 +45,13 @@ class RunManagerClosingError(RuntimeError):
     pass
 
 
+class SubagentConcurrencyLimitError(RuntimeError):
+    def __init__(self, provider_id: str, limit: int) -> None:
+        super().__init__(f"供应商 {provider_id} 的子代理并发已达上限（{limit}）")
+        self.provider_id = provider_id
+        self.limit = limit
+
+
 class RunManager:
     """活动运行、实时订阅和 V3 权威日志的唯一协调者。"""
 
@@ -67,6 +75,7 @@ class RunManager:
         self._metadata_overlays: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
         self._closing = False
+        self.subagent_concurrency_limits: dict[str, int] = {}
         self._hydrate_active_runs()
 
     def add_finish_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
@@ -185,7 +194,7 @@ class RunManager:
             created_by_run_id=created_by_run_id,
         ):
             async with self._lock:
-                self._ensure_creation_admitted_locked()
+                self._ensure_creation_admitted_locked(run_kind, metadata)
                 self._assert_target_available_locked(target_node_id)
                 run_id = f"run_{uuid.uuid4().hex}"
                 created_at = time()
@@ -1009,9 +1018,24 @@ class RunManager:
             )
         self._writers_by_node[target_node_id] = run_id
 
-    def _ensure_creation_admitted_locked(self) -> None:
+    def _ensure_creation_admitted_locked(
+        self, kind: RunKind, metadata: dict[str, Any] | None
+    ) -> None:
         if self._closing:
             raise RunManagerClosingError("run manager is closing")
+        if kind in {RunKind.SUBAGENT, RunKind.WORKFLOW_STEP}:
+            provider_id = str((metadata or {})["provider_id"])
+            limit = self.subagent_concurrency_limits.get(
+                provider_id, DEFAULT_SUBAGENT_CONCURRENCY_LIMIT
+            )
+            active = sum(
+                run.kind in {RunKind.SUBAGENT, RunKind.WORKFLOW_STEP}
+                and run.status not in FINISHED_RUN_STATUSES
+                and run.metadata["provider_id"] == provider_id
+                for run in self._runs.values()
+            )
+            if active >= limit:
+                raise SubagentConcurrencyLimitError(provider_id, limit)
 
     def _release_terminal_cache_locked(self, run_id: str) -> None:
         record = self._runs.get(run_id)

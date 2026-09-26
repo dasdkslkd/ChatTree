@@ -16,6 +16,7 @@ from backend.core.runs import (
     RunStartSchedulingError,
     RunStartSpec,
     RunStatus,
+    SubagentConcurrencyLimitError,
     canonical_run_record,
 )
 from backend.core.runs.events import canonical_run_opened
@@ -48,6 +49,49 @@ def _runtime() -> tuple[RunManager, ProducerRegistry, RunStartCoordinator]:
     manager = RunManager(repository=MemoryRunRepository())
     registry = ProducerRegistry(manager)
     return manager, registry, RunStartCoordinator(manager, registry)
+
+
+def test_provider_subagent_limit_is_atomic_and_released_on_finish():
+    async def case():
+        manager = RunManager(repository=MemoryRunRepository())
+        manager.subagent_concurrency_limits = {"provider": 1, "other": 1}
+
+        async def start(kind: RunKind, provider_id: str):
+            return await manager.create_run(
+                conversation_id="conv-1",
+                kind=kind,
+                summary="worker",
+                metadata={
+                    "agent_name": "worker",
+                    "provider_id": provider_id,
+                    "model_id": "model",
+                    "permission_mode": "default",
+                    "task_context_mode": "detached",
+                },
+            )
+
+        attempts = await asyncio.gather(
+            start(RunKind.SUBAGENT, "provider"),
+            start(RunKind.WORKFLOW_STEP, "provider"),
+            return_exceptions=True,
+        )
+        assert any(not isinstance(item, BaseException) for item in attempts), attempts
+        accepted = next(item for item in attempts if not isinstance(item, BaseException))
+        rejected = next(item for item in attempts if isinstance(item, BaseException))
+        assert isinstance(rejected, SubagentConcurrencyLimitError)
+        assert (rejected.provider_id, rejected.limit) == ("provider", 1)
+        assert len(manager.list_active()) == 1
+
+        other = await start(RunKind.SUBAGENT, "other")
+        assert len(manager.list_active()) == 2
+        await manager.finish_run(accepted.run_id, RunStatus.FAILED, "test")
+        resumed = await start(RunKind.SUBAGENT, "provider")
+        assert resumed.run_id != accepted.run_id
+        await manager.finish_run(other.run_id, RunStatus.FAILED, "test")
+        await manager.finish_run(resumed.run_id, RunStatus.FAILED, "test")
+        await manager.close()
+
+    asyncio.run(case())
 
 
 async def _close(

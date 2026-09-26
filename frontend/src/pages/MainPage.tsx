@@ -798,7 +798,15 @@ export default function ChatPage() {
       return;
     }
     try {
-      setTaskNotifications((await taskNotificationsApi.list(conversationId)).notifications);
+      const notifications = (await taskNotificationsApi.list(conversationId)).notifications;
+      const knownRunIds = new Set(streamManager.getConversationStates(conversationId).map((run) => run.runId));
+      const sourceRunIds = [...new Set(notifications
+        .filter((item) => item.status !== 'delivery_cancelled' && item.source_run_kind !== 'command')
+        .map((item) => String(item.source_run_id)))]
+        .filter((runId) => !knownRunIds.has(runId));
+      const runs = await Promise.all(sourceRunIds.map((runId) => runsApi.get(runId)));
+      runs.forEach((run) => streamManager.trackRun(run));
+      setTaskNotifications(notifications);
     } catch (error) {
       console.error('刷新 task notification 失败:', error);
     }
@@ -829,14 +837,17 @@ export default function ChatPage() {
       toast.error(getApiErrorMessage(error, '删除通知失败'));
     }
   }, [currentConversation?.id, refreshTaskNotifications, refreshVisibleTranscriptSnapshot]);
-  const visibleTaskNotifications = useMemo(
-    () => taskNotifications.filter((item) => {
-      const status = typeof item.status === 'string' ? item.status : '';
-      return item.source_run_kind !== 'command'
-        && (status === 'unbound' || status === 'bound' || status === 'delivering');
-    }),
-    [taskNotifications],
-  );
+  const taskNotificationsByRunId = useMemo(() => {
+    const byRunId = new Map<string, TaskNotificationRecord[]>();
+    for (const notification of taskNotifications) {
+      if (notification.status === 'delivery_cancelled' || notification.source_run_kind === 'command') continue;
+      const runId = String(notification.source_run_id);
+      const entries = byRunId.get(runId) ?? [];
+      entries.push(notification);
+      byRunId.set(runId, entries);
+    }
+    return byRunId;
+  }, [taskNotifications]);
   const currentBranchNodeIds = useMemo(() => {
     return getBranchNodeIds(treeData?.nodes ?? [], selectedBranchTipId);
   }, [treeData, selectedBranchTipId]);
@@ -887,14 +898,15 @@ export default function ChatPage() {
   }, [currentConversation, defaultToolPermissionMode, updateToolPermissionDraft]);
 
   const sideRunDrafts = useMemo(() => sidePanelRunStates
-    .filter((run) => shouldRenderRunDraft(run))
+    .filter((run) => shouldRenderRunDraft(run) || taskNotificationsByRunId.has(run.runId))
     .map((run) => {
-      if (!isDetachedRunView(run, selectedBranchTipId, currentBranchNodeIds)) return null;
+      if (!isDetachedRunView(run, selectedBranchTipId, currentBranchNodeIds)
+        && !taskNotificationsByRunId.has(run.runId)) return null;
       return buildSidePanelDraft(run);
     })
     .filter((draft): draft is SideRunDraft => Boolean(draft))
     .filter((draft) => draft.showPendingBubble || draft.showStreamBlock),
-    [currentBranchNodeIds, selectedBranchTipId, sidePanelRunStates],
+    [currentBranchNodeIds, selectedBranchTipId, sidePanelRunStates, taskNotificationsByRunId],
   );
 
   const sideRunGroups = useMemo(
@@ -902,8 +914,8 @@ export default function ChatPage() {
     [sideRunDrafts],
   );
   const sideRunTopLevelCount = useMemo(
-    () => sideRunGroups.reduce((total, group) => total + group.runs.length, 0) + visibleTaskNotifications.length,
-    [sideRunGroups, visibleTaskNotifications.length],
+    () => sideRunGroups.reduce((total, group) => total + group.runs.length, 0),
+    [sideRunGroups],
   );
   const selectedSideRunItem = useMemo((): SideRunGroupItem<SideRunDraft> | null => {
     if (!selectedSideRunId) return null;
@@ -1951,6 +1963,7 @@ export default function ChatPage() {
             currentConversationId,
             currentConversationRuns,
           );
+          void refreshTaskNotifications(currentConversationId);
         }
         if (cancelled) return;
         for (const item of activeStreams) {
@@ -2026,7 +2039,7 @@ export default function ChatPage() {
       unsubscribeStreamState();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, []);
+  }, [refreshTaskNotifications]);
 
   const handleSelectConversation = async (id: string) => {
     if (id === currentConversation?.id && editTargetNodeId) return;
@@ -2444,72 +2457,58 @@ export default function ChatPage() {
     );
   };
 
-  const renderTaskNotificationList = () => (
-    <section className="flex flex-col gap-2">
-      <div className="px-1 text-xs font-semibold" style={{ color: 'var(--fg-tertiary)' }}>
-        通知
+  const getNotificationLabel = (notification: TaskNotificationRecord) => {
+    const status = String(notification.status);
+    const consumption = status === 'delivered' ? '已消费'
+      : status === 'delivering' ? '消费中'
+        : status === 'delivery_failed' ? '消费失败' : '未消费';
+    return `通知 · ${notification.delivery_node_id ? '已绑定' : '未绑定'} · ${consumption}`;
+  };
+
+  const renderRunNotifications = (runId: string) => (taskNotificationsByRunId.get(runId) ?? []).map((notification) => {
+    const status = String(notification.status);
+    const consumed = status === 'delivered';
+    return (
+      <div key={String(notification.id)} className="flex items-center gap-2 border-t px-3 py-2 text-xs" style={{ borderColor: 'var(--border)', color: 'var(--fg-tertiary)' }}>
+        <Bell className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--icon-accent)' }} />
+        <span className="min-w-0 flex-1 truncate">
+          {getNotificationLabel(notification)}
+        </span>
+        {!notification.delivery_node_id && (status === 'unbound' || consumed) && (
+          <TextTooltip content="绑定到所选节点">
+            <button
+              type="button"
+              className="rounded border-0 bg-transparent p-1"
+              onClick={(event) => {
+                event.stopPropagation();
+                void handleBindTaskNotification(String(notification.id));
+              }}
+              style={{ color: 'var(--fg-tertiary)' }}
+              aria-label="绑定通知"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+            </button>
+          </TextTooltip>
+        )}
+        {(status === 'unbound' || status === 'bound' || status === 'delivering') && (
+          <TextTooltip content="取消通知">
+            <button
+              type="button"
+              className="rounded border-0 bg-transparent p-1"
+              onClick={(event) => {
+                event.stopPropagation();
+                void handleDeleteTaskNotification(String(notification.id));
+              }}
+              style={{ color: 'var(--fg-tertiary)' }}
+              aria-label="取消通知"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </TextTooltip>
+        )}
       </div>
-      {visibleTaskNotifications.map((notification) => {
-        const status = typeof notification.status === 'string' ? notification.status : '';
-        const summary = typeof notification.summary === 'string' && notification.summary
-          ? notification.summary
-          : `${typeof notification.source_run_kind === 'string' ? notification.source_run_kind : ''} ${status}`.trim();
-        return (
-          <div
-            key={String(notification.id)}
-            className="rounded-lg border px-3 py-2"
-            style={{ borderColor: 'var(--border)', background: 'var(--bg-button-secondary)' }}
-          >
-            <div className="flex min-w-0 items-start gap-2">
-              <Bell className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: 'var(--icon-accent)' }} />
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-semibold" style={{ color: 'var(--fg-secondary)' }}>
-                  {summary}
-                </div>
-                <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
-                  <span className="truncate">
-                    {typeof notification.source_run_kind === 'string' ? notification.source_run_kind : ''} · {status}
-                  </span>
-                </div>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                {status === 'unbound' && (
-                  <TextTooltip content="绑定到所选节点">
-                    <button
-                      type="button"
-                      className="rounded border-0 bg-transparent p-1"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void handleBindTaskNotification(String(notification.id));
-                      }}
-                      style={{ color: 'var(--fg-tertiary)' }}
-                      aria-label="绑定通知"
-                    >
-                      <MessageSquare className="h-3.5 w-3.5" />
-                    </button>
-                  </TextTooltip>
-                )}
-                <TextTooltip content="删除通知">
-                  <button
-                    type="button"
-                    className="rounded border-0 bg-transparent p-1"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void handleDeleteTaskNotification(String(notification.id));
-                    }}
-                    style={{ color: 'var(--fg-tertiary)' }}
-                    aria-label="删除通知"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </TextTooltip>
-              </div>
-            </div>
-          </div>
-        );
-      })}
-    </section>
-  );
+    );
+  });
 
   const renderSideRunActions = (draft: SideRunDraft) => (
     <>
@@ -2530,7 +2529,9 @@ export default function ChatPage() {
           </Button>
         </TextTooltip>
       )}
-      {(draft.run.kind !== 'command' || ['completed', 'error', 'stopped'].includes(draft.run.status)) && (
+      {(draft.run.kind !== 'command' || ['completed', 'error', 'stopped'].includes(draft.run.status))
+        && !(taskNotificationsByRunId.get(draft.run.runId) ?? []).some((notification) =>
+          notification.status === 'unbound' || notification.status === 'bound' || notification.status === 'delivering') && (
         <TextTooltip content="关闭">
           <Button
             type="button"
@@ -2742,7 +2743,7 @@ export default function ChatPage() {
 
   const renderSideRunBody = (draft: SideRunDraft) => (
     <div className="flex flex-col gap-2">
-      {draft.showPendingBubble && (
+      {draft.showPendingBubble && draft.run.kind !== 'subagent' && (
         <div
           className="max-w-full rounded-lg px-3 py-2 text-sm prose prose-sm prose-invert max-w-none [&_p]:m-0"
           style={{
@@ -2837,6 +2838,11 @@ export default function ChatPage() {
                   onClick={() => setSelectedSideRunId(step.run.runId)}
                 >
                   <span className="min-w-0 flex-1 truncate text-sm">{getSideRunTitle(step.run)}</span>
+                  {(taskNotificationsByRunId.get(step.run.runId) ?? []).map((notification) => (
+                    <span key={String(notification.id)} className="truncate text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+                      {getNotificationLabel(notification)}
+                    </span>
+                  ))}
                   <span className="text-xs" style={{ color: getSideRunStatusColor(step.run) }}>{getSideRunStatusText(step.run)}</span>
                 </button>
               ))}
@@ -3405,6 +3411,7 @@ export default function ChatPage() {
                       {renderSideRunActions(selectedSideRunItem.draft)}
                     </div>
                   </div>
+                  {renderRunNotifications(selectedSideRunItem.run.runId)}
                   <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 pb-4 custom-scrollbar">
                     {selectedSideRunItem.run.kind === 'workflow' && renderWorkflowOverview(selectedSideRunItem)}
                     {selectedSideRunItem.run.kind !== 'workflow' && renderSideRunBody(selectedSideRunItem.draft)}
@@ -3417,7 +3424,6 @@ export default function ChatPage() {
                       暂无运行任务。
                     </div>
                   )}
-                  {visibleTaskNotifications.length > 0 && renderTaskNotificationList()}
                   {sideRunGroups.map((group) => (
                     <section key={group.kind} className="flex flex-col gap-2">
                       <div className="px-1 text-xs font-semibold" style={{ color: 'var(--fg-tertiary)' }}>
@@ -3459,6 +3465,7 @@ export default function ChatPage() {
                               {item.steps.length} 个子步骤
                             </div>
                           )}
+                          {renderRunNotifications(item.run.runId)}
                         </div>
                       ))}
                     </section>

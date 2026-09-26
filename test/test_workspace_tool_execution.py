@@ -106,6 +106,28 @@ def test_workspace_contexts_do_not_share_code_tool_cwd_state(tmp_path):
     assert second_payload["content"] == "1\tsecond"
 
 
+def test_full_allow_builtin_edit_can_write_outside_workspace(tmp_path):
+    global_root = tmp_path / "global"
+    project = tmp_path / "project"
+    global_root.mkdir()
+    project.mkdir()
+    manager = make_manager(global_root)
+    orchestrator = make_orchestrator(manager, global_root)
+    workspace = normalize_workspace({"cwd": str(project), "protected_paths": [".git"]})
+    outside = tmp_path / "ordinary.txt"
+
+    result = run(orchestrator.execute_tool_call(
+        tool_call("edit", {"operation": "create", "path": str(outside), "content": "done"}),
+        conversation_id="conv-1",
+        node_id="node-1",
+        workspace=workspace,
+        permission_mode="full_allow",
+    ))
+
+    assert outside.read_text(encoding="utf-8") == "done"
+    assert json.loads(result["content"])["bytes_written"] == 4
+
+
 def test_runtime_context_copies_share_observations_but_runs_do_not(tmp_path):
     global_root = tmp_path / "global"
     project = tmp_path / "project"

@@ -981,7 +981,7 @@ class ChatManager:
                 meta = {}
             context_window = self._effective_context_window(meta.get("context_length"))
 
-        if not append_to_existing_node:
+        if not append_to_existing_node and slash_result.kind != SlashDispatchKind.SIDE_QUESTION:
             with profiler.span(
                 "chat.auto_compact_check",
                 conversation_id=conversation_id,
@@ -1285,20 +1285,8 @@ class ChatManager:
         eff_thinking = preload["eff_thinking"]
 
         if slash_result.kind == SlashDispatchKind.SIDE_QUESTION:
-            side_node_id = reserved_node_id
-            if side_node_id is None:
-                side_node_id = await self.create_visible_user_anchor_node(
-                    conversation_id=conversation_id,
-                    content=model_content,
-                    parent_node_id=requested_parent_node_id,
-                    model_id=target_model,
-                )
-            side_run_context = self.get_conversation(conversation_id)
-            if side_run_context is None:
-                raise ValueError("对话不存在")
-            side_run_context.switch_to_node(side_node_id)
             async for chunk in self._send_side_question_stream(
-                conversation=side_run_context,
+                conversation=preview,
                 content=model_content,
                 provider=provider,
                 target_model=target_model,
@@ -1306,7 +1294,7 @@ class ChatManager:
                 eff_effort=eff_effort,
                 eff_thinking=eff_thinking,
                 run_id=run_id,
-                node_id=side_node_id,
+                node_id=requested_parent_node_id,
             ):
                 yield chunk
             return

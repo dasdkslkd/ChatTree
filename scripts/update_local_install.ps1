@@ -58,23 +58,42 @@ foreach ($cachePath in @(
 
 # 2. 构建前端、launcher 与 app.asar（launcher 内已包含整个后端；app.asar 内是 Electron 主进程/壳层）
 if (-not $SkipBuild) {
-    Push-Location $RepoRoot
+    $systemProxy = [System.Net.WebRequest]::GetSystemWebProxy()
+    $httpTarget = [uri]'http://github.com/'
+    $httpsTarget = [uri]'https://github.com/'
+    $httpProxy = if ($systemProxy.IsBypassed($httpTarget)) { $null } else { $systemProxy.GetProxy($httpTarget).AbsoluteUri }
+    $httpsProxy = if ($systemProxy.IsBypassed($httpsTarget)) { $null } else { $systemProxy.GetProxy($httpsTarget).AbsoluteUri }
+    $previousProxy = @{}
+    foreach ($name in @('HTTP_PROXY', 'HTTPS_PROXY', 'ELECTRON_GET_USE_PROXY')) {
+        $previousProxy[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    [Environment]::SetEnvironmentVariable('HTTP_PROXY', $httpProxy, 'Process')
+    [Environment]::SetEnvironmentVariable('HTTPS_PROXY', $httpsProxy, 'Process')
+    [Environment]::SetEnvironmentVariable('ELECTRON_GET_USE_PROXY', $(if ($httpsProxy) { '1' } else { $null }), 'Process')
     try {
-        npm --prefix frontend run build
-        if ($LASTEXITCODE -ne 0) { throw 'frontend 构建失败' }
-        python scripts\build_launcher_binary.py --clean
-        if ($LASTEXITCODE -ne 0) { throw 'launcher 构建失败' }
+        Push-Location $RepoRoot
+        try {
+            npm --prefix frontend run build
+            if ($LASTEXITCODE -ne 0) { throw 'frontend 构建失败' }
+            python scripts\build_launcher_binary.py --clean
+            if ($LASTEXITCODE -ne 0) { throw 'launcher 构建失败' }
+        }
+        finally {
+            Pop-Location
+        }
+        Push-Location (Join-Path $RepoRoot 'frontend')
+        try {
+            npx electron-builder --dir
+            if ($LASTEXITCODE -ne 0) { throw 'app.asar 构建失败' }
+        }
+        finally {
+            Pop-Location
+        }
     }
     finally {
-        Pop-Location
-    }
-    Push-Location (Join-Path $RepoRoot 'frontend')
-    try {
-        npx electron-builder --dir
-        if ($LASTEXITCODE -ne 0) { throw 'app.asar 构建失败' }
-    }
-    finally {
-        Pop-Location
+        foreach ($name in $previousProxy.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $previousProxy[$name], 'Process')
+        }
     }
 }
 

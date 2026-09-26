@@ -14,6 +14,7 @@ from backend.core.runs import (
     RunReferenceNotFoundError,
     RunRequestFingerprintError,
     RunStartResult,
+    SubagentConcurrencyLimitError,
 )
 from backend.core.runs.start_service import (
     RunStartReservationError,
@@ -99,6 +100,14 @@ def run_start_response(result: RunStartResult) -> JSONResponse:
 
 
 def run_start_api_error(exc: Exception) -> ApiError:
+    if isinstance(exc, SubagentConcurrencyLimitError):
+        return ApiError(
+            409,
+            "subagent_concurrency_limit",
+            str(exc),
+            False,
+            {"provider_id": exc.provider_id, "limit": exc.limit},
+        )
     if isinstance(exc, RunIdempotencyConflictError):
         return ApiError(
             409,

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List
 from backend.core.home import resolve_chattree_home
 from backend.core.projects import normalize_projects_config
-from .types import ModelProviderConfig
+from .types import ModelProviderConfig, DEFAULT_SUBAGENT_CONCURRENCY_LIMIT
 
 
 DEFAULT_MODEL_TRANSPORT = {
@@ -62,6 +62,7 @@ _DEFAULT_PROVIDER_TEMPLATE: ModelProviderConfig = {
     'project': '',
     'hidden_models': [],
     'enabled': False,
+    'max_concurrent_subagents': DEFAULT_SUBAGENT_CONCURRENCY_LIMIT,
 }
 
 class Config:

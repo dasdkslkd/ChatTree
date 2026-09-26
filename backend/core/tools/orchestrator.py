@@ -16,7 +16,7 @@ from backend.core.runs.events import canonical_run_event
 from backend.core.shell_profile import ShellProfileResolver
 from backend.core.tools.security.approval import ApprovalManager, ApprovalRequest
 from backend.core.tools.security.command_policy import CommandPolicy
-from backend.core.tools.security.logical_sandbox import LogicalSandbox, SandboxViolation
+from backend.core.tools.security.logical_sandbox import LogicalSandbox, SandboxViolation, is_system_sensitive_path
 from backend.core.tools.security.permissions import (
     PermissionContext,
     PermissionDecision,
@@ -55,6 +55,17 @@ PATH_ARGUMENT_KEYS = {
     "paths",
     "files",
     "cwd",
+}
+
+DIRECT_PATH_ARGUMENT_KEYS = PATH_ARGUMENT_KEYS | {
+    "directory",
+    "dir",
+    "folder",
+    "root",
+    "target_path",
+    "source_path",
+    "destination_path",
+    "working_directory",
 }
 
 BUILTIN_CODE_WRITE_TOOLS = {
@@ -127,7 +138,8 @@ class ToolOrchestrator:
             agent_name=_run_context_value(run_context, "agent_name"),
             task_summary=_run_context_value(run_context, "task_summary"),
         )
-        command_decision = _command_policy_decision(name, arguments)
+        full_allow = normalize_permission_mode(permission_mode) == "full_allow"
+        command_decision = None if full_allow else _command_policy_decision(name, arguments)
         if command_decision and command_decision.behavior == "deny":
             return _tool_message(
                 name=name,
@@ -140,6 +152,11 @@ class ToolOrchestrator:
             )
 
         decision = self.permission_engine.evaluate(context)
+        if full_allow and any(
+            is_system_sensitive_path(target)
+            for target in _direct_operation_targets(name, arguments, workspace)
+        ):
+            decision = PermissionDecision("ask", "Direct operation on a system-sensitive directory requires approval")
         if decision.behavior == "deny":
             return _tool_message(
                 name=name,
@@ -280,12 +297,13 @@ class ToolOrchestrator:
         ):
             sandbox = self._sandbox_for_workspace(workspace)
             try:
-                for target in _filesystem_write_targets(
-                    name,
-                    arguments,
-                    include_builtin_relative=workspace is not None,
-                ):
-                    sandbox.check_filesystem_write(_resolve_workspace_target(target, workspace))
+                if not full_allow:
+                    for target in _filesystem_write_targets(
+                        name,
+                        arguments,
+                        include_builtin_relative=workspace is not None,
+                    ):
+                        sandbox.check_filesystem_write(_resolve_workspace_target(target, workspace))
             except SandboxViolation as exc:
                 return _tool_message(
                     name=name,
@@ -408,6 +426,59 @@ def _filesystem_write_targets(
             if skip_relative_paths and _is_relative_path_value(path_value):
                 continue
             targets.append(path_value)
+    return targets
+
+
+def _direct_operation_targets(
+    tool_name: str,
+    arguments: Dict[str, Any],
+    workspace: Optional[Dict[str, Any]],
+) -> list[Path]:
+    base = Path(_resolve_workspace_target(arguments.get("cwd") or ".", workspace)).resolve()
+    targets = [base] if "cwd" in arguments else []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key.lower() == "cwd":
+                    continue
+                if key.lower() in DIRECT_PATH_ARGUMENT_KEYS:
+                    for path_value in _path_values(item):
+                        if isinstance(path_value, str):
+                            targets.append((base / path_value).resolve())
+                        else:
+                            collect(path_value)
+                else:
+                    collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, str) and (
+            Path(value).is_absolute() or value.startswith(("./", "../", ".\\", "..\\"))
+        ):
+            targets.append((base / value).resolve())
+
+    collect(arguments)
+    if tool_name in {"patch", "edit"} and arguments.get("patch"):
+        for line in str(arguments["patch"]).splitlines():
+            if line.startswith(("--- ", "+++ ")):
+                path = line[4:].strip()
+                if path.startswith(("a/", "b/")):
+                    path = path[2:]
+                targets.append((base / path).resolve())
+
+    command = _command_from_arguments(arguments)
+    if command:
+        for quoted in re.findall(r"(['\"])(.*?)\1", command):
+            path = quoted[1]
+            if path and not path.startswith("-") and "://" not in path:
+                targets.append((base / path).resolve())
+        for token in re.split(r"[\s;&|<>]+", command):
+            path = token.strip("\"'(),")
+            if "=" in path:
+                path = path.split("=", 1)[1]
+            if path and not path.startswith("-") and "://" not in path:
+                targets.append((base / path).resolve())
     return targets
 
 

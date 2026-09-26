@@ -146,17 +146,34 @@ class TaskNotificationService:
             updated = conn.execute(
                 """
                 UPDATE task_notifications
-                SET status = 'bound',
+                SET status = CASE WHEN status = 'unbound' THEN 'bound' ELSE status END,
                     delivery_node_id = ?,
                     updated_at = ?
                 WHERE conversation_id = ? AND id = ?
-                  AND status = 'unbound'
+                  AND status IN ('unbound', 'delivered')
+                  AND delivery_node_id IS NULL
                 """,
                 (delivery_node_id, now, conversation_id, notification_id),
             )
             if updated.rowcount == 0:
                 self._raise_missing_or_invalid_transition(conn, conversation_id, notification_id, "bind")
         return self.get(conversation_id, notification_id)
+
+    def consume(self, conversation_id: str, source_run_id: str, delivery_run_id: str) -> None:
+        now = int(time())
+        with self.persistence.connect() as conn:
+            self._require_run(conn, conversation_id, delivery_run_id)
+            conn.execute(
+                """
+                UPDATE task_notifications
+                SET status = 'delivered',
+                    delivery_run_id = ?,
+                    updated_at = ?
+                WHERE conversation_id = ? AND source_run_id = ?
+                  AND status IN ('unbound', 'bound')
+                """,
+                (delivery_run_id, now, conversation_id, source_run_id),
+            )
 
     def delete(self, conversation_id: str, notification_id: str) -> dict[str, Any]:
         now = int(time())
@@ -173,58 +190,6 @@ class TaskNotificationService:
             )
             if updated.rowcount == 0:
                 self._raise_missing_or_invalid_transition(conn, conversation_id, notification_id, "delete")
-        return self.get(conversation_id, notification_id)
-
-    def start_delivery(
-        self,
-        conversation_id: str,
-        notification_id: str,
-        delivery_run_id: str,
-    ) -> dict[str, Any]:
-        now = int(time())
-        with self.persistence.connect() as conn:
-            self._require_run(conn, conversation_id, delivery_run_id)
-            updated = conn.execute(
-                """
-                UPDATE task_notifications
-                SET status = 'delivering',
-                    delivery_run_id = ?,
-                    updated_at = ?
-                WHERE conversation_id = ? AND id = ?
-                  AND status = 'bound'
-                """,
-                (delivery_run_id, now, conversation_id, notification_id),
-            )
-            if updated.rowcount == 0:
-                self._raise_missing_or_invalid_transition(conn, conversation_id, notification_id, "start_delivery")
-        return self.get(conversation_id, notification_id)
-
-    def mark_delivered(self, conversation_id: str, notification_id: str) -> dict[str, Any]:
-        return self._finish_delivery(conversation_id, notification_id, "delivered")
-
-    def mark_delivery_failed(self, conversation_id: str, notification_id: str) -> dict[str, Any]:
-        return self._finish_delivery(conversation_id, notification_id, "delivery_failed")
-
-    def _finish_delivery(
-        self,
-        conversation_id: str,
-        notification_id: str,
-        status: str,
-    ) -> dict[str, Any]:
-        now = int(time())
-        with self.persistence.connect() as conn:
-            updated = conn.execute(
-                """
-                UPDATE task_notifications
-                SET status = ?,
-                    updated_at = ?
-                WHERE conversation_id = ? AND id = ?
-                  AND status = 'delivering'
-                """,
-                (status, now, conversation_id, notification_id),
-            )
-            if updated.rowcount == 0:
-                self._raise_missing_or_invalid_transition(conn, conversation_id, notification_id, status)
         return self.get(conversation_id, notification_id)
 
     def _validate_source_run(self, conversation_id: str, source_run_id: str) -> None:
