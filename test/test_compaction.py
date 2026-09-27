@@ -9,7 +9,7 @@ sys.path.insert(0, ".")
 
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.chat.canonical_reader import messages_by_node
-from backend.core.chat.compact import get_auto_compact_threshold, microcompact_messages
+from backend.core.chat.compact import COMPACT_MAX_OUTPUT_TOKENS, COMPACT_SUMMARY_MAX_TOKENS, get_auto_compact_threshold, microcompact_messages
 from backend.core.chat.conversation import Conversation
 from backend.core.chat.node import NodeManager
 from backend.core.config.config import cfg
@@ -38,7 +38,7 @@ class CompactProvider:
     ):
         call = {"model": model, "messages": messages, **kwargs}
         self.stream_calls.append(call)
-        compact = kwargs.get("max_tokens") == 20000
+        compact = kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS
         if compact:
             self.calls.append(call)
         text = "<summary>Current task: continue the current task.</summary>" if compact else "streamed answer"
@@ -51,6 +51,12 @@ class CompactProvider:
             error=None,
             tokens_used=0,
         )
+        if compact:
+            yield StreamChunk(
+                status=StreamStatus.CONTENT,
+                event_type="reasoning_delta",
+                text="临时推理",
+            )
         yield StreamChunk(
             status=StreamStatus.CONTENT,
             content=None,
@@ -237,14 +243,19 @@ def test_manual_compact_saves_boundary_summary_and_moves_current_node():
         assert summary["boundary_message_id"] == boundary["id"]
         assert "continue the current task" in summary["content"]
         assert "<analysis>" not in summary["content"]
+        compact_run = next(run for run in manager.run_manager.list_runs(conv.metadata["id"]) if run["kind"] == "direct_response")
+        assert not any(record["record_type"] == "reasoning_delta" for record in manager.run_manager.read_records(compact_run["run_id"]))
 
         compact_call = manager.model_manager.provider.calls[-1]
         assert compact_call["tools"] is None
         assert compact_call["tool_choice"] is None
-        assert compact_call["max_tokens"] == 20000
+        assert compact_call["max_tokens"] == 64_000
         assert "temperature" not in compact_call
         assert compact_call["messages"][-1]["role"] == "user"
         assert "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools." in compact_call["messages"][-1]["content"]
+        assert "within 6,000 tokens" in compact_call["messages"][-1]["content"]
+        assert "omit lower-priority" in compact_call["messages"][-1]["content"]
+        assert "Current task" in compact_call["messages"][-1]["content"]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -530,7 +541,7 @@ def test_compact_wait_keeps_other_conversations_responsive(tmp_path):
         async def generate_response_stream(self, *args, **kwargs):
             async for chunk in super().generate_response_stream(*args, **kwargs):
                 yield chunk
-                if kwargs.get("max_tokens") == 20000 and chunk.get("event_type") == "content_delta":
+                if kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS and chunk.get("event_type") == "content_delta":
                     entered.set()
                     await release.wait()
 
@@ -616,12 +627,14 @@ def test_compact_stop_closes_stream_without_committing_boundary(tmp_path, partia
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("ending", ["error", "length", "eof", "empty"])
+@pytest.mark.parametrize("ending", ["error", "length", "eof", "empty", "oversized"])
 def test_incomplete_compact_never_becomes_model_context(tmp_path, ending):
     class IncompleteProvider(CompactProvider):
         async def generate_response_stream(self, *args, **kwargs):
+            self.calls.append(kwargs)
             if ending != "empty":
-                yield {"status": StreamStatus.CONTENT, "event_type": "content_delta", "text": "unfinished summary"}
+                text = "中" * (COMPACT_SUMMARY_MAX_TOKENS + 1) if ending == "oversized" else "unfinished summary"
+                yield {"status": StreamStatus.CONTENT, "event_type": "content_delta", "text": text}
             if ending == "error":
                 yield {"status": StreamStatus.ERROR, "error": "provider failed"}
             elif ending != "eof":
@@ -640,6 +653,7 @@ def test_incomplete_compact_never_becomes_model_context(tmp_path, ending):
         records = manager.run_manager.read_records(run["run_id"])
         assert records[-1]["status"] == "failed"
         assert not any(r.get("subtype") in {"compact_boundary", "compact_summary"} for r in records)
+        assert len(manager.model_manager.provider.calls) == 1
         assert manager.run_manager.repository.get_run(run["run_id"])["committed_at"] is not None
         assert not manager._active_controllers
         context = manager._prepare_messages_for_api_with_conversation(manager.get_conversation(conv.metadata["id"]))
@@ -648,6 +662,24 @@ def test_incomplete_compact_never_becomes_model_context(tmp_path, ending):
         await manager.run_manager.close()
 
     asyncio.run(run())
+
+
+def test_compact_accepts_body_within_hard_limit_above_prompt_target(tmp_path):
+    class LongSummaryProvider(CompactProvider):
+        async def generate_response_stream(self, *args, **kwargs):
+            yield {"status": StreamStatus.CONTENT, "event_type": "content_delta", "text": "中" * 15_000}
+            yield {"status": StreamStatus.COMPLETE, "metadata": {"finish_reason": "stop"}, "tokens_used": 15_000}
+
+    manager = _manager(str(tmp_path))
+    manager.model_manager.provider = LongSummaryProvider()
+    conv = manager.create_conversation("long compact body")
+    conv.metadata.update(provider_id="fake", model_id="fake-model")
+    _add_turn(manager, conv, "original evidence", "original answer")
+
+    result = asyncio.run(manager.compact_conversation(conv.metadata["id"]))
+    summary = next(message for message in _messages_for_node(manager, conv.metadata["id"], result["node_id"])
+                   if message.get("subtype") == "compact_summary")
+    assert summary["content"] == "中" * 15_000
 
 
 def test_auto_compact_threshold_uses_90_percent_of_current_model_window():
@@ -676,7 +708,7 @@ def test_agent_loop_compacts_multiple_times_in_same_node(tmp_path, monkeypatch, 
         live_items = []
 
         async def generate_response_stream(self, model, messages, stream_controller=None, **kwargs):
-            if kwargs.get("max_tokens") == 20000:
+            if kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS:
                 records = manager.run_manager.read_records(stream_controller.run_id)
                 calls = {call["ref"] for record in records for call in record.get("tool_calls", [])}
                 results = {record["ref"] for record in records if record["record_type"] == "tool_result_committed"}
@@ -790,7 +822,7 @@ def test_failed_in_run_compaction_keeps_original_context(tmp_path, monkeypatch, 
         closed = False
 
         async def generate_response_stream(self, model, messages, **kwargs):
-            if kwargs.get("max_tokens") == 20000:
+            if kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS:
                 try:
                     if ending != "empty":
                         yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="未完成的摘要")
@@ -845,7 +877,7 @@ def test_stop_during_in_run_compaction_closes_parent_producer(tmp_path, monkeypa
 
     class Provider(CompactProvider):
         async def generate_response_stream(self, model, messages, **kwargs):
-            if kwargs.get("max_tokens") == 20000:
+            if kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS:
                 try:
                     yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="未完成的摘要")
                     entered.set()

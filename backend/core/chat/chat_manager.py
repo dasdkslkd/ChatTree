@@ -26,6 +26,7 @@ from .canonical_reader import (
 )
 from .compact import (
     COMPACT_MAX_OUTPUT_TOKENS,
+    COMPACT_SUMMARY_MAX_TOKENS,
     POST_COMPACT_MAX_CHARS_PER_FILE,
     extract_mentioned_import_filenames,
     format_restored_file_context,
@@ -3174,9 +3175,8 @@ class ChatManager:
                         await self.run_manager.append_event(
                             run_id, canonical_run_event(event_type, chunk["payload"]),
                         )
-                    elif event_type in {"content_delta", "reasoning_delta"}:
-                        if event_type == "content_delta":
-                            parts.append(chunk["text"])
+                    elif event_type == "content_delta":
+                        parts.append(chunk["text"])
                         event = canonical_stream_text_event(event_type, chunk["text"])
                         if event is not None and stream_controller is None:
                             await self.run_manager.append_event(run_id, event)
@@ -3188,6 +3188,8 @@ class ChatManager:
             summary = format_compact_summary("".join(parts))
             if not summary:
                 raise RuntimeError("压缩未返回摘要")
+            if _estimate_stream_tokens(summary) > COMPACT_SUMMARY_MAX_TOKENS:
+                raise RuntimeError("压缩摘要正文超过长度上限")
         finally:
             if stream_controller is None:
                 self._active_controllers.pop(reserved_node_id, None)

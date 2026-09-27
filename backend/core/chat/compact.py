@@ -4,7 +4,8 @@ from math import floor
 from typing import Any, Dict, List, Optional
 
 
-COMPACT_MAX_OUTPUT_TOKENS = 20_000
+COMPACT_MAX_OUTPUT_TOKENS = 64_000
+COMPACT_SUMMARY_MAX_TOKENS = 20_000
 AUTO_COMPACT_RATIO = 0.9
 MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3
@@ -21,43 +22,31 @@ NO_TOOLS_PREAMBLE = """CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
 
 """
 
-BASE_COMPACT_PROMPT = """Extract a durable memory record from the ENTIRE conversation, from its first session to its last.
-The next question may concern any earlier topic. This is a fact-preservation task, not a recap of the latest task.
+BASE_COMPACT_PROMPT = """Create a concise continuation summary from the entire conversation.
+This is a bounded selection task. Do not copy a previous summary wholesale or try to retain
+every past topic, aside, event, and assistant explanation.
 
-Extract before condensing:
-- Collect the concrete user-specific facts from EVERY topic and session, including brief asides, earlier
-  completed topics, and facts mentioned only once. Preserve people and exact roles, possessions,
-  preferences, constraints, dates, quantities and units, durations, events, and decisions with their reasons.
-- Revisit later mentions of each topic to capture additions, corrections, and changes. Keep the chronology,
-  earlier value, change, and latest value when relevant. Preserve distinct events separately, including
-  their dates and participants. Do not replace several events with one general description.
-- Also retain specific findings from assistant answers that the user could ask to recall: named sources,
-  studies and sample sizes, numerical results, concrete recommendations, and completed work results.
-  Attribute these as prior assistant answers rather than independently verified facts. Do not preserve
-  only the user's questions while discarding the answers.
-- Keep the entity, exact role, date, and conditions attached to each fact. A fact about one role or event
-  does not establish another. Distinguish a confirmed choice or completed action from a suggestion,
-  intention, or unresolved question. Do not invent missing transitions, dates, or evidence.
+Keep the complete output within 6,000 tokens. If the material does not fit, omit lower-priority
+history instead of exceeding the limit. Use short factual bullets and include each fact once.
+Allocate space in this order:
+1. Current task: objective, user constraints, relevant paths and symbols, decisions, actual
+   changes and verification, unresolved errors, and the next requested action.
+2. Durable user facts and preferences that affect future answers. Keep corrections and the
+   latest value; include earlier values and dates only when the change itself matters.
+3. Earlier unfinished tasks and the most useful concrete findings from completed topics.
+   Include an older topic only when its facts are likely to be needed again. Omit generic
+   tutorials, repeated explanations, unchosen alternatives, and low-value chronology.
 
-Write the extracted facts first, grouped by topic. A topic label or a statement that something was
-"discussed" is not a substitute for its facts. Earlier topics must receive the same fact-level treatment
-as the latest topic. Use short declarative bullets, not a list of full messages. Keep each distinct fact
-once; remove greetings, repeated explanations, generic tutorials, and redundant quotes.
-Keep the final summary within 6,000 tokens, using concise clauses and semicolon-separated facts.
-Prioritize user-specific facts and changes, exact dates and numbers, and concrete findings requested
-by the user. Remove generic explanations and lists of unchosen alternatives before removing these
-facts. A short recent-topic recap is insufficient, but copying every assistant explanation is unnecessary.
-
-After the facts, record the current task: objective, constraints, relevant paths and symbols, decisions,
-actual changes and verification results, unresolved errors, and the next requested action. Keep earlier
-unfinished tasks distinct. Do not label completed topics as active work or invent a next task.
+Keep exact names, roles, dates, quantities, and conditions when they are essential to a
+retained fact. Attribute prior assistant findings; distinguish completed work, suggestions,
+and unresolved questions. Do not invent evidence or a next task. If space is tight, shorten
+or omit section 3 before removing details needed to continue the current task.
 
 Return only the following summary in the conversation's language. Omit empty sections:
 <summary>
-1. Facts, preferences, and chronological updates by topic
-2. Prior assistant findings and work artifacts, with attribution
-3. Current task, constraints, and decisions
-4. Unresolved questions and next requested actions
+1. Current task, constraints, completed work, verification, blockers, and next action
+2. Durable user facts and preferences
+3. Relevant earlier tasks and prior findings, with attribution
 </summary>
 """
 
