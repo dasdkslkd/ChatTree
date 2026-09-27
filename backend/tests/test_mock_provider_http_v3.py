@@ -57,6 +57,59 @@ from backend.core.workflows import WorkflowManager
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
 
 
+def test_binding_notification_starts_model_only_reply_once(http_v3_runtime):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime, "通知绑定后自动回复")
+    source = _start_run(runtime, conversation, "test_sleep sleep=0", "notification-source")
+    assert _wait_finished(runtime, source["run_id"])["status"] == "completed"
+    node_id = source["target_node_id"]
+    created = runtime.client.post(
+        f"/api/v1/conversations/{conversation['id']}/task-notifications",
+        json={
+            "source_run_id": source["run_id"],
+            "source_run_kind": "subagent",
+            "summary": "检查后台结果",
+            "content": "后台结果为 42。",
+            "notification_id": "notification-auto-reply",
+        },
+    )
+    assert created.status_code == 200
+
+    path = f"/api/v1/conversations/{conversation['id']}/task-notifications/notification-auto-reply/bind"
+    missing = runtime.client.post(path, json={"delivery_node_id": "missing-node"})
+    assert missing.status_code == 404
+    assert runtime.client.get(
+        f"/api/v1/conversations/{conversation['id']}/task-notifications"
+    ).json()["notifications"][0]["status"] == "unbound"
+    bound = runtime.client.post(path, json={"delivery_node_id": node_id})
+    assert bound.status_code == 200
+    notification = bound.json()["notification"]
+    assert notification["delivery_node_id"] == node_id
+    assert notification["status"] == "delivered"
+    delivery_run_id = notification["delivery_run_id"]
+    delivery = _wait_finished(runtime, delivery_run_id)
+    assert delivery["status"] == "completed"
+    assert delivery["anchor_node_id"] == node_id
+    assert delivery["target_node_id"] != node_id
+
+    model_input = next(record for record in _records(runtime, delivery_run_id)
+                       if record["record_type"] == "message_committed" and record["role"] == "user")
+    assert model_input["audience"] == "model"
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert "后台结果为 42。" in next(message for message in reversed(requests[-1]["messages"])
+                                       if message["role"] == "user")["content"]
+    items = TranscriptAssembler(runtime.persistence).snapshot(
+        conversation["id"], delivery["target_node_id"],
+    )["items"]
+    assert not any(item["type"] == "user_message" and "后台结果为 42。" in item["content"] for item in items)
+    assert any(item["type"] == "assistant_answer" for item in items)
+
+    repeated = runtime.client.post(path, json={"delivery_node_id": node_id})
+    assert repeated.status_code == 200
+    assert repeated.json()["notification"]["delivery_run_id"] == delivery_run_id
+    assert len(runtime.run_manager.list_runs(conversation["id"])) == 2
+
+
 @pytest.mark.parametrize("rounds", [3, 30])
 def test_http_long_transcript_preserves_tool_history_and_final_snapshot(
     http_v3_runtime, monkeypatch, rounds,

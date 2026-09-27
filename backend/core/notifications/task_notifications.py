@@ -140,24 +140,36 @@ class TaskNotificationService:
         return dict(row)
 
     def bind(self, conversation_id: str, notification_id: str, delivery_node_id: str) -> dict[str, Any]:
-        now = int(time())
         with self.persistence.connect() as conn:
-            self._require_node(conn, conversation_id, delivery_node_id)
-            updated = conn.execute(
-                """
-                UPDATE task_notifications
-                SET status = CASE WHEN status = 'unbound' THEN 'bound' ELSE status END,
-                    delivery_node_id = ?,
-                    updated_at = ?
-                WHERE conversation_id = ? AND id = ?
-                  AND status IN ('unbound', 'delivered')
-                  AND delivery_node_id IS NULL
-                """,
-                (delivery_node_id, now, conversation_id, notification_id),
-            )
-            if updated.rowcount == 0:
-                self._raise_missing_or_invalid_transition(conn, conversation_id, notification_id, "bind")
+            self.bind_in_connection(conn, conversation_id, notification_id, delivery_node_id)
         return self.get(conversation_id, notification_id)
+
+    @classmethod
+    def bind_in_connection(
+        cls,
+        conn: Any,
+        conversation_id: str,
+        notification_id: str,
+        delivery_node_id: str,
+        delivery_run_id: str | None = None,
+    ) -> None:
+        cls._require_node(conn, conversation_id, delivery_node_id)
+        updated = conn.execute(
+            """
+            UPDATE task_notifications
+            SET status = CASE WHEN ? IS NOT NULL THEN 'delivered'
+                              WHEN status = 'unbound' THEN 'bound' ELSE status END,
+                delivery_node_id = ?,
+                delivery_run_id = COALESCE(?, delivery_run_id),
+                updated_at = ?
+            WHERE conversation_id = ? AND id = ?
+              AND status IN ('unbound', 'delivered')
+              AND delivery_node_id IS NULL
+            """,
+            (delivery_run_id, delivery_node_id, delivery_run_id, int(time()), conversation_id, notification_id),
+        )
+        if updated.rowcount == 0:
+            cls._raise_missing_or_invalid_transition(conn, conversation_id, notification_id, "bind")
 
     def consume(self, conversation_id: str, source_run_id: str, delivery_run_id: str) -> None:
         now = int(time())

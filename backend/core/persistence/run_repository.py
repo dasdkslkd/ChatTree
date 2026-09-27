@@ -43,6 +43,7 @@ class SQLiteRunRepository:
         journal_key: str,
         opened: dict[str, Any],
         task_binding: dict[str, Any] | None = None,
+        notification_binding: dict[str, str] | None = None,
         create_target_node: bool = False,
         focus_target_node: bool = True,
     ) -> tuple[dict[str, Any], bool]:
@@ -97,6 +98,16 @@ class SQLiteRunRepository:
                         conn,
                         run_id=run_id,
                         binding=task_binding,
+                    )
+                if notification_binding is not None:
+                    from backend.core.notifications import TaskNotificationService
+
+                    TaskNotificationService.bind_in_connection(
+                        conn,
+                        conversation_id,
+                        notification_binding["notification_id"],
+                        notification_binding["delivery_node_id"],
+                        run_id,
                     )
         except sqlite3.IntegrityError:
             if idempotency_key is None:

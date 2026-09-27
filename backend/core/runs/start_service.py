@@ -29,6 +29,7 @@ class RunStartSpec:
     created_by_run_id: Optional[str] = None
     cancellation_parent_run_id: Optional[str] = None
     task_binding: Optional[Dict[str, Any]] = None
+    notification_binding: Optional[Dict[str, str]] = None
     initial_records: tuple[Dict[str, Any], ...] = ()
     create_target_node: bool = False
     focus_target_node: bool = True
@@ -197,6 +198,7 @@ class RunStartCoordinator:
                 summary=spec.summary,
                 metadata=spec.metadata,
                 task_binding=spec.task_binding,
+                notification_binding=spec.notification_binding,
                 initial_records=list(spec.initial_records),
                 create_target_node=spec.create_target_node,
                 focus_target_node=spec.focus_target_node,

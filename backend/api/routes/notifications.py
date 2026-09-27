@@ -1,13 +1,41 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
+from time import time
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
-from backend.api.dependencies import get_task_notification_service, get_transcript_assembler
+from backend.api.dependencies import (
+    get_chat_manager,
+    get_run_manager,
+    get_run_start_coordinator,
+    get_task_notification_service,
+    get_transcript_assembler,
+)
+from backend.api.run_start import run_start_api_error
+from backend.core.chat.chat_manager import ChatManager
 from backend.core.notifications import TaskNotificationService, TaskNotificationTransitionError
+from backend.core.runs import (
+    RunIdempotency,
+    RunIdempotencyConflictError,
+    RunKind,
+    RunManager,
+    RunReferenceConversationMismatchError,
+    RunReferenceNotFoundError,
+    RunRequestFingerprintError,
+    RunStartCoordinator,
+    RunStartReservationError,
+    RunStartSchedulingError,
+    RunStartSpec,
+    RunStartValidationError,
+    canonical_run_record,
+    fingerprint_run_request,
+)
 from backend.core.transcript import TranscriptAssembler
+from .messages import SendMessageRequest, _message_run_metadata, _produce_chat_run
 
 
 router = APIRouter()
@@ -110,13 +138,72 @@ async def bind_task_notification(
     body: TaskNotificationBindRequest,
     service: TaskNotificationService = Depends(get_task_notification_service),
     assembler: TranscriptAssembler = Depends(get_transcript_assembler),
+    chat_manager: ChatManager = Depends(get_chat_manager),
+    run_manager: RunManager = Depends(get_run_manager),
+    coordinator: RunStartCoordinator = Depends(get_run_start_coordinator),
 ) -> dict[str, Any]:
     try:
-        notification = service.bind(
-            conversation_id,
-            notification_id,
-            body.delivery_node_id,
+        notification = service.get(conversation_id, notification_id)
+        if notification["status"] not in {"unbound", "delivered"} or (
+            notification["delivery_node_id"] is not None
+            and (notification["delivery_node_id"] != body.delivery_node_id or notification["delivery_run_id"] is None)
+        ):
+            raise TaskNotificationTransitionError(f"cannot bind task notification from {notification['status']}")
+        run_manager.validate_run_references(conversation_id, anchor_node_id=body.delivery_node_id)
+        prompt = (
+            "以下是已完成的后台任务通知。请结合当前对话继续处理用户原任务；"
+            "如已无需后续操作，请向用户简明汇报结果。\n\n"
+            f"任务：{notification['summary']}\n结果：{notification['content']}"
         )
+        request = SendMessageRequest(content=prompt, parent_node_id=body.delivery_node_id)
+        permission_mode = await chat_manager.resolve_message_tool_permission_mode(
+            conversation_id, body.delivery_node_id, None,
+        )
+        idempotency = RunIdempotency(
+            key=f"task-notification:{notification_id}",
+            request_fingerprint=fingerprint_run_request(
+                operation="task_notification_bind",
+                conversation_id=conversation_id,
+                anchor_node_id=body.delivery_node_id,
+                payload={"notification_id": notification_id},
+            ),
+        )
+        spec = RunStartSpec(
+            conversation_id=conversation_id,
+            kind=RunKind.CHAT,
+            anchor_node_id=body.delivery_node_id,
+            target_node_id=str(uuid4()),
+            create_target_node=True,
+            summary=notification["summary"],
+            metadata=_message_run_metadata(
+                request, chat_manager, conversation_id, tool_permission_mode=permission_mode,
+            ),
+            notification_binding={
+                "notification_id": notification_id,
+                "delivery_node_id": body.delivery_node_id,
+            },
+            idempotency=idempotency,
+            request_id=f"task-notification:{notification_id}",
+            initial_records=(canonical_run_record("message_committed", {
+                "message_id": str(uuid4()),
+                "role": "user",
+                "content": run_manager.stored_text(prompt),
+                "audience": "model",
+                "created_at": time(),
+            }),),
+        )
+
+        async def bootstrap(run):
+            return asyncio.create_task(_produce_chat_run(
+                run=run,
+                conversation_id=conversation_id,
+                request=request,
+                chat_manager=chat_manager,
+                run_manager=run_manager,
+            ), name=f"notification-producer:{run.run_id}")
+
+        await coordinator.start(spec, bootstrap)
+        notification = service.get(conversation_id, notification_id)
         return {
             "notification": notification,
             "transcript_patch": _notification_patch(assembler, conversation_id, notification),
@@ -125,6 +212,16 @@ async def bind_task_notification(
         raise HTTPException(status_code=404, detail="notification not found") from exc
     except TaskNotificationTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (
+        RunIdempotencyConflictError,
+        RunReferenceConversationMismatchError,
+        RunReferenceNotFoundError,
+        RunRequestFingerprintError,
+        RunStartReservationError,
+        RunStartSchedulingError,
+        RunStartValidationError,
+    ) as exc:
+        raise run_start_api_error(exc) from exc
 
 
 @router.delete("/conversations/{conversation_id}/task-notifications/{notification_id}")

@@ -819,7 +819,19 @@ export default function ChatPage() {
     const deliveryNodeId = selectedBranchTipId || currentConversation?.current_node_id || null;
     if (!conversationId || !deliveryNodeId) return;
     try {
-      await taskNotificationsApi.bind(conversationId, notificationId, deliveryNodeId);
+      const { notification } = await taskNotificationsApi.bind(conversationId, notificationId, deliveryNodeId);
+      if (typeof notification.delivery_run_id === 'string') {
+        const run = await runsApi.get(notification.delivery_run_id);
+        streamManager.trackRun(run);
+        void streamManager.resumeStream(run.run_id).catch((error) => {
+          toast.error(getApiErrorMessage(error, '接收通知回复失败'));
+        });
+        const visible = getCurrentVisibleTranscriptTip();
+        if (run.target_node_id && visible?.conversationId === conversationId && visible.tipNodeId === deliveryNodeId) {
+          useConversationStore.getState().setCurrentNodeIdLocal(run.target_node_id);
+          void scheduleConversationSyncRef.current(conversationId, { reason: 'notification-bound', include: ['tree'] });
+        }
+      }
       await refreshTaskNotifications(conversationId);
       void refreshVisibleTranscriptSnapshot(conversationId);
     } catch (error) {

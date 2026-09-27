@@ -20,6 +20,7 @@ class RunRepository(Protocol):
         journal_key: str,
         opened: dict[str, Any],
         task_binding: dict[str, Any] | None = None,
+        notification_binding: dict[str, str] | None = None,
         create_target_node: bool = False,
         focus_target_node: bool = True,
     ) -> tuple[dict[str, Any], bool]: ...
@@ -53,10 +54,13 @@ class MemoryRunRepository:
         journal_key: str,
         opened: dict[str, Any],
         task_binding: dict[str, Any] | None = None,
+        notification_binding: dict[str, str] | None = None,
         create_target_node: bool = False,
         focus_target_node: bool = True,
     ) -> tuple[dict[str, Any], bool]:
         del task_binding, create_target_node, focus_target_node
+        if notification_binding is not None:
+            raise RuntimeError("notification binding requires persistent storage")
         key = opened.get("idempotency_key")
         fingerprint = opened.get("request_fingerprint")
         with self._lock:
