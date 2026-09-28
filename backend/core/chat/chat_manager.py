@@ -1452,7 +1452,17 @@ class ChatManager:
         text_buffers = ExitStack()
 
         try:
-            tool_refs = ToolRefRegistry()
+            prior_records = (
+                self.run_manager.read_records(run_id)
+                if append_to_existing_node and run_id and self.run_manager
+                else []
+            )
+            tool_refs = ToolRefRegistry({
+                call["tool_call_id"]: call["ref"]
+                for record in prior_records
+                if record["record_type"] == "message_committed"
+                for call in record.get("tool_calls", [])
+            })
             tool_round = 0
             model_round_index = 0
             plan_guard_nudge_count = 0
@@ -1885,7 +1895,14 @@ class ChatManager:
                 context_estimate = sum(input_breakdown.values()) + self._rough_token_count_for_messages([messages[-1]])
 
                 if round_status != "completed":
-                    if (
+                    if round_status == "error":
+                        yield StreamChunk(
+                            status=StreamStatus.CONTENT, content=None,
+                            node_id=new_node["id"], conversation_id=conversation_id,
+                            run_id=run_id, event_type="usage_committed",
+                            payload={"usage": round_usage_info, "created_at": time()},
+                        )
+                    elif (
                         round_content.strip() or round_output_items
                         or (round_status == "stopped" and round_reasoning.strip())
                     ):

@@ -1405,10 +1405,13 @@ class TranscriptPatchSession:
             emit=emit,
             force=event.get("event_type") == "run_finished",
             # 是否落日志与是否改变节点历史是两回事；运行状态由 reducer 更新。
-            refresh_static=event.get("event_type") in {
-                "message_committed", "tool_result_committed", "tool_approval",
-                "run_anchor_bound", "run_target_bound", "permission_mode_changed", "run_finished",
-            },
+            refresh_static=(
+                event.get("event_type") in {
+                    "message_committed", "tool_result_committed", "tool_approval",
+                    "run_anchor_bound", "run_target_bound", "permission_mode_changed", "run_finished",
+                }
+                or (event.get("event_type") == "provider_status" and event.get("phase") == "retrying")
+            ),
         )
 
     def restore(self, snapshot: dict[str, Any]) -> None:

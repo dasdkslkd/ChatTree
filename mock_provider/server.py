@@ -126,7 +126,9 @@ def create_app() -> FastAPI:
         body = await request.json()
         mock_state.log_request(body, dict(request.headers))
         messages = body.get("messages") or []
-        keyword, params, segments = resolve_scenario(messages, mock_state.config)
+        keyword, params, segments = resolve_scenario(
+            messages, {**mock_state.config, "request_index": mock_state.stream_request_count}
+        )
 
         # 回显系统提示词、全部上下文与工具 schema：把实际请求内容作为回复输出。
         if keyword == "test_echo_context":

@@ -56,6 +56,10 @@ const runsApi = {
       return { run_id: runId, conversation_id: 'conv-1', kind: 'chat',
         status: frozenStatus, target_node_id: 'node-1', anchor_node_id: 'node-old' };
     }
+    if (scenario === 'manual-retry') {
+      return { run_id: runId, conversation_id: 'conv-1', kind: 'chat',
+        status: 'running', target_node_id: 'node-1', anchor_node_id: 'node-old' };
+    }
     if (scenario.startsWith('continuation')) {
       return {
         run_id: runId, conversation_id: 'conv-1', kind: 'chat', status: scenario === 'continuation-active' ? 'running' : 'completed',
@@ -69,6 +73,17 @@ const runsApi = {
   },
   async *attach(runId, options = {}) {
     calls.attach.push(runId);
+    if (scenario === 'manual-retry') {
+      yield {
+        type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1',
+        revision: 1, run_id: runId, reset: true, base_revision: null,
+        operations: [{ op: 'upsert', index: 0, item: {
+          id: 'manual-answer', type: 'assistant_answer', run_id: runId,
+          node_id: 'node-1', content: '重试完成', status: 'complete',
+        } }],
+      };
+      return;
+    }
     if (scenario === 'frozen') {
       if (calls.attach.length === 1) {
         frozenControllerSignal = options.signal;
@@ -189,6 +204,10 @@ const runsApi = {
     calls.stop.push(runId);
     releaseStopStream?.();
   },
+  async retry(runId) {
+    return { run_id: runId, created: true, status: 'running', kind: 'chat',
+      anchor_node_id: 'node-old', target_node_id: 'node-1' };
+  },
 };
 
 const originalLoad = Module._load;
@@ -232,6 +251,19 @@ async function main() {
     assert.deepEqual(calls.status, ['run-1']);
     assert.equal(manager.getConversationStates('conv-1')[0].status, 'completed');
     assert.deepEqual(acceptedRuns, ['run-1'], '重连与终态均不重复发布创建确认');
+
+    scenario = 'manual-retry';
+    calls.attach.length = 0;
+    const manualManager = new StreamManager();
+    manualManager.trackRun({ run_id: 'run-1', conversation_id: 'conv-1', kind: 'chat',
+      status: 'failed', target_node_id: 'node-1', anchor_node_id: 'node-old' });
+    await manualManager.retryRun('run-1', async (started) => {
+      assert.equal(started.run_id, 'run-1');
+      assert.deepEqual(calls.attach, [], '重新获取规范转录后才订阅同编号运行');
+    });
+    assert.deepEqual(calls.attach, ['run-1']);
+    assert.equal(calls.start, 1, '手动重试不重新发送用户消息');
+    assert.deepEqual(manualManager.getConversationStates('conv-1').map(run => run.runId), ['run-1']);
 
     scenario = 'stop-drain';
     calls.attach.length = 0;

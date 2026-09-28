@@ -343,7 +343,7 @@ class ChatRepository:
                 JOIN run_records AS rr ON rr.run_id = nr.run_id
                 WHERE nr.conversation_id = ?
                 """ + (" AND nr.node_id IN (SELECT id FROM branch)" if tip_node_id is not None else "") + """
-                  AND rr.record_type IN ('run_opened', 'permission_mode_changed', 'message_committed')
+                  AND rr.record_type IN ('run_opened', 'permission_mode_changed', 'message_committed', 'usage_committed')
                 ORDER BY nr.node_id, nr.ordinal, rr.record_index
                 """,
                 params,
@@ -392,6 +392,8 @@ class ChatRepository:
                             turn_usage = add_usage(turn_usage, usage)
                         if payload.get("subtype") != "compact_boundary":
                             active_context_usage = dict(usage)
+                elif record_type == "usage_committed":
+                    turn_usage = add_usage(turn_usage, payload["usage"])
             parent_key = str(node.get("parent_id") or "")
             parent = projected.get(parent_key)
             branch_usage = add_usage(

@@ -226,6 +226,11 @@ export const runsApi = {
     await apiClient.post(`/runs/${encodeURIComponent(runId)}/stop`);
   },
 
+  retry: async (runId: string): Promise<RunStartResponse> => {
+    const response = await apiClient.post<RunStartResponse>(`/runs/${encodeURIComponent(runId)}/retry`);
+    return response.data;
+  },
+
   observe: async (runId: string): Promise<RunRecord> => {
     const response = await apiClient.post<RunRecord>(`/runs/${encodeURIComponent(runId)}/observe`);
     return response.data;

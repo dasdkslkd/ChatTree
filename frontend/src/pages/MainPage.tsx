@@ -58,7 +58,7 @@ import type {
   TaskContextMode,
 } from '../types/message';
 import type { ActiveTaskRecord } from '../types/task';
-import type { AssistantAnswerItem, PlanApprovalItem, PlanQuestionItem, ToolApprovalItem, TranscriptItem, TranscriptPatch, UserMessageItem } from '../types/transcript';
+import type { AssistantAnswerItem, PlanApprovalItem, PlanQuestionItem, RunStatusItem, ToolApprovalItem, TranscriptItem, TranscriptPatch, UserMessageItem } from '../types/transcript';
 import type { WorkspaceContext } from '../types/conversation';
 import type { ProjectCapabilityConfig } from '../types/model';
 import { useConversationStore } from '../store/conversationStore';
@@ -2395,34 +2395,46 @@ export default function ChatPage() {
   const handleSendRef = useRef<typeof handleSend>(handleSend);
   handleSendRef.current = handleSend;
 
-  // AI 回答操作行：重试 = 以对应用户节点为父节点原样重新发送；
-  // 编辑分叉 = 将对应用户文本填入输入框进入编辑态（与编辑用户消息同一条通路）。
-  const handleRetryAnswer = useCallback(async (item: AssistantAnswerItem) => {
+  // 失败运行在原节点和原编号恢复；已完成回答的重试仍从父节点建立分支。
+  // 编辑分叉将对应用户文本填入输入框进入编辑态（与编辑用户消息同一条通路）。
+  const handleRetry = useCallback(async (item: AssistantAnswerItem | RunStatusItem) => {
+    if (item.type === 'run_status') {
+      if (!item.run_id) return;
+      try {
+        await streamManager.retryRun(item.run_id, async () => {
+          transcriptRequestCoordinatorRef.current?.cancelActive();
+          await refreshVisibleTranscriptSnapshot(item.conversation_id);
+        });
+      } catch (error) {
+        toast.error(getApiErrorMessage(error, '重试失败'));
+      }
+      return;
+    }
     const { treeData: tree, currentConversation: conversation } = useConversationStore.getState();
     if (!tree || !conversation?.id) return;
     const node = tree.nodes.find((entry) => entry.id === item.node_id);
     const parentNodeId = node?.parent_id;
-    const parentNode = parentNodeId ? tree.nodes.find((entry) => entry.id === parentNodeId) : null;
-    const userText = parentNode?.user_content ?? '';
+    const userText = node?.user_content ?? '';
     if (!parentNodeId || !userText) return;
+    const toolPermissionMode = retryToolPermissionModeRef.current ?? undefined;
+    await switchNode(parentNodeId);
     await handleSendRef.current(
       userText,
       undefined,
       undefined,
-      retryToolPermissionModeRef.current ?? undefined,
+      toolPermissionMode,
       undefined,
       undefined,
       parentNodeId,
     );
-  }, []);
+  }, [refreshVisibleTranscriptSnapshot, switchNode]);
 
   const handleEditBranchAnswer = useCallback(async (item: AssistantAnswerItem) => {
     const { treeData: tree } = useConversationStore.getState();
     if (!tree) return;
     const node = tree.nodes.find((entry) => entry.id === item.node_id);
     const parentNodeId = node?.parent_id;
-    const parentNode = parentNodeId ? tree.nodes.find((entry) => entry.id === parentNodeId) : null;
-    const userText = parentNode?.user_content ?? '';
+    const userText = node?.user_content ?? '';
     if (!parentNodeId || !userText) return;
     const inheritedToolPermissionMode = liveBranchToolPermissionMode ?? currentBranchToolPermissionMode ?? null;
     setEditValue(userText);
@@ -3198,7 +3210,7 @@ export default function ChatPage() {
                     onCopyItem={handleCopyTranscriptItem}
                     onEditUserMessage={handleEditUserMessage}
                     onDeleteUserMessage={handleDeleteUserMessage}
-                    onRetryAnswer={handleRetryAnswer}
+                    onRetry={handleRetry}
                     onEditBranchAnswer={handleEditBranchAnswer}
                     onApprovePlan={handleApprovePlan}
                     onRejectPlan={handleRejectPlan}

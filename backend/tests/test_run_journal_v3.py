@@ -812,6 +812,37 @@ async def _terminal_sql_failure_keeps_sealed_journal_for_restart_commit(tmp_path
     assert not restarted_journal.path_for(conversation_id, run.run_id).exists()
 
 
+def test_retry_journal_recovers_after_crash_before_sql_reactivation(tmp_path):
+    async def scenario():
+        persistence, _chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata={
+                "provider_id": "provider", "model_id": "model",
+                "permission_mode": "default", "task_context_mode": "attached",
+            },
+            initial_records=[_message(manager, message_id="retry-user", role="user", content="问题")],
+        )
+        await manager.append_event(run.run_id, canonical_run_record(
+            "usage_committed", {"usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}, "created_at": 1.0},
+        ))
+        await manager.finish_run(run.run_id, RunStatus.FAILED, "上游中断")
+        records = manager.repository.read_records(run.run_id)
+        journal.create_journal(conversation_id, run.run_id, [
+            {key: value for key, value in record.items() if key != "record_index"}
+            for record in records[:-1]
+        ])
+        repository, _journal, recovered = _restart_recover(persistence)
+        assert recovered == [run.run_id]
+        assert repository.get_run(run.run_id)["status"] == "interrupted"
+        assert [record["record_type"] for record in repository.read_records(run.run_id)].count("run_finished") == 1
+        with persistence.connect() as connection:
+            usage = connection.execute("SELECT calls, total_tokens FROM usage_stats WHERE model_id = 'model'").fetchone()
+        assert tuple(usage) == (1, 12)
+
+    asyncio.run(scenario())
+
+
 def test_started_tool_without_result_recovers_as_unknown_side_effect(tmp_path):
     persistence, _chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
     run = asyncio.run(_active_tool_run(manager, conversation_id, node_id))

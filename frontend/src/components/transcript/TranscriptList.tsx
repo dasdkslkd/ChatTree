@@ -170,7 +170,7 @@ export function TranscriptList({
   onCopyItem,
   onEditUserMessage,
   onDeleteUserMessage,
-  onRetryAnswer,
+  onRetry,
   onEditBranchAnswer,
   planActionPending,
   planErrorByItem,
@@ -195,7 +195,7 @@ export function TranscriptList({
         onCopyItem={onCopyItem}
         onEditUserMessage={onEditUserMessage}
         onDeleteUserMessage={onDeleteUserMessage}
-        onRetryAnswer={onRetryAnswer}
+        onRetry={onRetry}
         onEditBranchAnswer={onEditBranchAnswer}
         planActionPending={planActionPending}
         planErrorByItem={planErrorByItem}
@@ -203,7 +203,7 @@ export function TranscriptList({
         toolApprovalErrorByItem={toolApprovalErrorByItem}
       />
     ),
-    [onApprovePlan, onRejectPlan, onAnswerPlanQuestion, onApproveTool, onRejectTool, onCopyItem, onEditUserMessage, onDeleteUserMessage, onRetryAnswer, onEditBranchAnswer, planActionPending, planErrorByItem, toolApprovalPending, toolApprovalErrorByItem],
+    [onApprovePlan, onRejectPlan, onAnswerPlanQuestion, onApproveTool, onRejectTool, onCopyItem, onEditUserMessage, onDeleteUserMessage, onRetry, onEditBranchAnswer, planActionPending, planErrorByItem, toolApprovalPending, toolApprovalErrorByItem],
   );
 
   if (items.length === 0 && pendingUserItems.length === 0) {

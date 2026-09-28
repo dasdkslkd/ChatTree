@@ -160,7 +160,7 @@ function testPlanStateRefreshPathIsGone() {
   assert.match(taskNotificationsApi, /transcript_patch/);
   assert.match(taskNotificationsApi, /bind:/);
   assert.match(taskNotificationsApi, /delete:/);
-  assert.match(renderer, /case 'run_status':\s*return <RunStatusTranscriptItem item=\{item\} \/>;/);
+  assert.match(renderer, /case 'run_status':\s*return <RunStatusTranscriptItem item=\{item\} onRetry=\{onRetry\} \/>;/);
   assert.doesNotMatch(renderer, /case 'run_status':\s*return <UnknownTranscriptItem/);
   assert.match(mainPage, /messageApi\.answerPlanQuestion/);
   assert.match(mainPage, /messageApi\.approvePlan/);

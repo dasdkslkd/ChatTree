@@ -476,10 +476,18 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Finish(),
         ],
     },
-    "test_stream_resume_tail": {
-        0: [VerifyContext("assistant", "test8 前半段。"),
-            VerifyContext("user", "Continue from where you left off."),
-            Content("自动续写的后半段。"), Finish()],
+    "test_retry_same_run": {
+        0: [Reasoning("已完成第一轮思考。"),
+            ToolCall("read", '{"path": "hello.txt"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("MOCK_RETRY_FIRST_FILE"),
+            Reasoning("中断的思考不应保留。"), Delay("{stop_window}"), Finish()],
+        2: [VerifyToolResult("MOCK_RETRY_FIRST_FILE"),
+            VerifyContext("assistant", "中断的思考不应保留。", present=False),
+            VerifyContext("user", "Continue from where you left off.", present=False),
+            Reasoning("重试后完整的第二轮思考。"),
+            ToolCall("read", '{"path": "retry.txt"}'), Finish("tool_calls")],
+        3: [VerifyToolResult("MOCK_RETRY_SECOND_FILE"),
+            Content("同一运行重试完成。"), Finish()],
     },
     # 使用内置的 Kimi 推理历史协议；工具续接与重启后的新一轮均检查原生字段。
     "test_reasoning_history": {
@@ -655,6 +663,11 @@ def resolve_scenario(
     if keyword not in SCENARIOS:
         keyword = str(params.get("script") or DEFAULT_SCENARIO)
     round_index = tool_round_count(messages)
+    if keyword == "test_retry_same_run":
+        if round_index == 1 and int(params["request_index"]) > int(params.get("failures", 1)) + 1:
+            round_index = 2
+        elif round_index == 2:
+            round_index = 3
     if keyword == "test_compact_loop":
         memory_stage = max((
             stage for stage in (1, 2)

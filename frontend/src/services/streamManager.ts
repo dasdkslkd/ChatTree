@@ -572,6 +572,13 @@ export class StreamManager {
     );
   }
 
+  async retryRun(runId: string, onStarted: (started: RunStartResponse) => Promise<void>): Promise<void> {
+    const started = await runsApi.retry(runId);
+    this.cleanupRun(runId);
+    await onStarted(started);
+    await this.resumeStream(started.run_id);
+  }
+
   async startPlanActionStream(
     conversationId: string,
     nodeId: string,

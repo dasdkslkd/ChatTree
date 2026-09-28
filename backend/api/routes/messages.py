@@ -36,6 +36,7 @@ from ...core.runs import (
     RunKind,
     RunManager,
     RunRecord,
+    RunStartResult,
     RunReferenceConversationMismatchError,
     RunReferenceNotFoundError,
     RunRequestFingerprintError,
@@ -158,6 +159,13 @@ def build_run_event_data(
         if not isinstance(usage_info, dict):
             raise ValueError("usage_updated stream event requires usage_info")
         return canonical_usage_event(usage_info, chunk.get("generation_rate"))
+    if event_type == "usage_committed":
+        payload = chunk["payload"]
+        usage = canonical_usage_event(payload["usage"])
+        return canonical_run_event("usage_committed", {
+            "usage": {key: value for key, value in usage.items() if key != "event_type"},
+            "created_at": payload["created_at"],
+        })
     if event_type == "permission_mode_changed":
         return canonical_run_event("permission_mode_changed", {
             "permission_mode": str(chunk.get("tool_permission_mode") or ""),
@@ -385,6 +393,8 @@ async def _produce_chat_run(
     request: SendMessageRequest,
     chat_manager: ChatManager,
     run_manager: RunManager,
+    retry_existing_node: bool = False,
+    initial_retry_count: int = 0,
 ) -> None:
     profiler = get_profiler()
     tool_permission_mode = str(run.metadata["permission_mode"])
@@ -406,8 +416,8 @@ async def _produce_chat_run(
                 "content": request.content,
                 "model_id": request.model_id,
                 "provider_id": request.provider_id,
-                "parent_node_id": request.parent_node_id,
-                "focus_new_node": request.focus_new_node,
+                "parent_node_id": run.target_node_id if retry_existing_node else request.parent_node_id,
+                "focus_new_node": False if retry_existing_node else request.focus_new_node,
                 "reasoning_effort": request.reasoning_effort,
                 "thinking_enabled": request.thinking_enabled,
                 "import_files": request.import_files,
@@ -415,80 +425,87 @@ async def _produce_chat_run(
                 "tool_permission_mode": tool_permission_mode,
                 "task_context_mode": request.task_context_mode,
                 "run_id": run.run_id,
-                "reserved_node_id": run.target_node_id,
+                "reserved_node_id": None if retry_existing_node else run.target_node_id,
+                "suppress_user_message": retry_existing_node,
+                "append_to_existing_node": retry_existing_node,
+                "initial_retry_count": initial_retry_count,
             },
         )
-    # 父日志封存前发布续写关联；父运行提交后才交出原节点写入权。
-    continue_run = None
+    if final_status == RunStatus.FAILED and bound_node_id and final_retryable:
+        logger.info("Retrying failed run %s from committed history: %s", run.run_id, final_error)
+        await run_manager.append_event(run.run_id, canonical_run_event("provider_status", {
+            "phase": "retrying", "started_at": time(),
+            "retry_count": retry_count + 1, "error_code": None,
+        }))
+        final_status, final_error, _retryable, _node_id, _retry_count = await _consume_chat_stream(
+            run=run,
+            conversation_id=conversation_id,
+            chat_manager=chat_manager,
+            run_manager=run_manager,
+            stream_kwargs={
+                "conversation_id": conversation_id,
+                "content": request.content,
+                "model_id": request.model_id,
+                "provider_id": request.provider_id,
+                "parent_node_id": bound_node_id,
+                "focus_new_node": False,
+                "reasoning_effort": request.reasoning_effort,
+                "thinking_enabled": request.thinking_enabled,
+                "tool_permission_mode": tool_permission_mode,
+                "task_context_mode": request.task_context_mode,
+                "suppress_user_message": True,
+                "append_to_existing_node": True,
+                "initial_retry_count": retry_count + 1,
+                "run_id": run.run_id,
+            },
+        )
+    await run_manager.finish_run(run.run_id, final_status, final_error)
+
+
+@router.post("/runs/{run_id}/retry", response_model=RunStartResponse)
+async def retry_failed_message_run(
+    run_id: str,
+    run_manager: RunManager = Depends(get_run_manager),
+    chat_manager: ChatManager = Depends(get_chat_manager),
+):
+    previous = run_manager.get_run(run_id)
+    if previous is None:
+        raise HTTPException(status_code=404, detail="运行不存在")
+    if previous["kind"] != RunKind.CHAT.value or previous["status"] != RunStatus.FAILED.value:
+        raise HTTPException(status_code=409, detail="只能重试失败的对话运行")
+    records = run_manager.read_records(run_id)
+    user = next(record for record in records if record["record_type"] == "message_committed" and record["role"] == "user")
+    metadata = previous["metadata"]
+    request = SendMessageRequest(
+        content=run_manager.resolved_text(user["content"]),
+        parent_node_id=previous["target_node_id"],
+        model_id=metadata["model_id"],
+        provider_id=metadata["provider_id"],
+        reasoning_effort=metadata.get("reasoning_effort"),
+        thinking_enabled=metadata.get("thinking_enabled"),
+        tool_permission_mode=metadata["permission_mode"],
+        task_context_mode=metadata["task_context_mode"],
+        focus_new_node=False,
+    )
+    retry_count = max((record["retry_count"] for record in records if record["record_type"] == "provider_status"), default=0) + 1
     try:
-        if final_status == RunStatus.FAILED and bound_node_id and final_retryable:
-            logger.info(
-                "Auto-continuing failed run %s node=%s model=%s: %s",
-                run.run_id, bound_node_id,
-                request.model_id or "?", final_error,
-            )
-            continue_run = await run_manager.create_run(
-                conversation_id=conversation_id,
-                kind=RunKind.CHAT,
-                anchor_node_id=bound_node_id,
-                created_by_run_id=run.run_id,
-                cancellation_parent_run_id=run.run_id,
-                summary="自动续写",
-                metadata=_message_run_metadata(
-                    request,
-                    chat_manager,
-                    conversation_id,
-                    tool_permission_mode=tool_permission_mode,
-                ),
-                initial_records=[canonical_run_record("message_committed", {
-                    "message_id": str(uuid4()),
-                    "role": "user",
-                    "content": run_manager.stored_text("Continue from where you left off."),
-                    "audience": "model",
-                    "created_at": time(),
-                })],
-            )
-            # 两段生成共用当前任务，交接失败时仍由注册表收口子运行。
-            ProducerRegistry.for_run_manager(run_manager).register(
-                continue_run.run_id, asyncio.current_task(),
-            )
-    finally:
-        await run_manager.finish_run(run.run_id, final_status, final_error)
-    if continue_run is not None:
-        try:
-            continue_run = await run_manager.bind_target_node(continue_run.run_id, bound_node_id)
-            await run_manager.append_event(continue_run.run_id, canonical_run_event("provider_status", {
-                "phase": "retrying", "started_at": time(),
-                "retry_count": retry_count + 1, "error_code": None,
-            }))
-            continue_status, continue_error, _retryable, _node_id, _retry_count = await _consume_chat_stream(
-                run=continue_run,
-                conversation_id=conversation_id,
-                chat_manager=chat_manager,
-                run_manager=run_manager,
-                stream_kwargs={
-                    "conversation_id": conversation_id,
-                    "content": "Continue from where you left off.",
-                    "model_id": request.model_id,
-                    "provider_id": request.provider_id,
-                    "parent_node_id": bound_node_id,
-                    "focus_new_node": False,
-                    "reasoning_effort": request.reasoning_effort,
-                    "thinking_enabled": request.thinking_enabled,
-                    "import_files": request.import_files,
-                    "image_refs": request.image_refs,
-                    "tool_permission_mode": tool_permission_mode,
-                    "task_context_mode": request.task_context_mode,
-                    "hidden_user_message": True,
-                    "suppress_user_message": True,
-                    "append_to_existing_node": True,
-                    "initial_retry_count": retry_count + 1,
-                    "run_id": continue_run.run_id,
-                },
-            )
-            await run_manager.finish_run(continue_run.run_id, continue_status, continue_error)
-        except Exception:
-            logger.exception("Auto-continue failed for run %s", run.run_id)
+        run = await run_manager.reactivate_failed_run(run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        ProducerRegistry.for_run_manager(run_manager).create(
+            run_id,
+            _produce_chat_run(
+                run=run, conversation_id=run.conversation_id, request=request,
+                chat_manager=chat_manager, run_manager=run_manager,
+                retry_existing_node=True, initial_retry_count=retry_count,
+            ),
+            name=f"message-producer:{run_id}",
+        )
+    except BaseException:
+        await run_manager.finish_run(run_id, RunStatus.INTERRUPTED, "producer scheduling failed")
+        raise
+    return run_start_response(RunStartResult(run, True))
 
 
 async def _produce_direct_response(

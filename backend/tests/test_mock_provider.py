@@ -449,7 +449,6 @@ def test_mock_abrupt_eof_has_no_terminal_or_fabricated_usage(asgi_client):
 
 @pytest.mark.parametrize("scenario,history,missing", [
     ("test_after_compact", [], "MOCK_COMPACT_MEMORY"),
-    ("test_stream_resume_tail", [], "test8 前半段"),
     ("test_compact_summary", [], "detailed summary"),
     ("test_skill_context", [], "MOCK_SKILL_BODY"),
     ("test_skill_isolation", [{"role": "system", "content": "MOCK_SKILL_BODY"}], "unexpected"),

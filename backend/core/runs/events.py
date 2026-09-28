@@ -28,6 +28,7 @@ TRANSIENT_EVENT_TYPES = frozenset({
 RECORD_TYPES = frozenset({
     "run_opened",
     "message_committed",
+    "usage_committed",
     "tool_execution_started",
     "tool_result_committed",
     "tool_approval",
@@ -383,6 +384,10 @@ def validate_record_payload(record_type: str, payload: Mapping[str, Any]) -> Non
         _validate_run_opened(data)
     elif record_type == "message_committed":
         _validate_message_committed(data)
+    elif record_type == "usage_committed":
+        _exact_fields(data, {"usage", "created_at"}, set(), record_type)
+        _validate_usage(data["usage"])
+        _number(data["created_at"], "created_at", minimum=0)
     elif record_type == "tool_execution_started":
         _exact_fields(data, {"ref", "started_at"}, set(), record_type)
         _non_negative_integer(data["ref"], "tool ref")

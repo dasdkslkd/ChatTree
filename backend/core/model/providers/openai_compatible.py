@@ -597,7 +597,6 @@ class OpenAICompatibleProvider(BaseProvider):
         for attempt_index, current_kwargs in enumerate(attempts):
             retry_failures = 0
             fallback_to_next_params = False
-            last_response_id: Optional[str] = None
             while True:
                 total_content = ""
                 total_reasoning = ""
@@ -626,9 +625,6 @@ class OpenAICompatibleProvider(BaseProvider):
 
                         event_type = event.get("type", "")
                         if event_type == "response.created":
-                            response = event.get("response") or {}
-                            if response_id := response.get("id"):
-                                last_response_id = response_id
                             continue
 
                         if event_type == "response.completed":
@@ -848,8 +844,6 @@ class OpenAICompatibleProvider(BaseProvider):
                     ):
                         raise
                     retry_failures += 1
-                    if last_response_id:
-                        current_kwargs["previous_response_id"] = last_response_id
                     async for retry_chunk in sleep_before_retry(
                         retry_failures, stream_policy, decision,
                         label=f"{self.route['provider_id']} {model}",
@@ -872,11 +866,10 @@ class OpenAICompatibleProvider(BaseProvider):
                     if (
                         not decision.retryable
                         or retry_failures >= stream_policy.max_retries(stream=True)
+                        or attempt_had_output
                     ):
                         raise
                     retry_failures += 1
-                    if last_response_id:
-                        current_kwargs["previous_response_id"] = last_response_id
                     async for retry_chunk in sleep_before_retry(
                         retry_failures, stream_policy, decision,
                         label=f"{self.route['provider_id']} {model}",

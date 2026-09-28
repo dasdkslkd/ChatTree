@@ -36,7 +36,7 @@ export function AssistantAnswerItem({
   const text = useMemo(() => getItemText(item), [item]);
 
   // 兄弟分支翻页器：复用树数据 children_ids 与 switchNode，原地切换分支；
-  // parentNode.user_content 即该回答对应的用户输入，供重试/编辑分叉使用
+  // 当前节点保存对应的用户输入，父节点是重试和编辑分叉的起点
   const branchSiblings = parentNode?.children_ids ?? [];
   const branchIndex = branchSiblings.indexOf(item.node_id);
 
@@ -53,7 +53,7 @@ export function AssistantAnswerItem({
   };
 
   const showBranchPager = branchSiblings.length > 1 && branchIndex !== -1;
-  const showBranchActions = Boolean(parentNode?.user_content && (onRetry || onEditBranch));
+  const showBranchActions = Boolean(treeNode?.user_content && parentNode && (onRetry || onEditBranch));
   const metaParts = [treeNode?.model_id, formatClockTime(item.created_at)].filter(Boolean);
   const showActionBar = Boolean(onCopy || showBranchPager || showBranchActions || metaParts.length > 0);
 

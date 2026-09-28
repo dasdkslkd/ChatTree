@@ -313,6 +313,20 @@ class SQLiteRunRepository:
             ).fetchall()
         return records_from_sql_rows(rows)
 
+    def reactivate_failed_run(self, run_id: str) -> None:
+        with self.persistence.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT committed_at FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            terminal = conn.execute(
+                "SELECT payload_json FROM run_records WHERE run_id = ? ORDER BY record_index DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if row is None or row["committed_at"] is None or terminal is None or json.loads(terminal["payload_json"])["status"] != "failed":
+                raise ValueError("only a failed run can be retried")
+            conn.execute("UPDATE runs SET committed_at = NULL WHERE id = ?", (run_id,))
+
     def get_tool_result_slice(
         self,
         conversation_id: str,
@@ -420,6 +434,13 @@ class SQLiteRunRepository:
 
             for reference in collect_blob_references(records).values():
                 blobs.register_in_connection(conn, reference)
+            previous_rows = conn.execute(
+                "SELECT record_index, record_type, payload_json FROM run_records WHERE run_id = ? ORDER BY record_index",
+                (run_id,),
+            ).fetchall()
+            if previous_rows:
+                self._record_usage(conn, records_from_sql_rows(previous_rows), sign=-1)
+                conn.execute("DELETE FROM run_records WHERE run_id = ?", (run_id,))
             conn.executemany(
                 """
                 INSERT INTO run_records (
@@ -606,11 +627,14 @@ class SQLiteRunRepository:
                 raise ValueError(f"committed run {run_id} conflicts with journal")
 
     @staticmethod
-    def _record_usage(conn: Any, records: list[dict[str, Any]]) -> None:
+    def _record_usage(conn: Any, records: list[dict[str, Any]], *, sign: int = 1) -> None:
         opened_context = records[0].get("context") if records else {}
         opened_model_id = str((opened_context or {}).get("model_id") or "unknown")
         for record in records:
-            if record.get("record_type") != "message_committed" or record.get("role") != "assistant":
+            if not (
+                record.get("record_type") == "usage_committed"
+                or (record.get("record_type") == "message_committed" and record.get("role") == "assistant")
+            ):
                 continue
             usage = record.get("usage")
             if not isinstance(usage, dict) or not usage:
@@ -628,9 +652,9 @@ class SQLiteRunRepository:
                   model_id, day, calls, input_tokens, output_tokens,
                   total_tokens, cache_hit_tokens, cache_context_tokens, created_at
                 )
-                VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(model_id, day) DO UPDATE SET
-                  calls = calls + 1,
+                  calls = calls + excluded.calls,
                   input_tokens = input_tokens + excluded.input_tokens,
                   output_tokens = output_tokens + excluded.output_tokens,
                   total_tokens = total_tokens + excluded.total_tokens,
@@ -640,11 +664,12 @@ class SQLiteRunRepository:
                 (
                     model_id,
                     day,
-                    input_tokens,
-                    int(usage.get("output_tokens") or 0),
-                    int(usage.get("total_tokens") or 0),
-                    cache_read + cached,
-                    input_tokens + cache_creation + cache_read,
+                    sign,
+                    sign * input_tokens,
+                    sign * int(usage.get("output_tokens") or 0),
+                    sign * int(usage.get("total_tokens") or 0),
+                    sign * (cache_read + cached),
+                    sign * (input_tokens + cache_creation + cache_read),
                     int(created_at),
                 ),
             )

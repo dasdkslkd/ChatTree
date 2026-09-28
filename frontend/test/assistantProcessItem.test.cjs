@@ -48,7 +48,8 @@ function testRunTerminalStatusHasSingleRenderer() {
 }
 
 function testAnswerTimeComesFromEachMessageInsteadOfSharedNode() {
-  const node = { id: 'node-1', model_id: 'mock-model', timestamp: 1788673200 };
+  const node = { id: 'node-1', parent_id: 'root-node', user_content: '本轮输入', model_id: 'mock-model', timestamp: 1788673200 };
+  const root = { id: 'root-node' };
   const module = { exports: {} };
   const compiled = ts.transpileModule(answerSource, {
     compilerOptions: {
@@ -59,7 +60,7 @@ function testAnswerTimeComesFromEachMessageInsteadOfSharedNode() {
   const imports = {
     '@/lib/utils': { cn: (...classes) => classes.filter(Boolean).join(' ') },
     '../../MarkdownContent': { default: ({ children }) => React.createElement('p', null, children) },
-    '../../../store/conversationStore': { useConversationStore: (select) => select({ treeData: { nodes: [node] } }) },
+    '../../../store/conversationStore': { useConversationStore: (select) => select({ treeData: { nodes: [root, node] } }) },
     '../../../store/navigationStore': { useNavigationStore: (select) => select({}) },
     './itemText': require('../src/components/transcript/items/itemText.ts'),
     '../../../utils/time': { formatClockTime },
@@ -76,6 +77,12 @@ function testAnswerTimeComesFromEachMessageInsteadOfSharedNode() {
     const expected = created_at === null ? 'mock-model' : `mock-model · ${formatClockTime(created_at)}`;
     assert.ok(html.includes(`class="msg-action-meta">${expected}</span>`), '同节点回答必须使用各自正式消息的时间，未提交消息不显示时间');
   }
+  const answerWithActions = renderToStaticMarkup(React.createElement(module.exports.AssistantAnswerItem, {
+    item: { type: 'assistant_answer', node_id: node.id, content: '回答', created_at: null },
+    onRetry: () => {}, onEditBranch: () => {},
+  }));
+  assert.match(answerWithActions, /aria-label="重试"/);
+  assert.match(answerWithActions, /aria-label="编辑分叉"/);
 }
 
 function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
@@ -84,10 +91,12 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
     message_id: 'summary-1', content: '完整摘要正文', created_at: 1788686966.6633654,
     covered_node_ids: ['child-1', 'child-2'], covered_direct_child_ids: ['child-1'], coverage_notes: ['覆盖说明'],
   };
+  const treeNodes = [];
   const imports = {
     '@/lib/utils': { cn: (...classes) => classes.filter(Boolean).join(' ') },
     '../MarkdownContent': { default: ({ children }) => React.createElement('p', null, children) },
     '../../utils/time': require('../src/utils/time.ts'),
+    '../../store/conversationStore': { useConversationStore: (select) => select({ treeData: { nodes: treeNodes } }) },
   };
   for (const name of ['AssistantAnswerItem', 'AssistantProcessItem', 'PlanApprovalCard', 'PlanQuestionCard', 'TaskNotificationCard', 'ToolApprovalCard', 'UserMessageItem']) {
     imports[`./items/${name}`] = { [name]: () => null };
@@ -173,7 +182,7 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
       type: 'run_status', status: 'running',
       provider_status: { phase: 'retry_wait', started_at: 100, retry_count: 2, error_code: '503' },
     };
-    const renderStatus = (item) => renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item }));
+    const renderStatus = (item) => renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item, onRetry: () => {} }));
     const waiting = renderStatus(statusItem);
     for (const text of ['等待重试', '已等待 32 秒', '错误码 503', '已重试 2 次']) assert.ok(waiting.includes(text), text);
     now = 135_000;
@@ -184,13 +193,17 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
     const waitingAgain = renderStatus({ ...retrying, provider_status: { ...retrying.provider_status, phase: 'waiting' } });
     for (const text of ['供应商无响应', '已等待 5 秒', '已重试 3 次']) assert.ok(waitingAgain.includes(text), text);
     assert.equal(renderStatus({ ...retrying, provider_status: { ...retrying.provider_status, phase: 'active' } }), '');
+    treeNodes.push({ id: 'answer-node', parent_id: 'user-node', user_content: '原始消息' }, { id: 'user-node' });
     const failed = renderStatus({
-      ...statusItem, status: 'error', message: '供应商响应超时',
+      ...statusItem, node_id: 'answer-node', run_id: 'run-1', status: 'error', message: '供应商响应超时',
       provider_status: { ...statusItem.provider_status, phase: 'error', error_code: 'TIMEOUT' },
     });
     assert.ok(failed.includes('错误码 TIMEOUT'));
     assert.ok(failed.includes('已重试 2 次'));
+    assert.match(failed, /aria-label="重试"/);
     assert.doesNotMatch(failed, /已等待|animate-spin/);
+    assert.doesNotMatch(renderStatus({ ...statusItem, node_id: 'answer-node', status: 'stopped' }), /aria-label="重试"/);
+    assert.doesNotMatch(renderStatus({ ...statusItem, node_id: 'unknown', status: 'error' }), /aria-label="重试"/);
   } finally {
     Date.now = originalNow;
   }

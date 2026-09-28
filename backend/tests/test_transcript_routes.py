@@ -299,11 +299,10 @@ def test_provider_wait_status_survives_snapshot_and_is_removed_before_retry_outp
         assert {"op": "remove", "id": card["id"]} in retry_patch["operations"]
         event = await manager.append_event(run.run_id, {"event_type": "process_content_delta", "text": "，继续输出"})
         output_patch = session.feed(event)
-        assert output_patch["operations"][0]["op"] == "append_text"
-        assert output_patch["operations"][0]["text"] == "，继续输出"
-        assert session.reducer.snapshot()["entries"][-1]["block"]["content"] == "已有内容，继续输出"
+        assert output_patch["operations"][0]["op"] == "upsert"
+        assert session.reducer.snapshot()["entries"][-1]["block"]["content"] == "，继续输出"
         assert not any(op.get("item", {}).get("type") == "run_status" for op in output_patch["operations"])
-        await manager.append_event(run.run_id, _message(manager, "answer", "assistant", "已有内容，继续输出"))
+        await manager.append_event(run.run_id, _message(manager, "answer", "assistant", "，继续输出"))
         await manager.finish_run(run.run_id, RunStatus.COMPLETED)
         assert manager.timeline_snapshot(run.run_id)["state"]["provider_status"] is None
 

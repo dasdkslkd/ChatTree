@@ -2510,36 +2510,50 @@ def test_http_upstream_rejection_before_output_does_not_create_an_assistant(http
     assert runtime.mock_state.errors == runtime.mock_state.stream_request_count == 3
 
 
-def test_http_idle_timeout_resumes_from_persisted_partial_output(http_v3_runtime):
+def test_http_idle_timeout_retries_last_complete_loop_in_same_run(http_v3_runtime):
     runtime = http_v3_runtime
     response = runtime.client.put("/api/v1/config", json={
         "model_transport": {"stream_idle_timeout_seconds": 0.2},
     })
     assert response.status_code == 200
-    runtime.mock_state.config["script"] = "test_stream_resume_tail"
-    conversation = _create_conversation(runtime, "流式超时自动续写")
-    run = _start_run(runtime, conversation, "test8 stop_window=1", "timeout-resume")
-    parent_events = _stream_events(runtime, run["run_id"])
-    discoveries = [event for event in parent_events if event["type"] == "run_discovered"]
-    assert len(discoveries) == 1
-    discovery = discoveries[0]
-    assert discovery["source_run_id"] == run["run_id"]
-    assert discovery["run"]["kind"] == "chat"
-    assert _wait_finished(runtime, run["run_id"])["status"] == "failed"
-    first_records = _records(runtime, run["run_id"])
-    assistant = next(record for record in first_records
-                     if record["record_type"] == "message_committed" and record["role"] == "assistant")
-    assert assistant["content"] == {"inline": "test8 前半段。"}
-    child = runtime.run_repository.get_run(discovery["run"]["run_id"])
-    assert _wait_finished(runtime, child["id"])["status"] == "completed"
-    child = runtime.run_repository.get_run(child["id"])
-    assert child["target_node_id"] == run["target_node_id"]
-    assert child["cancellation_parent_run_id"] == run["run_id"]
-    child_records = _records(runtime, child["id"])
-    child_events = _stream_events(runtime, child["id"])
+    (runtime.home / "hello.txt").write_text("MOCK_RETRY_FIRST_FILE", encoding="utf-8")
+    (runtime.home / "retry.txt").write_text("MOCK_RETRY_SECOND_FILE", encoding="utf-8")
+    conversation = _create_conversation(runtime, "流式超时从完整轮次重试")
+    run = _start_run(runtime, conversation, "test_retry_same_run stop_window=1", "timeout-retry")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    events = _stream_events(runtime, run["run_id"])
+    records = _records(runtime, run["run_id"])
+    assert len(runtime.run_manager.list_runs(conversation["id"])) == 1
+    assert not any(event["type"] == "run_discovered" for event in events)
+    assert any(record["record_type"] == "provider_status" and record["phase"] == "retrying" for record in records)
+    assert [record["ref"] for record in records if record["record_type"] == "tool_result_committed"] == [0, 1]
+    assert [record["role"] for record in records if record["record_type"] == "message_committed"] == [
+        "user", "assistant", "assistant", "assistant",
+    ]
+    assert len([record for record in records if record["record_type"] == "usage_committed"]) == 1
+    expected_tokens = sum(
+        record["usage"]["total_tokens"] for record in records
+        if record["record_type"] == "usage_committed"
+        or (record["record_type"] == "message_committed" and record["role"] == "assistant")
+    )
+    usage = runtime.client.get("/api/v1/usage/stats", params={"period": "total"}).json()["totals"]
+    assert usage["calls"] == 4
+    assert usage["total_tokens"] == expected_tokens
+    node = runtime.chat_manager.get_conversation(conversation["id"]).nodes[run["target_node_id"]]
+    assert node["usage"]["turn_usage"]["total_tokens"] == expected_tokens
+    assert not any("中断的思考不应保留。" in json.dumps(record, ensure_ascii=False) for record in records)
+    assert records[-1]["record_type"] == "run_finished"
+
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 4
+    assert runtime.mock_state.errors == 0
+    retry_messages = requests[2]["messages"]
+    assert [message["content"] for message in retry_messages if message["role"] == "user"][-1] == "test_retry_same_run stop_window=1"
+    assert any(message["role"] == "tool" and "MOCK_RETRY_FIRST_FILE" in message["content"] for message in retry_messages)
+    assert "中断的思考不应保留。" not in json.dumps(retry_messages, ensure_ascii=False)
+    assert "Continue from where you left off." not in json.dumps(retry_messages, ensure_ascii=False)
     items = []
-    # 按页面的顺序消费真实接口增量，无需先加载终态快照或直接查询子运行列表。
-    for event in [*parent_events, *child_events]:
+    for event in events:
         if event["type"] != "transcript_patch":
             continue
         if event["reset"]:
@@ -2555,35 +2569,68 @@ def test_http_idle_timeout_resumes_from_persisted_partial_output(http_v3_runtime
                 items = [item for item in items if item["id"] != operation["item"]["id"]]
                 items.insert(operation["index"], operation["item"])
     live_answers = "".join(item["content"] for item in items if item["type"] == "assistant_answer")
-    assert live_answers == "test8 前半段。自动续写的后半段。"
+    assert live_answers == "同一运行重试完成。"
+    assert "中断的思考不应保留。" not in json.dumps(items, ensure_ascii=False)
     assert not any(item["type"] == "run_status" for item in items)
-    replay = _stream_events(runtime, run["run_id"])
-    assert next(event for event in replay if event["type"] == "run_discovered")["run"]["run_id"] == child["id"]
-    hidden_user = next(record for record in child_records
-                       if record["record_type"] == "message_committed" and record["role"] == "user")
-    assert hidden_user["audience"] == "model"
-    requests = runtime.mock_state.snapshot()["requests"]
-    assert len(requests) == 2
-    continuation = requests[-1]["messages"]
-    assert next(message for message in reversed(continuation) if message["role"] == "user")["content"] == "Continue from where you left off."
-    # 按规范运行顺序保留半段输出，再交给模型新的续写指令。
-    assert continuation[-2]["role"] == "assistant"
-    assert continuation[-2]["content"] == "test8 前半段。"
-    assert continuation[-1] == {"role": "user", "content": "Continue from where you left off."}
     snapshot = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
-    answers = "".join(item["content"] for item in snapshot["items"] if item["type"] == "assistant_answer")
-    assert answers.count("test8 前半段。") == 1
-    assert answers.count("自动续写的后半段。") == 1
-    assert "test8 后半段。" not in answers
-    assert not any(item["type"] == "run_status" for item in snapshot["items"])
-    assert "Continue from where you left off." not in json.dumps(snapshot, ensure_ascii=False)
+    assert snapshot["items"] == items
 
 
-@pytest.mark.parametrize("command,partial,expected_tokens", [
-    ("test9 prompt_tokens=123 completion_tokens=17", "test9 不完整输出。", 140),
-    ("test10", "test10 部分输出。", None),
+@pytest.mark.parametrize("failures,manual_retries,total_calls", [(2, 1, 5), (4, 2, 7)])
+def test_http_manual_retry_reuses_failed_run_and_counts_usage_once(
+    http_v3_runtime, failures, manual_retries, total_calls,
+):
+    runtime = http_v3_runtime
+    response = runtime.client.put("/api/v1/config", json={
+        "model_transport": {"stream_idle_timeout_seconds": 0.2},
+    })
+    assert response.status_code == 200
+    (runtime.home / "hello.txt").write_text("MOCK_RETRY_FIRST_FILE", encoding="utf-8")
+    (runtime.home / "retry.txt").write_text("MOCK_RETRY_SECOND_FILE", encoding="utf-8")
+    conversation = _create_conversation(runtime, "手动重试保留运行编号")
+    run = _start_run(runtime, conversation, f"test_retry_same_run failures={failures} stop_window=1", "manual-retry")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "failed"
+    before = _records(runtime, run["run_id"])
+    assert sum(record["record_type"] == "usage_committed" for record in before) == 2
+    assert runtime.client.get("/api/v1/usage/stats", params={"period": "total"}).json()["totals"]["calls"] == 3
+
+    for attempt in range(manual_retries):
+        retried = runtime.client.post(f"/api/v1/runs/{run['run_id']}/retry")
+        assert retried.status_code == 202
+        assert retried.json()["run_id"] == run["run_id"]
+        assert retried.json()["target_node_id"] == run["target_node_id"]
+        expected_status = "completed" if attempt == manual_retries - 1 else "failed"
+        assert _wait_finished(runtime, run["run_id"])["status"] == expected_status
+    records = _records(runtime, run["run_id"])
+    assert len(runtime.run_manager.list_runs(conversation["id"])) == 1
+    assert len([record for record in records if record["record_type"] == "run_finished"]) == 1
+    assert [record["ref"] for record in records if record["record_type"] == "tool_result_committed"] == [0, 1]
+    assert sum(record["record_type"] == "usage_committed" for record in records) == failures
+    usage_stats = runtime.client.get("/api/v1/usage/stats", params={"period": "total"}).json()["totals"]
+    assert usage_stats["calls"] == total_calls
+    assert usage_stats["total_tokens"] == sum(
+        record["usage"]["total_tokens"] for record in records
+        if record["record_type"] == "usage_committed"
+        or (record["record_type"] == "message_committed" and record["role"] == "assistant")
+    )
+    assert runtime.client.post(f"/api/v1/runs/{run['run_id']}/retry").status_code == 409
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == total_calls
+    assert runtime.mock_state.errors == 0
+    manual_request = requests[-2]["messages"]
+    assert any(message["role"] == "tool" and "MOCK_RETRY_FIRST_FILE" in message["content"] for message in manual_request)
+    assert "中断的思考不应保留。" not in json.dumps(manual_request, ensure_ascii=False)
+    assert "Continue from where you left off." not in json.dumps(manual_request, ensure_ascii=False)
+    snapshot = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
+    assert "同一运行重试完成。" in json.dumps(snapshot, ensure_ascii=False)
+    assert "中断的思考不应保留。" not in json.dumps(snapshot, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("command,expected_tokens", [
+    ("test9 prompt_tokens=123 completion_tokens=17", 140),
+    ("test10", None),
 ])
-def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runtime, command, partial, expected_tokens):
+def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runtime, command, expected_tokens):
     runtime = http_v3_runtime
     conversation = _create_conversation(runtime, "P1 chat failure")
     run = _start_run(runtime, conversation, command, "p1-chat-failed")
@@ -2597,18 +2644,16 @@ def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runt
         record["role"]
         for record in records
         if record["record_type"] == "message_committed"
-    ] == ["user", "assistant"]
-    assistant = next(record for record in records
-                     if record["record_type"] == "message_committed" and record["role"] == "assistant")
-    assert assistant["content"] == {"inline": partial}
+    ] == ["user"]
+    failed_usage = next(record for record in records if record["record_type"] == "usage_committed")
     if expected_tokens is not None:
-        assert assistant["usage"]["total_tokens"] == expected_tokens
-        assert assistant["usage"]["input_tokens"] == 123
-        assert assistant["usage"]["output_tokens"] == 17
+        assert failed_usage["usage"]["total_tokens"] == expected_tokens
+        assert failed_usage["usage"]["input_tokens"] == 123
+        assert failed_usage["usage"]["output_tokens"] == 17
     else:
         # 断流没有上游 usage；保留现有适配器的估算值，不伪造供应商用量。
-        assert assistant["usage"]["total_tokens"] > 0
-        assert assistant["usage"]["output_tokens"] > 0
+        assert failed_usage["usage"]["total_tokens"] > 0
+        assert failed_usage["usage"]["output_tokens"] > 0
     assert records[-1]["record_type"] == "run_finished"
     assert records[-1]["status"] == RunStatus.FAILED.value
     assert runtime.mock_state.stream_request_count == 1
@@ -2617,10 +2662,9 @@ def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runt
         params={"node_id": run["target_node_id"]},
     )
     assert transcript.status_code == 200
-    answer = next(item for item in transcript.json()["items"] if item["type"] == "assistant_answer")
-    assert answer["content"] == partial
+    assert not any(item["type"] == "assistant_answer" for item in transcript.json()["items"])
     reopened = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
-    assert next(item for item in reopened["items"] if item["type"] == "assistant_answer")["content"] == partial
+    assert not any(item["type"] == "assistant_answer" for item in reopened["items"])
     assert transcript.json()["items"][-1]["type"] == "run_status"
     with runtime.persistence.connect() as connection:
         binding = connection.execute(

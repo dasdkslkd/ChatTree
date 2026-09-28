@@ -23,7 +23,7 @@ from .events import (
 )
 from .idempotency import RunIdempotencyConflictError
 from .journal import RunJournal
-from .projector import project_run, terminal_result
+from .projector import project_run, resolve_text, terminal_result
 from .projector import store_text as store_journal_text
 from .public import public_run_dict
 from .repository import MemoryRunRepository, RunRepository
@@ -437,6 +437,43 @@ class RunManager:
         ):
             return await self._finish_run_core(run_id, final_status, error)
 
+    async def reactivate_failed_run(self, run_id: str) -> RunRecord:
+        async with self._lock:
+            stored = self.repository.get_run(run_id)
+            if stored is None or stored.get("kind") != RunKind.CHAT.value or stored.get("status") != RunStatus.FAILED.value:
+                raise ValueError("only a failed chat run can be retried")
+            if self._subscribers.get(run_id):
+                raise ValueError("run subscribers must finish before retry")
+            target_node_id = stored.get("target_node_id")
+            if not target_node_id:
+                raise ValueError("failed chat run is missing its target node")
+            self._assert_target_available_locked(target_node_id)
+            records = self.repository.read_records(run_id)
+            history = [
+                {key: value for key, value in record.items() if key != "record_index"}
+                for record in records[:-1]
+                if record["record_type"] not in {
+                    "provider_status", "run_stop_requested", "run_status_changed",
+                }
+            ]
+            self.journal.create_journal(stored["conversation_id"], run_id, history)
+            try:
+                self.repository.reactivate_failed_run(run_id)
+            except BaseException:
+                self.journal.delete_journal(stored["conversation_id"], run_id)
+                raise
+            previous_stream = self._events.pop(run_id, None)
+            if previous_stream is not None:
+                previous_stream.close()
+            record = self._record_from_opened(run_id, stored["conversation_id"], self._payload_only(records[0]))
+            for item in history[1:]:
+                self._apply_record(record, item)
+            self._runs[run_id] = record
+            self._events[run_id] = self.journal.open_stream()
+            self._stop_events[run_id] = asyncio.Event()
+            self._writers_by_node[str(target_node_id)] = run_id
+            return deepcopy(record)
+
     async def _finish_run_core(
         self,
         run_id: str,
@@ -606,6 +643,9 @@ class RunManager:
         if blobs is None:
             return {"inline": value or ""}
         return store_journal_text(value or "", blobs)
+
+    def resolved_text(self, value: dict[str, Any]) -> str:
+        return resolve_text(value, self._blob_store())
 
     def blob_reference(self, value: str) -> dict[str, Any]:
         blobs = self._blob_store()
@@ -830,9 +870,11 @@ class RunManager:
         for conversation_id, run_id, stored in discovered:
             rows = journal.read_rows(conversation_id, run_id)
             if stored.get("committed_at") is not None:
-                repository.commit_records(run_id, rows)
-                journal.delete_journal(conversation_id, run_id)
-                continue
+                if rows[-1][1] == "run_finished":
+                    repository.commit_records(run_id, rows)
+                    journal.delete_journal(conversation_id, run_id)
+                    continue
+                repository.reactivate_failed_run(run_id)
             if rows[-1][1] != "run_finished":
                 declared = {
                     int(call["ref"])

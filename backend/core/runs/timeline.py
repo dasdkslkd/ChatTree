@@ -154,6 +154,16 @@ class RunTimelineReducer:
         elif event_type == "run_status_changed":
             self.status = str(payload["status"])
         elif event_type == "provider_status":
+            if payload["phase"] == "retrying":
+                self.entries.clear()
+                self.tool_calls.clear()
+                self._tool_call_by_ref.clear()
+                self.result_overrides_by_call_id.clear()
+                self.result_call_ids_seen.clear()
+                self._active_block_type = None
+                self._text_buffer.seek(0)
+                self._text_buffer.truncate()
+                self.answer = ""
             self.provider_status = payload
         elif event_type == "run_stop_requested":
             self.status = "stopping"

@@ -16,6 +16,45 @@ const source = ts.createSourceFile('MainPage.tsx', fs.readFileSync(
   path.join(__dirname, '../src/pages/MainPage.tsx'), 'utf8',
 ), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 
+test('手动重试先刷新规范转录再接收同编号流', async () => {
+  const calls = [];
+  let transcript = stateFromTranscriptSnapshot({
+    conversation_id: 'conv-1', node_id: 'node-1', revision: 0,
+    run_revisions: { 'run-1': null },
+    items: [{ id: 'error', type: 'run_status', conversation_id: 'conv-1', node_id: 'node-1', run_id: 'run-1', status: 'error' }],
+  });
+  const resumedPatch = {
+    type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', run_id: 'run-1',
+    revision: 4, base_revision: 3, reset: false,
+    operations: [{ op: 'upsert', index: 0, item: {
+      id: 'answer', type: 'assistant_answer', conversation_id: 'conv-1', node_id: 'node-1', content: '重试完成',
+    } }],
+  };
+  assert.equal(applyTranscriptPatch(transcript, resumedPatch).status, 'ignored');
+  const retry = loadHook('useCallback', 'streamManager.retryRun(', {
+    streamManager: {
+      async retryRun(runId, onStarted) {
+        calls.push(`retry:${runId}`);
+        await onStarted({ conversation_id: 'conv-1', run_id: runId });
+        const result = applyTranscriptPatch(transcript, resumedPatch);
+        calls.push(`attach:${result.status}`);
+        transcript = result.state;
+      },
+    },
+    transcriptRequestCoordinatorRef: { current: { cancelActive: () => calls.push('cancel') } },
+    refreshVisibleTranscriptSnapshot: async (conversationId) => {
+      calls.push(`snapshot:${conversationId}`);
+      transcript = stateFromTranscriptSnapshot({
+        conversation_id: conversationId, node_id: 'node-1', revision: 3,
+        run_revisions: { 'run-1': 3 }, items: [],
+      });
+    },
+  });
+  await retry({ type: 'run_status', run_id: 'run-1', conversation_id: 'conv-1' });
+  assert.deepEqual(calls, ['retry:run-1', 'cancel', 'snapshot:conv-1', 'attach:applied']);
+  assert.equal(transcript.items[0].content, '重试完成');
+});
+
 // 执行页面真实的回调与订阅副作用，仅替换界面与网络边界，不复制生产分支逻辑。
 function loadHook(hook, marker, bindings) {
   const callbacks = [];

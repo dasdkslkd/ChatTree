@@ -216,7 +216,7 @@ export interface TranscriptActionHandlers {
   onCopyItem?: TranscriptCopyHandler;
   onEditUserMessage?: TranscriptUserMessageActionHandler;
   onDeleteUserMessage?: TranscriptUserMessageDeleteHandler;
-  onRetryAnswer?: (item: AssistantAnswerItem) => void | Promise<void>;
+  onRetry?: (item: AssistantAnswerItem | RunStatusItem) => void | Promise<void>;
   onEditBranchAnswer?: (item: AssistantAnswerItem) => void | Promise<void>;
   planActionPending?: string | null;
   planErrorByItem?: Record<string, string>;

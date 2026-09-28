@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from 'react';
-import { AlertCircle, ChevronRight, Loader2, Scissors, Square } from 'lucide-react';
+import { AlertCircle, ChevronRight, Loader2, RotateCw, Scissors, Square } from 'lucide-react';
 import type { RunStatusItem, TranscriptActionHandlers, TranscriptItem } from '../../types/transcript';
+import { useConversationStore } from '../../store/conversationStore';
 import { AssistantAnswerItem } from './items/AssistantAnswerItem';
 import { AssistantProcessItem } from './items/AssistantProcessItem';
 import { PlanApprovalCard } from './items/PlanApprovalCard';
@@ -33,9 +34,13 @@ function UnknownTranscriptItem({ item }: { item: TranscriptItem }) {
   );
 }
 
-function RunStatusTranscriptItem({ item }: { item: RunStatusItem }) {
+function RunStatusTranscriptItem({ item, onRetry }: { item: RunStatusItem; onRetry?: TranscriptActionHandlers['onRetry'] }) {
   const provider = item.provider_status;
   const waiting = item.status === 'running' && (provider?.phase === 'waiting' || provider?.phase === 'retry_wait');
+  const canRetry = useConversationStore((state) => {
+    const node = state.treeData?.nodes.find((entry) => entry.id === item.node_id);
+    return Boolean(item.run_id && node?.parent_id && node.user_content);
+  });
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!waiting) return;
@@ -65,6 +70,11 @@ function RunStatusTranscriptItem({ item }: { item: RunStatusItem }) {
           {provider?.error_code && ` · 错误码 ${provider.error_code}`}
           {provider && ` · 已重试 ${provider.retry_count} 次`}
         </span>
+        {item.status === 'error' && canRetry && onRetry && (
+          <button type="button" className="msg-action-btn shrink-0" onClick={() => void onRetry(item)} aria-label="重试">
+            <RotateCw />重试
+          </button>
+        )}
       </div>
     </div>
   );
@@ -81,7 +91,7 @@ export const TranscriptItemRenderer = memo(
     onCopyItem,
     onEditUserMessage,
     onDeleteUserMessage,
-    onRetryAnswer,
+    onRetry,
     onEditBranchAnswer,
     planActionPending,
     planErrorByItem,
@@ -103,7 +113,7 @@ export const TranscriptItemRenderer = memo(
         <AssistantAnswerItem
           item={item}
           onCopy={onCopyItem}
-          onRetry={onRetryAnswer}
+          onRetry={onRetry}
           onEditBranch={onEditBranchAnswer}
         />
       );
@@ -170,7 +180,7 @@ export const TranscriptItemRenderer = memo(
         </div>
       );
     case 'run_status':
-      return <RunStatusTranscriptItem item={item} />;
+      return <RunStatusTranscriptItem item={item} onRetry={onRetry} />;
     default:
       return <UnknownTranscriptItem item={item} />;
   }
