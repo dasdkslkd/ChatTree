@@ -138,9 +138,6 @@ export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    setSelectedPath(null);
-    setOpenFiles([]);
-    setActivePath(null);
     if (roots.length === 0) {
       setNodes([]);
       setLoading(false);

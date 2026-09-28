@@ -1143,16 +1143,19 @@ export default function ChatPage() {
     [allProjectGroups, selectedProjectId, defaultWorkspace],
   );
 
-  const fileBrowserRoots = useMemo(() => {
-    const workspace = currentConversation?.workspace
-      || selectedNewConversationWorkspace
-      || defaultWorkspace
-      || null;
-    const roots = workspace?.workspace_roots?.length
-      ? workspace.workspace_roots
-      : (workspace?.cwd ? [workspace.cwd] : []);
-    return [...new Set(roots.filter(Boolean))];
-  }, [currentConversation?.workspace, selectedNewConversationWorkspace, defaultWorkspace]);
+  const fileBrowserWorkspace = currentConversation?.workspace
+    || selectedNewConversationWorkspace
+    || defaultWorkspace
+    || null;
+  const fileBrowserProjectId = fileBrowserWorkspace?.project_id
+    || encodeProjectId(fileBrowserWorkspace?.cwd || '');
+  const fileBrowserRootsKey = JSON.stringify(fileBrowserWorkspace?.workspace_roots?.length
+    ? fileBrowserWorkspace.workspace_roots
+    : (fileBrowserWorkspace?.cwd ? [fileBrowserWorkspace.cwd] : []));
+  const fileBrowserRoots = useMemo(
+    () => [...new Set((JSON.parse(fileBrowserRootsKey) as string[]).filter(Boolean))],
+    [fileBrowserRootsKey],
+  );
 
   useEffect(() => {
     if (!allProjectGroups.length) return;
@@ -3272,14 +3275,14 @@ export default function ChatPage() {
         )}
       </section>
 
-      {/* Right outline (only in chat mode, collapsible) */}
-      {chatViewMode === 'chat' && (
-        <aside
+      {/* Right panel */}
+      <aside
           className={cn(
             'app-right-panel flex flex-col shrink-0 transition-[width] duration-200 overflow-hidden',
             resizingSidebar === 'right' && 'is-resizing',
           )}
           style={{
+            display: chatViewMode === 'chat' ? undefined : 'none',
             width: `${outlineCollapsed ? 56 : activeRightPanelWidth}px`,
             background: 'var(--bg-surface)',
             borderLeft: '0.5px solid var(--border)',
@@ -3393,17 +3396,7 @@ export default function ChatPage() {
                 </div>
               ) : rightPanelView === 'tasks' ? (
                 renderTaskPanel()
-              ) : rightPanelView === 'files' ? (
-                <div className="flex min-h-0 flex-1 flex-col">
-                  {fileBrowserRoots.length > 0 ? (
-                    <FileBrowser roots={fileBrowserRoots} />
-                  ) : (
-                    <div className="px-3 py-4 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
-                      暂无可浏览的项目目录。
-                    </div>
-                  )}
-                </div>
-              ) : selectedSideRunItem ? (
+              ) : rightPanelView === 'files' ? null : selectedSideRunItem ? (
                 <div className="flex min-h-0 flex-1 flex-col">
                   <div className="flex shrink-0 items-center gap-2 px-3 pb-3">
                     <Button
@@ -3498,8 +3491,19 @@ export default function ChatPage() {
               )}
             </>
           )}
+          <div
+            className="flex min-h-0 flex-1 flex-col"
+            style={{ display: outlineCollapsed || rightPanelView !== 'files' ? 'none' : undefined }}
+          >
+            {fileBrowserRoots.length > 0 ? (
+              <FileBrowser key={fileBrowserProjectId} roots={fileBrowserRoots} />
+            ) : (
+              <div className="px-3 py-4 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+                暂无可浏览的项目目录。
+              </div>
+            )}
+          </div>
         </aside>
-      )}
 
       {/* Rename dialog */}
       <Dialog open={renameDialogOpen} onOpenChange={(open) => !open && handleRenameCancel()}>
