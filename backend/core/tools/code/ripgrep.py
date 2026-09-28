@@ -461,7 +461,10 @@ def _glob_files_with_rg(
             offset=offset,
         ), None)
 
-    argv = [str(rg_path), "--files", "--color", "never", "--no-config"]
+    rg_root = workspace._containing_root(root) or root
+    root_prefix = root.relative_to(rg_root).as_posix()
+    literal_root = re.sub(r"([\\*?{}\[\]!])", r"\\\1", root_prefix)
+    argv = [str(rg_path), "--files", "--color", "never", "--no-config", "--no-follow", "--hidden"]
     if sort == "path" and files_only:
         argv.extend(["--sort", "path"])
     if respect_gitignore:
@@ -473,14 +476,33 @@ def _glob_files_with_rg(
         ])
     else:
         argv.append("--no-ignore")
-    if include_hidden:
-        argv.append("--hidden")
+    if not include_hidden:
+        hidden_root = "" if root_prefix == "." else f"/{literal_root}"
+        argv.extend(["--glob", f"!{hidden_root}/**/.*"])
     ignore_matcher = common._GitIgnoreMatcher.for_root(root, workspace)
     rg_patterns = [common._glob_for_search_root(workspace, root, pattern) for pattern in patterns]
     rg_exclude_globs = [
         common._glob_for_search_root(workspace, root, pattern)
         for pattern in exclude_globs
     ]
+    basenames = [pattern.rsplit("/", 1)[-1] for pattern in rg_patterns]
+    if basenames and all(
+        name and name not in {"*", "**"} and not any(char in name for char in "[]{}\\")
+        for name in basenames
+    ):
+        for name in dict.fromkeys(basenames):
+            argv.extend(["--type-add", f"chattreeglob:{name}"])
+        argv.extend(["--type", "chattreeglob"])
+    for pattern in rg_exclude_globs:
+        if not any(char in pattern for char in "[]{}\\"):
+            native_pattern = pattern if root_prefix == "." else f"{literal_root}/{pattern}"
+            argv.extend(["--glob", f"!/{native_pattern}"])
+    if not workspace.config.unrestricted:
+        for protected in workspace.config.protected_paths:
+            target = (protected if protected.is_absolute() else rg_root / protected).resolve()
+            if target.is_relative_to(rg_root):
+                literal = re.sub(r"([\\*?{}\[\]!])", r"\\\1", target.relative_to(rg_root).as_posix())
+                argv.extend(["--glob", f"!/{literal}", "--glob", f"!/{literal}/**"])
     scan_roots = common._glob_scan_roots(
         root, rg_patterns, workspace, exclude_globs=rg_exclude_globs,
         include_hidden=include_hidden, respect_gitignore=respect_gitignore,
@@ -494,10 +516,10 @@ def _glob_files_with_rg(
     if all("**" not in pattern for pattern in rg_patterns):
         argv.extend([
             "--max-depth",
-            str(max(len(pattern.split("/")) for pattern in rg_patterns)
-                - min(len(path.relative_to(root).parts) for path in scan_roots)),
+            str(len(root.relative_to(rg_root).parts)
+                + max(len(pattern.split("/")) for pattern in rg_patterns)),
         ])
-    argv.extend(["--", *(path.relative_to(root).as_posix() for path in scan_roots)])
+    argv.extend(["--", "."])
 
     matches: List[Path] = []
     seen: set[Path] = set()
@@ -531,17 +553,11 @@ def _glob_files_with_rg(
 
     def add_candidate(candidate: Path) -> bool:
         nonlocal observed_count, stopped_early, stopped_for_page
+        if not candidate.is_relative_to(root):
+            return False
         if candidate in seen:
             return False
         seen.add(candidate)
-        if files_only and not candidate.is_file():
-            return False
-        if not files_only and not (candidate.is_file() or candidate.is_dir()):
-            return False
-        if not workspace.is_visible(candidate):
-            return False
-        if respect_gitignore and ignore_matcher.matches(candidate):
-            return False
         if any(
             common._matches_glob(candidate, pattern, root=root)
             for pattern in rg_exclude_globs
@@ -571,7 +587,7 @@ def _glob_files_with_rg(
     try:
         proc = subprocess.Popen(
             argv,
-            cwd=str(root),
+            cwd=str(rg_root),
             env=common._shell_env(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -671,11 +687,7 @@ def _glob_files_with_rg(
                 continue
             scanned_entries += 1
             emit_progress()
-            try:
-                resolved = (root / relative_text).resolve()
-            except OSError:
-                continue
-            if add_candidate(resolved):
+            if add_candidate(rg_root / relative_text):
                 break
     finally:
         if timed_out or stopped_early:

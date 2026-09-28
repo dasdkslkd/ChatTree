@@ -38,6 +38,11 @@ def load(payload: str):
     return json.loads(payload)
 
 
+def require_rg():
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep is not installed")
+
+
 def test_default_code_workspace_uses_chattree_home(monkeypatch, tmp_path):
     home = tmp_path / "chattree-home"
     monkeypatch.setenv("CHATTREE_HOME", str(home))
@@ -162,7 +167,7 @@ def test_run_command_default_initial_wait_is_900_seconds(tmp_path):
 
 
 def test_glob_lists_workspace_files_and_hides_protected_paths(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+    require_rg()
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("print('hi')", encoding="utf-8")
     (tmp_path / "empty").mkdir()
@@ -176,8 +181,40 @@ def test_glob_lists_workspace_files_and_hides_protected_paths(tmp_path, monkeypa
     assert result["truncated"] is False
 
 
+def test_glob_ripgrep_excludes_configured_protected_directory(tmp_path):
+    require_rg()
+    (tmp_path / "protected").mkdir()
+    (tmp_path / "protected" / "secret.txt").write_text("secret", encoding="utf-8")
+    (tmp_path / "visible.txt").write_text("visible", encoding="utf-8")
+    tool = ListFilesTool(make_config(tmp_path, protected_paths=["protected"]))
+
+    result = load(run(tool.execute(
+        pattern="**/*.txt",
+        include_hidden=True,
+        respect_gitignore=False,
+    )))
+
+    assert result["files"] == ["visible.txt"]
+    assert result["scanned_entries"] == 1
+
+
+def test_glob_subdirectory_respects_workspace_ignore_rules(tmp_path):
+    require_rg()
+    workspace = tmp_path / "workspace"
+    (workspace / "src").mkdir(parents=True)
+    (tmp_path / ".gitignore").write_text("workspace/src/keep.py\n", encoding="utf-8")
+    (workspace / ".gitignore").write_text("src/skip.py\n", encoding="utf-8")
+    (workspace / "src" / "skip.py").write_text("skip", encoding="utf-8")
+    (workspace / "src" / "keep.py").write_text("keep", encoding="utf-8")
+    tool = ListFilesTool(make_config(workspace))
+
+    result = load(run(tool.execute(path="src", pattern="*.py", sort="path")))
+
+    assert result["files"] == ["src/keep.py"]
+
+
 def test_glob_recursive_listing_is_bounded_by_limit(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+    require_rg()
     (tmp_path / "src").mkdir()
     (tmp_path / "empty").mkdir()
     for index in range(100):
@@ -186,7 +223,7 @@ def test_glob_recursive_listing_is_bounded_by_limit(tmp_path, monkeypatch):
 
     result = load(run(tool.execute(path=".", limit=10)))
 
-    assert result["engine"] == "python"
+    assert result["engine"] == "rg"
     assert len(result["files"]) == 10
     assert result["truncated"] is True
     assert result["next_offset"] == 10
@@ -196,7 +233,7 @@ def test_glob_recursive_listing_is_bounded_by_limit(tmp_path, monkeypatch):
 
 
 def test_glob_supports_path_regex_and_excludes(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+    require_rg()
     (tmp_path / ".hidden.py").write_text("print('hi')", encoding="utf-8")
     (tmp_path / "skip.py").write_text("print('skip')", encoding="utf-8")
     (tmp_path / "nested").mkdir()
@@ -248,7 +285,8 @@ def test_glob_uses_ripgrep_by_default_and_documents_parameters(tmp_path, monkeyp
     assert args[:4] == [str(fake_rg), "--files", "--color", "never"]
     assert "--no-ignore" in args
     assert "--hidden" in args
-    assert "--glob" not in args
+    assert "--type-add" in args
+    assert "--glob" in args
     assert kwargs["cwd"] == str(tmp_path)
     assert "do not use a `query` argument" in tool.description
     assert "total_known" in tool.description
@@ -322,7 +360,7 @@ def test_glob_ripgrep_matches_workspace_relative_path_patterns(tmp_path, monkeyp
     fake_rg = tmp_path / "rg.exe"
 
     def fake_popen(args, **kwargs):
-        assert "--glob" not in args
+        assert "--type-add" in args
         return FakePopen(
             args,
             stdout_text="backend/core/tools/code_tools.py\nbackend/core/tools/notes.txt\n",
@@ -339,36 +377,28 @@ def test_glob_ripgrep_matches_workspace_relative_path_patterns(tmp_path, monkeyp
     assert result["files"] == ["backend/core/tools/code_tools.py"]
 
 
-def test_glob_python_fallback_matches_workspace_relative_path_patterns(tmp_path, monkeypatch):
+def test_glob_requires_ripgrep(tmp_path, monkeypatch):
     monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
-    (tmp_path / "backend" / "core" / "tools").mkdir(parents=True)
-    (tmp_path / "backend" / "core" / "tools" / "code_tools.py").write_text("x", encoding="utf-8")
-    (tmp_path / "backend" / "core" / "tools" / "notes.txt").write_text("x", encoding="utf-8")
-    (tmp_path / "README.md").write_text("root", encoding="utf-8")
     tool = ListFilesTool(make_config(tmp_path))
 
-    path_pattern = load(run(tool.execute(path=".", pattern=r"backend\core\tools\*.py", limit=10)))
-    default_pattern = load(run(tool.execute(path=".", limit=10)))
-
-    assert path_pattern["engine"] == "python"
-    assert path_pattern["files"] == ["backend/core/tools/code_tools.py"]
-    assert "README.md" in default_pattern["files"]
+    result = load(run(tool.execute(path=".")))
+    assert result["error"]["type"] == "ripgrep_failed"
 
 
 def test_glob_double_star_matches_root_files_like_ripgrep(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+    require_rg()
     (tmp_path / "main.py").write_text("root", encoding="utf-8")
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "mod.py").write_text("nested", encoding="utf-8")
     tool = ListFilesTool(make_config(tmp_path))
 
-    result = load(run(tool.execute(path=".", pattern="**/*.py", limit=10)))
+    result = load(run(tool.execute(path=".", pattern="**/*.py", sort="path", limit=10)))
 
     assert result["files"] == ["main.py", "pkg/mod.py"]
 
 
 def test_glob_star_matches_direct_children_only(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+    require_rg()
     (tmp_path / "root.txt").write_text("root", encoding="utf-8")
     (tmp_path / "nested").mkdir()
     (tmp_path / "nested" / "deep.txt").write_text("deep", encoding="utf-8")
@@ -405,7 +435,7 @@ def test_glob_ripgrep_filters_direct_pattern_without_positive_glob(tmp_path, mon
     result = load(run(tool.execute(path=".", pattern="*", sort="path", limit=10)))
 
     assert result["files"] == ["root.txt"]
-    assert "--glob" not in calls[0]
+    assert "--no-follow" in calls[0]
     assert "--no-ignore" not in calls[0]
     assert "--no-ignore-dot" in calls[0]
     assert calls[0][calls[0].index("--max-depth") + 1] == "1"
@@ -413,6 +443,7 @@ def test_glob_ripgrep_filters_direct_pattern_without_positive_glob(tmp_path, mon
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
 def test_glob_real_ripgrep_matches_python_ignore_and_hidden_rules(tmp_path, monkeypatch):
+    require_rg()
     (tmp_path / ".git" / "info").mkdir(parents=True)
     (tmp_path / ".git" / "info" / "exclude").write_text(
         "local-secret.py\n",
@@ -441,24 +472,15 @@ def test_glob_real_ripgrep_matches_python_ignore_and_hidden_rules(tmp_path, monk
         sort="path",
         limit=20,
     )))
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
-    python_result = load(run(tool.execute(
-        path=".",
-        pattern="**/*.py",
-        sort="path",
-        limit=20,
-    )))
-
     assert rg_result["files"] == [
         "global-secret.py",
         "nested/keep.py",
         "visible.py",
     ]
-    assert python_result["files"] == rg_result["files"]
 
 
-def test_glob_python_fallback_skips_unresolvable_entries(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+def test_glob_does_not_resolve_ripgrep_results(tmp_path, monkeypatch):
+    require_rg()
     good = tmp_path / "good.txt"
     broken = tmp_path / "broken-link"
     good.write_text("good", encoding="utf-8")
@@ -475,11 +497,11 @@ def test_glob_python_fallback_skips_unresolvable_entries(tmp_path, monkeypatch):
 
     result = load(run(tool.execute(path=".", pattern="*", sort="path", limit=10)))
 
-    assert result["files"] == ["good.txt"]
+    assert result["files"] == ["broken-link", "good.txt"]
 
 
-def test_glob_python_fallback_prunes_ignored_and_excluded_directories(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+def test_glob_native_scan_prunes_ignored_and_excluded_directories(tmp_path, monkeypatch):
+    require_rg()
     (tmp_path / ".gitignore").write_text("ignored/\n", encoding="utf-8")
     (tmp_path / "ignored").mkdir()
     (tmp_path / "ignored" / "ignored-child.txt").write_text("ignored", encoding="utf-8")
@@ -519,7 +541,7 @@ def test_glob_python_fallback_prunes_ignored_and_excluded_directories(tmp_path, 
 
 
 def test_glob_gitignore_star_does_not_cross_directories(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+    require_rg()
     (tmp_path / ".git" / "info").mkdir(parents=True)
     (tmp_path / ".git" / "info" / "exclude").write_text(
         "local-secret.txt\n",
@@ -566,7 +588,7 @@ def test_glob_uses_ripgrep_for_directory_listing(tmp_path, monkeypatch):
     assert "README.md" in result["files"]
     assert result["total_known"] is True
     assert calls
-    assert "--glob" not in calls[0][0]
+    assert "--no-follow" in calls[0][0]
     assert calls[0][0][calls[0][0].index("--max-depth") + 1] == "1"
 
 
@@ -607,12 +629,8 @@ def test_glob_timeout_returns_error_without_python_rescan(tmp_path, monkeypatch)
         processes.append(process)
         return process
 
-    def unexpected_python(**kwargs):
-        pytest.fail("Timed-out search must not restart in Python")
-
     monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: tmp_path / "rg.exe")
     monkeypatch.setattr(subprocess, "Popen", hanging_popen)
-    monkeypatch.setattr(code_python_fallback, "_glob_files_python", unexpected_python)
     tool = ListFilesTool(make_config(tmp_path, command_timeout_seconds=1))
 
     result = load(run(tool.execute(path=".", files_only=True, limit=10)))
@@ -623,7 +641,7 @@ def test_glob_timeout_returns_error_without_python_rescan(tmp_path, monkeypatch)
 
 
 def test_glob_observation_events_do_not_change_result(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+    require_rg()
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("print('hi')", encoding="utf-8")
     tool = ListFilesTool(make_config(tmp_path))
@@ -676,7 +694,7 @@ def test_tool_manager_preserves_glob_pattern_argument(tmp_path, monkeypatch):
     assert result["engine"] == "rg"
     assert result["files"] == ["src/app.py"]
     args, _kwargs = calls[0]
-    assert "--glob" not in args
+    assert "--type-add" in args
 
 
 def test_tool_manager_normalizes_glob_single_argument_wildcard_as_pattern(tmp_path, monkeypatch):
@@ -686,7 +704,7 @@ def test_tool_manager_normalizes_glob_single_argument_wildcard_as_pattern(tmp_pa
 
     def fake_popen(args, **kwargs):
         assert kwargs["cwd"] == str(tmp_path)
-        assert "--glob" not in args
+        assert "--type-add" in args
         return FakePopen(args, stdout_text="backend/core/tools/code_tools.py\n", **kwargs)
 
     monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: fake_rg)

@@ -18,13 +18,13 @@ def execute(tool, **kwargs):
     return json.loads(asyncio.run(tool.execute(**kwargs)))
 
 
-@pytest.fixture(params=["rg", "python"])
+@pytest.fixture
 def engine(request, monkeypatch):
     executable = shutil.which("rg")
-    if request.param == "rg" and executable is None:
+    if executable is None:
         pytest.skip("ripgrep is not installed")
-    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: Path(executable) if request.param == "rg" else None)
-    return request.param
+    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: Path(executable))
+    return "rg"
 
 
 def config(root):
@@ -36,7 +36,7 @@ def test_default_search_budget_is_five_minutes(tmp_path):
     assert CodeToolConfig(workspace_roots=[tmp_path], protected_paths=[]).command_timeout_seconds == 300
 
 
-def test_fixed_prefix_never_visits_unrelated_subtrees(tmp_path, monkeypatch, engine):
+def test_fixed_prefix_avoids_python_resolution_of_unrelated_subtrees(tmp_path, monkeypatch, engine):
     for directory in ["unrelated/deep", "tmp/target/nested"]:
         (tmp_path / directory).mkdir(parents=True)
     for name in ["tmp/target/a.txt", "tmp/target/nested/b.txt", "unrelated/deep/noise.txt"]:
@@ -55,7 +55,7 @@ def test_fixed_prefix_never_visits_unrelated_subtrees(tmp_path, monkeypatch, eng
 
     def popen(argv, **kwargs):
         assert kwargs["cwd"] == str(tmp_path)
-        assert argv[-1] == "tmp/target"
+        assert argv[-1] == ("." if argv[1] == "--files" else "tmp/target")
         return original_popen(argv, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve)
@@ -67,8 +67,7 @@ def test_fixed_prefix_never_visits_unrelated_subtrees(tmp_path, monkeypatch, eng
     assert result["engine"] == engine
     found = execute(SearchFilesTool(config(tmp_path)), pattern="needle", glob="tmp/target/**/*.txt", output="files")
     assert set(found["files"]) == set(result["files"])
-    if engine == "python":
-        assert visited == [tmp_path / "tmp/target"] * 2
+    assert visited == []
 
 
 def test_multiple_prefixes_keep_sort_pagination_and_directory_results(tmp_path, engine):
@@ -112,11 +111,7 @@ def test_grep_prefix_does_not_treat_native_glob_alternatives_as_literal(tmp_path
     assert set(result["files"]) == {"src/a/file.txt", "src/b/file.txt"}
 
 
-@pytest.mark.parametrize("tool_class,params", [
-    (ListFilesTool, {"pattern": "**/*.missing"}),
-    (SearchFilesTool, {"pattern": "needle", "glob": "**/*.missing"}),
-])
-def test_python_budget_expires_even_without_matches(tmp_path, monkeypatch, tool_class, params):
+def test_python_grep_budget_expires_even_without_matches(tmp_path, monkeypatch):
     now = [1000.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
     for module in [common, list_files, search_files]:
@@ -128,7 +123,7 @@ def test_python_budget_expires_even_without_matches(tmp_path, monkeypatch, tool_
         yield str(tmp_path), [], ["irrelevant.txt"]
 
     monkeypatch.setattr(python_fallback.os, "walk", walk)
-    result = execute(tool_class(config(tmp_path)), **params)
+    result = execute(SearchFilesTool(config(tmp_path)), pattern="needle", glob="**/*.missing")
     assert result["error"]["type"] == "search_timeout"
     assert "files" not in result
 
@@ -156,7 +151,7 @@ def test_rg_keeps_full_five_minute_budget(tmp_path, monkeypatch, elapsed, succes
         assert result["error"]["type"] == "ripgrep_timeout"
 
 
-def test_missing_executable_does_not_reset_budget(tmp_path, monkeypatch):
+def test_missing_executable_fails_without_python_scan(tmp_path, monkeypatch):
     now = [1000.0]
     clock = SimpleNamespace(monotonic=lambda: now[0])
     for module in [common, list_files, ripgrep]:
@@ -169,7 +164,7 @@ def test_missing_executable_does_not_reset_budget(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ripgrep.subprocess, "Popen", popen)
     result = execute(ListFilesTool(config(tmp_path)), pattern="**/*")
-    assert result["error"]["type"] == "search_timeout"
+    assert result["error"]["type"] == "ripgrep_failed"
 
 
 def test_prefix_cannot_follow_directory_symlink_outside_workspace(tmp_path, engine):

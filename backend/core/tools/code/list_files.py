@@ -5,7 +5,7 @@ import re
 import time
 from typing import Any, Dict
 
-from . import common, python_fallback, ripgrep
+from . import common, ripgrep
 
 
 class ListFilesTool(common._CodeTool):
@@ -107,61 +107,24 @@ class ListFilesTool(common._CodeTool):
             },
         )
         rg_path = ripgrep._resolve_ripgrep_executable()
-        fallback_reason = "ripgrep_not_installed" if rg_path is None else None
-        if rg_path is not None:
-            rg_result, fallback_reason = ripgrep._glob_files_with_rg(
-                rg_path=rg_path,
-                workspace=self.workspace,
-                root=root,
-                patterns=patterns,
-                path_regex=compiled_path_regex,
-                files_only=files_only,
-                respect_gitignore=respect_gitignore,
-                include_hidden=include_hidden,
-                exclude_globs=exclude_globs,
-                sort=sort,
-                limit=limit,
-                offset=offset,
-                deadline=deadline,
-                event_sink=event_sink,
-            )
-            if rg_result is not None:
-                return common._json(rg_result)
-            if fallback_reason != "ripgrep_not_installed":
-                return common._ripgrep_error(fallback_reason)
-
-        common._emit_tool_observation(
-            event_sink,
-            "tool_progress",
-            status="running",
-            progress={"phase": "python_fallback", "reason": fallback_reason},
-        )
-        payload = python_fallback._glob_files_python(
+        if rg_path is None:
+            return common._ripgrep_error("ripgrep_not_installed")
+        rg_result, error_reason = ripgrep._glob_files_with_rg(
+            rg_path=rg_path,
             workspace=self.workspace,
             root=root,
             patterns=patterns,
             path_regex=compiled_path_regex,
+            files_only=files_only,
             respect_gitignore=respect_gitignore,
             include_hidden=include_hidden,
-            files_only=files_only,
             exclude_globs=exclude_globs,
             sort=sort,
             limit=limit,
             offset=offset,
             deadline=deadline,
+            event_sink=event_sink,
         )
-        if fallback_reason:
-            payload["fallback_reason"] = fallback_reason
-        common._emit_tool_observation(
-            event_sink,
-            "tool_progress",
-            status="running",
-            progress={
-                "phase": "complete",
-                "engine": "python",
-                "scanned_entries": payload.get("scanned_entries"),
-                "matched_entries": payload.get("observed_count"),
-                "truncated": payload.get("truncated"),
-            },
-        )
-        return common._json(payload)
+        if rg_result is None:
+            return common._ripgrep_error(error_reason)
+        return common._json(rg_result)

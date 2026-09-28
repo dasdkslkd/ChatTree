@@ -6,7 +6,6 @@ from backend.core.chat.chat_manager import ChatManager
 from backend.core.chat.tool_result_format import apply_round_tool_result_budget
 from backend.core.config.config import cfg
 from backend.core.config.types import Message, Role
-from backend.core.tools.code import python_fallback as code_python_fallback
 from backend.core.tools.code import ripgrep as code_ripgrep
 from backend.core.tools.code import CodeToolConfig, ListFilesTool
 from backend.core.tools.security.capabilities import ToolCapability
@@ -323,9 +322,9 @@ def test_execute_tool_calls_keeps_mutating_tools_as_order_barriers(monkeypatch):
 def test_glob_tool_sync_work_runs_off_event_loop(monkeypatch, tmp_path):
     (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
 
-    def slow_glob_python(**kwargs):
+    def slow_glob_rg(**kwargs):
         time.sleep(0.2)
-        return {
+        return ({
             "root": ".",
             "files": ["a.txt"],
             "count": 1,
@@ -334,13 +333,13 @@ def test_glob_tool_sync_work_runs_off_event_loop(monkeypatch, tmp_path):
             "observed_count": 1,
             "truncated": False,
             "next_offset": None,
-            "engine": "python",
+            "engine": "rg",
             "sort": kwargs["sort"],
             "scanned_entries": 1,
-        }
+        }, None)
 
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
-    monkeypatch.setattr(code_python_fallback, "_glob_files_python", slow_glob_python)
+    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: tmp_path / "rg.exe")
+    monkeypatch.setattr(code_ripgrep, "_glob_files_with_rg", slow_glob_rg)
     tool = ListFilesTool(CodeToolConfig.from_dict({
         "workspace_roots": [str(tmp_path)],
         "command_timeout_seconds": 1,
