@@ -29,7 +29,7 @@ import {
   DropdownMenuItem,
 } from '@/components/ui/dropdown-menu';
 import {
-  Plus, X, MoreHorizontal, ChevronRight, Square, Bell,
+  Plus, X, MoreHorizontal, ChevronRight, Square, Bell, ArrowDown,
   Check, Pencil, Loader2, Network, MessageSquare, FileText, Download, FolderOpen, Search, Settings, Trash2,
   PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, ArrowLeft, Folder,
 } from 'lucide-react';
@@ -220,6 +220,7 @@ export default function ChatPage() {
   const [resizingSidebar, setResizingSidebar] = useState<SidebarResizeSide | null>(null);
   const [scrollPositions, setScrollPositions] = useState<Record<string, number>>({});
   const [isScrolling, setIsScrolling] = useState(false);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [composerHeight, setComposerHeight] = useState(0);
   const [editValue, setEditValue] = useState<string | null>(null);
   const [editTargetNodeId, setEditTargetNodeId] = useState<string | null>(null);
@@ -449,11 +450,11 @@ export default function ChatPage() {
     setQueuedMessages(next);
   }, []);
 
-  const isAtBottom = useCallback(() => {
+  const isAtBottom = useCallback((threshold = 48) => {
     if (!historyRef.current) return true;
     const { scrollTop, scrollHeight, clientHeight } = historyRef.current;
     // 滚底阈值 48px：用户上翻阅读时不被自动滚动打断
-    return scrollHeight - scrollTop - clientHeight <= 48;
+    return scrollHeight - scrollTop - clientHeight <= threshold;
   }, []);
 
   const scrollToBottom = useCallback(() => {
@@ -465,6 +466,7 @@ export default function ChatPage() {
   const handleScroll = useCallback(() => {
     setIsScrolling(true);
     autoScrollRef.current = isAtBottom();
+    setShowScrollToBottom(!isAtBottom(160));
     if (scrollTimeoutRef.current) clearTimeout(scrollTimeoutRef.current);
     scrollTimeoutRef.current = window.setTimeout(() => setIsScrolling(false), 1000);
   }, [isAtBottom]);
@@ -1885,10 +1887,11 @@ export default function ChatPage() {
     if (!container || !content) return;
     const observer = new ResizeObserver(() => {
       if (autoScrollRef.current) container.scrollTop = container.scrollHeight;
+      setShowScrollToBottom(!isAtBottom(160));
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [currentConversation?.id]);
+  }, [currentConversation?.id, isAtBottom]);
 
   // 输入框高度变化后若处于底部则继续贴底，避免增高后遮挡最后一条消息
   useLayoutEffect(() => {
@@ -3235,6 +3238,22 @@ export default function ChatPage() {
                   background: 'linear-gradient(180deg, color-mix(in srgb, var(--bg-surface) 0%, transparent), var(--bg-surface) 72%)',
                 }}
               />
+              {showScrollToBottom && (
+                <Button
+                  variant="outline"
+                  size="icon-lg"
+                  className="absolute left-1/2 z-10 -translate-x-1/2 rounded-full shadow-md"
+                  style={{ bottom: composerHeight + 32, background: 'var(--bg-surface)' }}
+                  onClick={() => {
+                    autoScrollRef.current = true;
+                    scrollToBottom();
+                    setShowScrollToBottom(false);
+                  }}
+                  aria-label="跳转到最新消息"
+                >
+                  <ArrowDown className="size-5" />
+                </Button>
+              )}
               <footer ref={composerRef} className="absolute bottom-4 left-1/2 -translate-x-1/2 max-w-[calc(100%-48px)] z-10" style={{ width: 'min(var(--content-max-width), 100%)' }}>
                 <ChatInput
                   key={`${currentConversation?.id ?? 'new'}:${editTargetNodeId ?? ''}:${editValue ?? ''}`}
