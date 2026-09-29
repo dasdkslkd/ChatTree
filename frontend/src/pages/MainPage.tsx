@@ -2986,7 +2986,6 @@ export default function ChatPage() {
                         <div className="min-w-0 flex flex-1 items-center gap-0.5">
                           <FolderOpen className="h-4 w-4 shrink-0" />
                           <span className="app-project-name">{group.label}</span>
-                          <span className="app-project-count">{group.conversations.length}</span>
                         </div>
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>

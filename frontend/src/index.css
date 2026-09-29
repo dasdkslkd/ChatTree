@@ -535,26 +535,6 @@
   font-weight: 600;
 }
 
-.app-project-count {
-  margin-left: auto;
-  min-width: 18px;
-  height: 18px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--bg-button-tertiary-hover) 85%, transparent);
-  color: var(--fg-tertiary);
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.app-project-row.is-active .app-project-count {
-  background: color-mix(in srgb, var(--bg-input) 82%, var(--accent-soft) 18%);
-  color: var(--icon-accent);
-}
-
 .app-session-list {
   padding: 2px 0 5px 16px;
 }
