@@ -223,6 +223,8 @@ async def list_active_runs(
 ):
     runs = []
     for run in run_manager.list_active(conversation_id):
+        if run_manager.repository.is_conversation_deleted(str(run["conversation_id"])):
+            continue
         item = _public_run_payload(run, run_manager)
         run_id = item.get("run_id")
         item["node_id"] = item.get("target_node_id")

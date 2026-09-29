@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import shutil
+from time import time_ns
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 
 from backend.core.home import resolve_chattree_home
 from .schema import CURRENT_SCHEMA_VERSION, SCHEMA_SQL
@@ -49,13 +51,148 @@ class SQLitePersistence:
                 raise RuntimeError(
                     "检测到不受支持的旧版 ChatTree 数据库"
                     f"（schema={version}，需要={CURRENT_SCHEMA_VERSION}）。"
-                    "V3 不会自动迁移或删除现有数据；请先备份并显式清理旧开发数据。"
+                    "V3 不会自动迁移或删除现有数据；请停止服务后使用 upgrade-storage 显式升级受支持的存储版本。"
                 )
             else:
                 conn.executescript(SCHEMA_SQL)
             self._apply_storage_pragmas(conn)
         finally:
             conn.close()
+
+    def upgrade(self) -> Path:
+        """停服并持有用户目录锁时，将第五版存储一次性升级；保留完整数据库备份。"""
+        from backend.core.runs.projector import collect_blob_references
+
+        conn = sqlite3.connect(self.db_path.as_uri() + "?mode=rw", uri=True)
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != 5:
+                raise RuntimeError(f"存储升级只接受第五版数据库，实际为 {version}")
+            self.backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = self.backup_dir / f"schema-5-{time_ns()}.sqlite"
+            backup = sqlite3.connect(backup_path)
+            try:
+                conn.backup(backup)
+            finally:
+                backup.close()
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.executescript(
+                "BEGIN IMMEDIATE; ALTER TABLE conversations ADD COLUMN deleted_at REAL;"
+                + SCHEMA_SQL
+            )
+            references = set()
+            for run_id, payload in conn.execute("SELECT run_id, payload_json FROM run_records"):
+                references.update(
+                    (run_id, blob_id)
+                    for blob_id in collect_blob_references(json.loads(payload))
+                )
+            conn.executemany(
+                "INSERT INTO run_blob_refs (run_id, blob_id) VALUES (?, ?)", references
+            )
+            conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
+            conn.commit()
+            return backup_path
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def purge_deleted_conversation_batch(self, *, batch_size: int = 32768) -> bool:
+        """准入锁内且无活动运行时，定向清理一批；删除标记本身是持久化待办。"""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conversation = conn.execute(
+                "SELECT id FROM conversations WHERE deleted_at IS NOT NULL "
+                "ORDER BY deleted_at, id LIMIT 1"
+            ).fetchone()
+            if conversation is None:
+                return False
+            conversation_id = str(conversation["id"])
+            remaining = batch_size
+            # 先移除指向运行和节点的业务引用，避免每删一条历史都更新同一批引用。
+            for table in ("plans", "task_notifications", "active_task_steps", "active_tasks"):
+                blob_column = ", detail_blob_id" if table in {"active_tasks", "active_task_steps"} else ""
+                rows = conn.execute(
+                    f"SELECT rowid{blob_column} FROM {table} WHERE conversation_id = ? LIMIT ?",
+                    (conversation_id, remaining),
+                ).fetchall()
+                conn.executemany(f"DELETE FROM {table} WHERE rowid = ?", [(row[0],) for row in rows])
+                if blob_column:
+                    self._reclaim_blob_ids(conn, {str(row[1]) for row in rows if row[1]})
+                remaining -= len(rows)
+                if not remaining:
+                    return True
+
+            # 一次事务可清理多个短运行；大运行仍按剩余行数截断。
+            while remaining:
+                run = conn.execute(
+                    "SELECT id FROM runs WHERE conversation_id = ? ORDER BY committed_at, created_at LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                if run is None:
+                    break
+                run_id = str(run["id"])
+                deleted = conn.execute(
+                    "DELETE FROM run_records WHERE rowid IN "
+                    "(SELECT rowid FROM run_records WHERE run_id = ? LIMIT ?)",
+                    (run_id, remaining),
+                ).rowcount
+                remaining -= deleted
+                if not remaining:
+                    return True
+                blob_ids = [str(row[0]) for row in conn.execute(
+                    "SELECT blob_id FROM run_blob_refs WHERE run_id = ? LIMIT ?",
+                    (run_id, remaining),
+                )]
+                conn.executemany(
+                    "DELETE FROM run_blob_refs WHERE run_id = ? AND blob_id = ?",
+                    [(run_id, blob_id) for blob_id in blob_ids],
+                )
+                self._reclaim_blob_ids(conn, blob_ids)
+                remaining -= len(blob_ids)
+                if not remaining:
+                    return True
+                conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+                remaining -= 1
+            if not remaining:
+                return True
+
+            # 从最深层移除节点，在剩余预算内继续；长链不会触发递归级联。
+            while remaining:
+                deleted = conn.execute(
+                    "DELETE FROM nodes WHERE id IN (SELECT id FROM nodes "
+                    "WHERE conversation_id = ? AND depth = "
+                    "(SELECT MAX(depth) FROM nodes WHERE conversation_id = ?) LIMIT ?)",
+                    (conversation_id, conversation_id, remaining),
+                ).rowcount
+                if not deleted:
+                    break
+                remaining -= deleted
+            if not remaining:
+                return True
+            directory = (self.home / "conversations" / conversation_id).resolve()
+            if directory.parent != (self.home / "conversations").resolve():
+                raise ValueError("对话目录越界")
+            if directory.exists():
+                shutil.rmtree(directory)
+            conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            return True
+
+    def _reclaim_blob_ids(self, conn: sqlite3.Connection, blob_ids: Iterable[str]) -> None:
+        for blob_id in blob_ids:
+            row = conn.execute(
+                """
+                DELETE FROM blobs WHERE id = ?
+                  AND NOT EXISTS (SELECT 1 FROM run_blob_refs WHERE blob_id = blobs.id)
+                  AND NOT EXISTS (SELECT 1 FROM active_tasks WHERE detail_blob_id = blobs.id)
+                  AND NOT EXISTS (SELECT 1 FROM active_task_steps WHERE detail_blob_id = blobs.id)
+                RETURNING id
+                """,
+                (blob_id,),
+            ).fetchone()
+            if row is not None:
+                (self.blobs_dir / blob_id[:2] / f"{blob_id}.gz").unlink(missing_ok=True)
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -82,19 +219,22 @@ class SQLitePersistence:
 
     def reclaim_blobs(self, *, compact: bool = False) -> int:
         """按真实外键引用回收 Blob；不维护容易漂移的引用计数。"""
+        if compact:
+            while self.purge_deleted_conversation_batch():
+                pass
         with self.connect() as conn:
             referenced = {
                 str(row[0])
                 for row in conn.execute(
                     """
+                    SELECT blob_id FROM run_blob_refs
+                    UNION
                     SELECT detail_blob_id FROM active_tasks WHERE detail_blob_id IS NOT NULL
                     UNION
                     SELECT detail_blob_id FROM active_task_steps WHERE detail_blob_id IS NOT NULL
                     """
                 ).fetchall()
             }
-            for row in conn.execute("SELECT payload_json FROM run_records").fetchall():
-                self._collect_blob_ids(json.loads(str(row[0])), referenced)
             for journal_path in (self.home / "conversations").glob("*/runs/*.jsonl"):
                 for raw_line in journal_path.read_text(encoding="utf-8").splitlines():
                     row = json.loads(raw_line)

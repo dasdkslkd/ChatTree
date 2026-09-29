@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from backend.api.dependencies import require_visible_conversation
 from backend.api.errors import ErrorEnvelope
 from backend.api.routes import (
     agents,
@@ -54,7 +55,7 @@ _BUSINESS_ROUTERS = (
 )
 
 def _build_business_router() -> APIRouter:
-    router = APIRouter()
+    router = APIRouter(dependencies=[Depends(require_visible_conversation)])
     for child_router, tags in _BUSINESS_ROUTERS:
         router.include_router(child_router, tags=tags)
     return router

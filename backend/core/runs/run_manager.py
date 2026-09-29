@@ -21,7 +21,7 @@ from .events import (
     canonical_run_record,
     indexed_stream_event,
 )
-from .idempotency import RunIdempotencyConflictError
+from .idempotency import RunIdempotencyConflictError, RunReferenceNotFoundError
 from .journal import RunJournal
 from .projector import project_run, resolve_text, terminal_result
 from .projector import store_text as store_journal_text
@@ -200,6 +200,8 @@ class RunManager:
         ):
             async with self._lock:
                 self._ensure_creation_admitted_locked(run_kind, metadata)
+                if self.repository.is_conversation_deleted(conversation_id):
+                    raise RunReferenceNotFoundError("conversation_id", conversation_id)
                 self._assert_target_available_locked(target_node_id)
                 run_id = f"run_{uuid.uuid4().hex}"
                 created_at = time()
@@ -447,6 +449,8 @@ class RunManager:
             target_node_id = stored.get("target_node_id")
             if not target_node_id:
                 raise ValueError("failed chat run is missing its target node")
+            if self.repository.is_conversation_deleted(str(stored["conversation_id"])):
+                raise RunReferenceNotFoundError("conversation_id", str(stored["conversation_id"]))
             self._assert_target_available_locked(target_node_id)
             records = self.repository.read_records(run_id)
             history = [
@@ -841,6 +845,9 @@ class RunManager:
         discovered: list[tuple[str, str, dict[str, Any]]] = []
         for path in journal.list_run_files():
             conversation_id, run_id = journal.ids_from_path(path)
+            if repository.is_conversation_deleted(conversation_id):
+                journal.delete_journal(conversation_id, run_id)
+                continue
             journal_ids.add(run_id)
             opened_record = journal.read_opened(conversation_id, run_id)
             opened = cls._payload_only(opened_record)

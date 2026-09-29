@@ -4,6 +4,7 @@ from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 import asyncio
 import logging
+import json
 from pathlib import Path
 
 from backend.api.dependencies import get_chat_manager, get_config_manager, get_run_manager, get_transcript_assembler
@@ -17,6 +18,7 @@ from backend.core.projects import (
     project_id_for_workspace,
     workspace_project_path,
 )
+from backend.api.routes.run_control import schedule_conversation_cleanup
 from backend.core.runs import RunManager
 from backend.core.transcript import TranscriptAssembler
 from backend.core.workspace import build_default_workspace, normalize_workspace
@@ -261,6 +263,7 @@ async def update_project_config(
 @router.post("/projects/history/delete", response_model=Dict[str, Any])
 async def delete_project_history(
     request: ProjectHistoryDeleteRequest,
+    http_request: Request,
     chat_manager: ChatManager = Depends(get_chat_manager),
     run_manager: RunManager = Depends(get_run_manager),
     config_manager: Config = Depends(get_config_manager),
@@ -306,6 +309,8 @@ async def delete_project_history(
             continue
         chat_manager.delete_conversation(str(conversation_id))
         deleted.append(str(conversation_id))
+    if deleted:
+        schedule_conversation_cleanup(http_request.app)
     return {
         "project_path": target_path,
         "deleted_count": len(deleted),
@@ -359,6 +364,8 @@ async def delete_project(
     tool_manager = getattr(http_request.app.state, "tool_manager", None)
     if tool_manager is not None and hasattr(tool_manager, "_config"):
         tool_manager._config = config_manager.data
+    if deleted:
+        schedule_conversation_cleanup(http_request.app)
     return {
         "project_path": path,
         "deleted_count": len(deleted),
@@ -420,15 +427,19 @@ async def list_conversations(chat_manager: ChatManager = Depends(get_chat_manage
 @router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
+    http_request: Request,
     chat_manager: ChatManager = Depends(get_chat_manager),
     config_manager: Config = Depends(get_config_manager),
 ):
     """删除对话"""
     try:
-        conversation = chat_manager.get_conversation(conversation_id)
-        if conversation is not None:
-            _remember_workspace_project(config_manager, conversation.metadata.get("workspace"))
+        try:
+            conversation = chat_manager.chat_repository.get_conversation(conversation_id)
+        except KeyError:
+            return {"message": "对话已删除"}
+        _remember_workspace_project(config_manager, json.loads(conversation["workspace_json"] or "null"))
         chat_manager.delete_conversation(conversation_id)
+        schedule_conversation_cleanup(http_request.app)
         return {"message": "对话已删除"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

@@ -35,6 +35,13 @@ class SQLiteRunRepository:
         self.persistence = persistence
         self.task_repository = task_repository
 
+    def is_conversation_deleted(self, conversation_id: str) -> bool:
+        with self.persistence.connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND deleted_at IS NOT NULL",
+                (conversation_id,),
+            ).fetchone() is not None
+
     def create_or_get_run(
         self,
         conversation_id: str,
@@ -56,6 +63,11 @@ class SQLiteRunRepository:
         try:
             with self.persistence.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if conn.execute(
+                    "SELECT 1 FROM conversations WHERE id = ? AND deleted_at IS NULL",
+                    (conversation_id,),
+                ).fetchone() is None:
+                    raise RunReferenceNotFoundError("conversation_id", conversation_id)
                 conn.execute(
                     """
                     INSERT INTO runs (
@@ -134,7 +146,8 @@ class SQLiteRunRepository:
     def get_run_by_idempotency_key(self, idempotency_key: str) -> dict[str, Any] | None:
         with self.persistence.connect() as conn:
             row = conn.execute(
-                f"SELECT {RUN_COLUMNS} FROM runs WHERE idempotency_key = ?",
+                f"SELECT {RUN_COLUMNS} FROM runs WHERE idempotency_key = ? "
+                "AND conversation_id IN (SELECT id FROM conversations WHERE deleted_at IS NULL)",
                 (idempotency_key,),
             ).fetchone()
         return self._materialize_row(row) if row is not None else None
@@ -149,13 +162,11 @@ class SQLiteRunRepository:
     ) -> None:
         with self.persistence.connect() as conn:
             conversation = conn.execute(
-                "SELECT id FROM conversations WHERE id = ?", (conversation_id,)
+                "SELECT id FROM conversations WHERE id = ? AND deleted_at IS NULL", (conversation_id,)
             ).fetchone()
             if conversation is None:
                 self._raise_missing_or_wrong_type_reference(
-                    conn,
-                    reference_kind="conversation_id",
-                    reference_id=conversation_id,
+                    conn, reference_kind="conversation_id", reference_id=conversation_id,
                 )
             if anchor_node_id is not None:
                 row = conn.execute(
@@ -245,7 +256,9 @@ class SQLiteRunRepository:
     ) -> list[dict[str, Any]]:
         if node_ids == []:
             return []
-        where = "" if conversation_id is None else "WHERE conversation_id = ?"
+        where = "WHERE conversation_id IN (SELECT id FROM conversations WHERE deleted_at IS NULL)"
+        if conversation_id is not None:
+            where += " AND conversation_id = ?"
         params: tuple[Any, ...] = () if conversation_id is None else (conversation_id,)
         if node_ids is not None:
             where += (" AND " if where else "WHERE ") + (
@@ -288,7 +301,7 @@ class SQLiteRunRepository:
         return result
 
     def list_active(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
-        where = "committed_at IS NULL"
+        where = "committed_at IS NULL AND conversation_id IN (SELECT id FROM conversations WHERE deleted_at IS NULL)"
         params: tuple[Any, ...] = ()
         if conversation_id is not None:
             where += " AND conversation_id = ?"
@@ -317,7 +330,8 @@ class SQLiteRunRepository:
         with self.persistence.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT committed_at FROM runs WHERE id = ?", (run_id,)
+                "SELECT committed_at FROM runs WHERE id = ? AND conversation_id IN "
+                "(SELECT id FROM conversations WHERE deleted_at IS NULL)", (run_id,)
             ).fetchone()
             terminal = conn.execute(
                 "SELECT payload_json FROM run_records WHERE run_id = ? ORDER BY record_index DESC LIMIT 1",
@@ -432,8 +446,14 @@ class SQLiteRunRepository:
                 self._assert_existing_records(conn, run_id, rows)
                 return self._project_committed_in_connection(conn, run_row)
 
-            for reference in collect_blob_references(records).values():
+            references = collect_blob_references(records)
+            for reference in references.values():
                 blobs.register_in_connection(conn, reference)
+            conn.execute("DELETE FROM run_blob_refs WHERE run_id = ?", (run_id,))
+            conn.executemany(
+                "INSERT INTO run_blob_refs (run_id, blob_id) VALUES (?, ?)",
+                [(run_id, blob_id) for blob_id in references],
+            )
             previous_rows = conn.execute(
                 "SELECT record_index, record_type, payload_json FROM run_records WHERE run_id = ? ORDER BY record_index",
                 (run_id,),
@@ -702,7 +722,7 @@ class SQLiteRunRepository:
     ) -> None:
         existing = conn.execute(
             """
-            SELECT 1 FROM conversations WHERE id = ?
+            SELECT 1 FROM conversations WHERE id = ? AND deleted_at IS NULL
             UNION ALL
             SELECT 1 FROM nodes WHERE id = ?
             UNION ALL

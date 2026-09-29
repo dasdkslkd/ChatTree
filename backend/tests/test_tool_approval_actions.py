@@ -5,11 +5,13 @@ from fastapi.testclient import TestClient
 
 import backend.api.routes.tool_approvals as tool_approval_routes
 from backend.api.errors import install_error_handlers
+from backend.core.runs.repository import MemoryRunRepository
 
 
 def _client(manager) -> TestClient:
     app = FastAPI()
     app.state.approval_manager = manager
+    app.state.run_manager = SimpleNamespace(repository=MemoryRunRepository())
     install_error_handlers(app)
     app.include_router(tool_approval_routes.router)
     return TestClient(app, raise_server_exceptions=False)

@@ -40,6 +40,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _serve(args)
     if command == "start":
         return _start(args)
+    if command == "upgrade-storage":
+        return _upgrade_storage(args)
     if command == "perf-report":
         return _perf_report(args)
     parser.print_help()
@@ -63,6 +65,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="start ChatTree Server as a detached background process",
     )
     _add_server_options(start, allow_auto_port=True)
+
+    upgrade = subparsers.add_parser("upgrade-storage", help="停服备份并升级第五版存储")
+    upgrade.add_argument("--home", required=True, help="需要升级的用户数据目录")
 
     perf_report = subparsers.add_parser(
         "perf-report",
@@ -160,6 +165,20 @@ def _tcp_port_or_auto(value: str | int) -> int:
 def _apply_home(home: str | None) -> None:
     if home:
         os.environ["CHATTREE_HOME"] = str(Path(home).expanduser().resolve())
+
+
+def _upgrade_storage(args: argparse.Namespace) -> int:
+    from backend.core.persistence.database import SQLitePersistence
+
+    persistence = SQLitePersistence(args.home)
+    home_lock = ServerHomeLock(persistence.home)
+    home_lock.acquire()
+    try:
+        backup = persistence.upgrade()
+    finally:
+        home_lock.release()
+    print(json.dumps({"backup": str(backup)}, ensure_ascii=False))
+    return 0
 
 
 def _serve(args: argparse.Namespace) -> int:

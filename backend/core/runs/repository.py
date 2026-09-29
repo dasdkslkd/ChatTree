@@ -25,6 +25,7 @@ class RunRepository(Protocol):
         focus_target_node: bool = True,
     ) -> tuple[dict[str, Any], bool]: ...
 
+    def is_conversation_deleted(self, conversation_id: str) -> bool: ...
     def get_run(self, run_id: str) -> dict[str, Any] | None: ...
     def get_run_by_idempotency_key(self, idempotency_key: str) -> dict[str, Any] | None: ...
     def list_runs(self, conversation_id: str | None = None) -> list[dict[str, Any]]: ...
@@ -40,6 +41,9 @@ class MemoryRunRepository:
     """只用于测试和嵌入式运行的 V3 存储契约。"""
 
     manages_task_bindings = False
+
+    def is_conversation_deleted(self, conversation_id: str) -> bool:
+        return False
 
     def __init__(self) -> None:
         self._runs: dict[str, dict[str, Any]] = {}

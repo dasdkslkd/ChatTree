@@ -71,7 +71,7 @@ class ChatRepository:
         multi_agent_mode: str | None = None,
     ) -> str:
         with self.persistence.connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT INTO conversations (
                   id, title, provider_id, model_id, reasoning_effort,
@@ -91,6 +91,7 @@ class ChatRepository:
                   multi_agent_mode = COALESCE(excluded.multi_agent_mode, conversations.multi_agent_mode),
                   workspace_json = COALESCE(excluded.workspace_json, conversations.workspace_json),
                   updated_at = strftime('%s', 'now')
+                WHERE conversations.deleted_at IS NULL
                 """,
                 (
                     conversation_id,
@@ -103,12 +104,14 @@ class ChatRepository:
                     self._json_field(workspace),
                 ),
             )
+        if not cursor.rowcount:
+            raise KeyError(conversation_id)
         return conversation_id
 
     def get_conversation(self, conversation_id: str) -> dict[str, Any]:
         with self.persistence.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+                "SELECT * FROM conversations WHERE id = ? AND deleted_at IS NULL", (conversation_id,)
             ).fetchone()
         if row is None:
             raise KeyError(conversation_id)
@@ -121,6 +124,7 @@ class ChatRepository:
                 SELECT conversations.*, COUNT(nodes.id) AS node_count
                 FROM conversations
                 LEFT JOIN nodes ON nodes.conversation_id = conversations.id
+                WHERE conversations.deleted_at IS NULL
                 GROUP BY conversations.id
                 ORDER BY conversations.updated_at DESC, conversations.created_at DESC
                 """
@@ -173,7 +177,7 @@ class ChatRepository:
             values.append(value)
         with self.persistence.connect() as conn:
             cursor = conn.execute(
-                f"UPDATE conversations SET {', '.join(assignments)} WHERE id = ?",
+                f"UPDATE conversations SET {', '.join(assignments)} WHERE id = ? AND deleted_at IS NULL",
                 (*values, conversation_id),
             )
         return cursor.rowcount > 0
@@ -181,12 +185,10 @@ class ChatRepository:
     def delete_conversation(self, conversation_id: str) -> bool:
         with self.persistence.connect() as conn:
             cursor = conn.execute(
-                "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+                "UPDATE conversations SET deleted_at = strftime('%s','now') "
+                "WHERE id = ? AND deleted_at IS NULL", (conversation_id,)
             )
-        if cursor.rowcount:
-            self.persistence.reclaim_blobs()
-            return True
-        return False
+        return cursor.rowcount > 0
 
     def create_node(
         self,
@@ -221,6 +223,12 @@ class ChatRepository:
         child_order: int = 0,
         focus: bool = True,
     ) -> None:
+        conversation = conn.execute(
+            "SELECT root_node_id FROM conversations WHERE id = ? AND deleted_at IS NULL",
+            (conversation_id,),
+        ).fetchone()
+        if conversation is None:
+            raise KeyError(conversation_id)
         existing = conn.execute(
             "SELECT id FROM nodes WHERE conversation_id = ? AND id = ?",
             (conversation_id, node_id),
@@ -229,12 +237,6 @@ class ChatRepository:
             if focus:
                 cls._focus_node(conn, conversation_id, node_id)
             return
-        conversation = conn.execute(
-            "SELECT root_node_id FROM conversations WHERE id = ?",
-            (conversation_id,),
-        ).fetchone()
-        if conversation is None:
-            raise KeyError(conversation_id)
         if (
             parent_id is None
             and conversation["root_node_id"] is not None
@@ -311,6 +313,7 @@ class ChatRepository:
             )
 
     def list_nodes(self, conversation_id: str, *, tip_node_id: str | None = None) -> list[dict[str, Any]]:
+        self.get_conversation(conversation_id)
         # 节点投影依赖祖先的用量与权限，但不依赖兄弟分支的运行历史。
         branch = "" if tip_node_id is None else """
             WITH RECURSIVE branch(id, parent_id) AS (

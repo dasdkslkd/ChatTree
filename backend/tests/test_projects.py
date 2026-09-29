@@ -200,6 +200,8 @@ def test_delete_project_removes_config_and_history(monkeypatch, tmp_path):
     app.state.tool_manager = SimpleNamespace(_config=config_data)
     # 避免写入全局 cfg 单例
     monkeypatch.setattr(conversations_route, "cfg", SimpleNamespace())
+    scheduled = []
+    monkeypatch.setattr(conversations_route, "schedule_conversation_cleanup", scheduled.append)
     install_error_handlers(app)
     app.include_router(conversations_route.router, prefix="/api/v1")
     client = TestClient(app)
@@ -207,6 +209,7 @@ def test_delete_project_removes_config_and_history(monkeypatch, tmp_path):
     resp = client.delete(f"/api/v1/projects/{project_a}")
     assert resp.status_code == 200
     assert resp.json()["deleted_ids"] == ["c1"]
+    assert scheduled == [app]
     # 该项目配置被删除，其它项目保留
     assert project_a not in config_data["projects"]
     assert project_b in config_data["projects"]

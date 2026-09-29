@@ -137,7 +137,7 @@ def test_store_text_content_keeps_short_text_inline(tmp_path: Path):
     assert stored.size == len("short text".encode("utf-8"))
 
 
-def test_delete_conversation_reclaims_unreferenced_blob(tmp_path: Path):
+def test_delete_conversation_defers_unrelated_blob_reclamation(tmp_path: Path):
     persistence = SQLitePersistence(tmp_path)
     persistence.initialize()
     repository = ChatRepository(persistence)
@@ -150,6 +150,8 @@ def test_delete_conversation_reclaims_unreferenced_blob(tmp_path: Path):
     blob_path = persistence.home / row["path"]
 
     assert repository.delete_conversation(conversation_id) is True
+    assert blob_path.exists()
+    assert persistence.reclaim_blobs() == 1
 
     with persistence.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 0

@@ -433,8 +433,7 @@ class ChatManager:
     def delete_conversation(self, conversation_id: str):
         """删除对话"""
         if self.chat_repository is not None:
-            with suppress(Exception):
-                self.chat_repository.delete_conversation(conversation_id)
+            self.chat_repository.delete_conversation(conversation_id)
         if self.current_conversation and self.current_conversation.metadata["id"] == conversation_id:
             self.current_conversation = None
 
@@ -1178,7 +1177,6 @@ class ChatManager:
         self,
         *,
         conversation_id: str,
-        conversation: Conversation,
         new_node: Dict[str, Any],
         target_provider: str,
         target_model: str,
@@ -1208,17 +1206,6 @@ class ChatManager:
                     completion_timestamp,
                 )
                 self.chat_repository.save(latest)
-            else:
-                self._set_conversation_model_metadata(
-                    conversation,
-                    provider_id=target_provider,
-                    model_id=target_model,
-                )
-                conversation.metadata["updated_at"] = max(
-                    int(conversation.metadata.get("updated_at") or 0),
-                    completion_timestamp,
-                )
-                self.chat_repository.save(conversation)
         self._active_controllers.pop(new_node["id"], None)
 
     async def send_message_stream(
@@ -2369,7 +2356,6 @@ class ChatManager:
             text_buffers.close()
             await self._finalize_assistant_turn(
                 conversation_id=conversation_id,
-                conversation=conversation,
                 new_node=new_node,
                 target_provider=target_provider,
                 target_model=target_model,

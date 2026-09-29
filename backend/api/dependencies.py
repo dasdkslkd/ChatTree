@@ -5,6 +5,28 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+async def require_visible_conversation(request: Request) -> None:
+    """统一阻止通过对话、运行及工具结果入口访问已删除的历史。"""
+    conversation_id = request.path_params.get("conversation_id") or request.query_params.get("conversation_id")
+    run_id = request.path_params.get("run_id")
+    if not conversation_id and not run_id:
+        return
+    persistence = get_persistence(request)
+    with persistence.connect() as conn:
+        if run_id:
+            deleted = conn.execute(
+                "SELECT 1 FROM runs r JOIN conversations c ON c.id = r.conversation_id "
+                "WHERE r.id = ? AND c.deleted_at IS NOT NULL", (run_id,),
+            ).fetchone()
+        else:
+            deleted = conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ? AND deleted_at IS NOT NULL",
+                (conversation_id,),
+            ).fetchone()
+    if deleted:
+        raise HTTPException(status_code=404, detail="对话不存在")
+
+
 def get_chat_manager(request: Request):
     """获取聊天管理器"""
     try:

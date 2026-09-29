@@ -15,6 +15,7 @@ REQUIRED_TABLES = {
     "runs",
     "node_runs",
     "run_records",
+    "run_blob_refs",
     "plans",
     "active_tasks",
     "active_task_steps",

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 
 SCHEMA_SQL = """
@@ -36,9 +36,13 @@ CREATE TABLE IF NOT EXISTS conversations (
   multi_agent_mode TEXT NOT NULL DEFAULT 'explicit_request_only',
   workspace_json TEXT,
   settings_json TEXT,
+  deleted_at REAL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_conversations_deleted
+  ON conversations(deleted_at, id) WHERE deleted_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,
@@ -54,6 +58,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 
 CREATE INDEX IF NOT EXISTS idx_nodes_conversation_parent
   ON nodes(conversation_id, parent_id, child_order);
+CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_single_root_per_conversation
   ON nodes(conversation_id)
   WHERE parent_id IS NULL;
@@ -106,6 +111,13 @@ CREATE TABLE IF NOT EXISTS run_records (
 
 CREATE INDEX IF NOT EXISTS idx_run_records_type_run_index
   ON run_records(record_type, run_id, record_index);
+
+CREATE TABLE IF NOT EXISTS run_blob_refs (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  blob_id TEXT NOT NULL REFERENCES blobs(id),
+  PRIMARY KEY (run_id, blob_id)
+);
+CREATE INDEX IF NOT EXISTS idx_run_blob_refs_blob ON run_blob_refs(blob_id, run_id);
 
 CREATE TABLE IF NOT EXISTS plans (
   id TEXT PRIMARY KEY,
@@ -170,6 +182,9 @@ CREATE TABLE IF NOT EXISTS active_task_steps (
     REFERENCES runs(conversation_id, id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_active_tasks_blob ON active_tasks(detail_blob_id);
+CREATE INDEX IF NOT EXISTS idx_active_task_steps_blob ON active_task_steps(detail_blob_id);
+
 CREATE TABLE IF NOT EXISTS task_run_bindings (
   run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -219,6 +234,18 @@ CREATE INDEX IF NOT EXISTS idx_task_notifications_conversation_status
   ON task_notifications(conversation_id, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_task_notifications_delivery_node
   ON task_notifications(delivery_node_id, updated_at);
+
+-- 物理删除按外键定位引用行，不能为每个运行扫描其他对话的业务表。
+CREATE INDEX IF NOT EXISTS idx_node_runs_node ON node_runs(node_id);
+CREATE INDEX IF NOT EXISTS idx_plans_entered_node ON plans(entered_node_id);
+CREATE INDEX IF NOT EXISTS idx_plans_blocking_node ON plans(blocking_node_id);
+CREATE INDEX IF NOT EXISTS idx_plans_entered_run ON plans(entered_run_id);
+CREATE INDEX IF NOT EXISTS idx_plans_approved_run ON plans(approved_run_id);
+CREATE INDEX IF NOT EXISTS idx_plans_blocking_run ON plans(blocking_run_id);
+CREATE INDEX IF NOT EXISTS idx_active_tasks_created_run ON active_tasks(created_by_run_id);
+CREATE INDEX IF NOT EXISTS idx_active_task_steps_evidence_run ON active_task_steps(evidence_run_id);
+CREATE INDEX IF NOT EXISTS idx_task_notifications_source_run ON task_notifications(source_run_id);
+CREATE INDEX IF NOT EXISTS idx_task_notifications_delivery_run ON task_notifications(delivery_run_id);
 
 CREATE TABLE IF NOT EXISTS usage_stats (
   model_id TEXT NOT NULL,

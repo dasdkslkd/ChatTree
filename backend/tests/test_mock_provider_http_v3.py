@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from backend.api.errors import RequestBoundaryMiddleware, install_error_handlers
 from backend.api.router import api_v1_router
+from backend.api.routes.run_control import schedule_conversation_cleanup
 from backend.core.agents import AgentMailbox, SubagentExecutor
 from backend.core.capabilities.registry import CapabilityRegistry
 from backend.core.capabilities.skill_loader import load_skill_file
@@ -41,6 +42,7 @@ from backend.core.runs import (
     RunStatus,
     canonical_run_record,
 )
+from backend.core.server.admission import MutationAdmission
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.tasks import ActiveTaskService
@@ -1630,6 +1632,44 @@ def test_p0_16_stop_while_approval_pending_cancels_without_execution(
     )
     assert result["status"] == "cancelled"
     assert "尚未开始执行" in result["output"]
+
+
+def test_http_delete_pending_approval_commits_cancellation_before_cleanup(http_v3_runtime):
+    runtime = http_v3_runtime
+    runtime.app.state.mutation_admission = MutationAdmission()
+    runtime.app.state.conversation_cleanup_task = None
+    captured = []
+
+    def capture_terminal(finished):
+        assert finished["committed_at"] is not None
+        captured.extend(_records(runtime, finished["run_id"]))
+
+    runtime.run_manager.add_finish_listener(capture_terminal)
+    runtime.run_manager.add_finish_listener(lambda _: schedule_conversation_cleanup(runtime.app))
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, "test_approval_side_effect", "delete-pending-approval")
+    pending = _wait_value(lambda: runtime.approval_manager.list_pending(conversation["id"]))[0]
+
+    response = runtime.client.delete(f"/api/v1/conversations/{conversation['id']}")
+    assert response.status_code == 200
+    assert runtime.client.get(f"/api/v1/runs/{run['run_id']}").status_code == 404
+    _wait_value(lambda: captured)
+    _wait_value(lambda: runtime.app.state.conversation_cleanup_task.done())
+    assert runtime.app.state.conversation_cleanup_task.exception() is None
+    assert captured[-1]["record_type"] == "run_finished"
+    assert captured[-1]["status"] == "cancelled"
+    results = [record for record in captured if record["record_type"] == "tool_result_committed"]
+    assert len(results) == 1
+    assert results[0]["status"] == "cancelled"
+    assert not any(record["record_type"] == "tool_execution_started" for record in captured)
+    assert runtime.approval_manager.get(pending["id"]) is None
+    assert not (runtime.home / "approval-marker.txt").exists()
+    assert runtime.run_manager.journal.list_run_files() == []
+    assert runtime.run_manager.list_active() == []
+    with runtime.persistence.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM run_records").fetchone()[0] == 0
 
 
 def test_p0_16a_stop_during_tool_execution_records_unknown_side_effect(

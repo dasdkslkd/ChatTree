@@ -41,7 +41,7 @@ class TranscriptAssembler:
     ) -> dict[str, Any]:
         with self.persistence.connect() as conn:
             conversation = conn.execute(
-                "SELECT id, current_node_id, root_node_id FROM conversations WHERE id = ?",
+                "SELECT id, current_node_id, root_node_id FROM conversations WHERE id = ? AND deleted_at IS NULL",
                 (conversation_id,),
             ).fetchone()
             if conversation is None:

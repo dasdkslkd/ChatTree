@@ -16,6 +16,7 @@ if sys.platform == "win32":
 
 # ---------- 导入路由 ----------
 from backend.api.router import api_v1_router
+from backend.api.routes.run_control import schedule_conversation_cleanup
 from backend.api.errors import (
     RequestBoundaryMiddleware,
     error_response,
@@ -409,6 +410,9 @@ async def _initialize_server() -> None:
     app.state.chat_manager = chat_manager
     app.state.subagent_executor = subagent_executor
     app.state.workflow_manager = workflow_manager
+    app.state.conversation_cleanup_task = None
+    run_manager.add_finish_listener(lambda _run: schedule_conversation_cleanup(app))
+    schedule_conversation_cleanup(app)
 
 
 @app.on_event("startup")

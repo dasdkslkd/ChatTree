@@ -15,7 +15,7 @@ from backend.core.server.admission import (
     ServerBusyError,
     ServerBusyState,
 )
-from backend.api.dependencies import get_persistence, get_run_manager
+from backend.api.dependencies import get_persistence, get_run_manager, get_producer_registry
 
 
 router = APIRouter()
@@ -61,6 +61,7 @@ async def storage_compact(
     background_tasks: BackgroundTasks,
     persistence: SQLitePersistence = Depends(get_persistence),
     run_manager=Depends(get_run_manager),
+    producer_registry=Depends(get_producer_registry),
 ) -> Dict[str, Any]:
     """无运行中任务时压缩并退出服务（VACUUM 需要独占锁，结束后自动退出）。"""
     admission = getattr(request.app.state, "mutation_admission", None)
@@ -72,6 +73,11 @@ async def storage_compact(
 
     def inspect_busy():
         active = run_manager.list_active()
+        if not active and (producer_registry.pending_producers() or run_manager.journal.list_run_files()):
+            raise ApiError(409, "server_busy", "运行仍在收尾或存在待恢复日志", True)
+        cleanup = request.app.state.conversation_cleanup_task
+        if cleanup is not None and not cleanup.done():
+            raise ApiError(409, "server_busy", "对话清理仍在进行", True)
         return ServerBusyState(
             active_run_ids=tuple(
                 str(run["run_id"]) for run in active if run.get("run_id") is not None

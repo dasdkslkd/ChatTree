@@ -110,6 +110,12 @@ class ProducerRegistry:
             if not task.done():
                 task.cancel()
 
+    def pending_producers(self) -> tuple[asyncio.Task[Any], ...]:
+        return tuple(
+            task for task in (*self._producers.values(), *self._terminalizers.values())
+            if not task.done()
+        )
+
     def task_for(self, run_id: str) -> asyncio.Task[Any] | None:
         return self._producers.get(run_id)
 

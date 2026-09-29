@@ -1,11 +1,11 @@
 from typing import Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..errors import ApiError
 from ...core.tools.security.approval import ApprovalManager
-from ..dependencies import get_approval_manager
+from ..dependencies import get_approval_manager, get_run_manager
 
 router = APIRouter()
 
@@ -23,7 +23,10 @@ async def decide_tool_approval_by_tool_call(
     tool_call_id: str,
     request: ToolApprovalDecisionRequest,
     approval_manager: ApprovalManager = Depends(get_approval_manager),
+    run_manager=Depends(get_run_manager),
 ):
+    if run_manager.repository.is_conversation_deleted(request.conversation_id):
+        raise HTTPException(status_code=404, detail="对话不存在")
     approval = next(
         (
             item
