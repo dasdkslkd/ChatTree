@@ -3134,7 +3134,20 @@ export default function ChatPage() {
       </nav>
 
       {/* Center: title bar + content (chat or tree) */}
-      <section className="flex-1 flex flex-col overflow-hidden relative" style={{ background: 'var(--bg-surface)' }}>
+      <section
+        className="flex-1 flex flex-col overflow-hidden relative"
+        style={{ background: 'var(--bg-surface)' }}
+        onDragOver={(event) => {
+          if (chatViewMode !== 'chat' || !event.dataTransfer.types.includes('Files')) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'copy';
+        }}
+        onDrop={(event) => {
+          if (chatViewMode !== 'chat' || !event.dataTransfer.types.includes('Files')) return;
+          event.preventDefault();
+          handleFilesPicked(Array.from(event.dataTransfer.files));
+        }}
+      >
         {/* Title bar with segmented view toggle */}
         <div
           className="flex items-center justify-between gap-2 p-3 sticky top-0 z-[1] min-h-[56px]"
