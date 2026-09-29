@@ -209,17 +209,19 @@ export default function TreeView() {
   }, [topologyKey, direction]);
 
   useEffect(() => {
-    if (graphWidth > 0 && graphHeight > 0 && containerRef.current) {
-      const rect = containerRef.current.getBoundingClientRect();
-      const padding = 60;
-      const scaleX = (rect.width - padding * 2) / graphWidth;
-      const scaleY = (rect.height - padding * 2) / graphHeight;
-      const scale = Math.min(scaleX, scaleY, 1.2);
-      const x = (rect.width - graphWidth * scale) / 2;
-      const y = (rect.height - graphHeight * scale) / 2;
-      setTransform({ x, y, scale });
-    }
-  }, [graphWidth, graphHeight]);
+    const currentNode = layoutNodes.find((node) => node.id === treeData?.current_node_id);
+    if (!currentNode || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const padding = 60;
+    const scale = Math.min(
+      (rect.width - padding * 2) / currentNode.width,
+      (rect.height - padding * 2) / currentNode.height,
+      1.2,
+    );
+    const x = rect.width / 2 - (currentNode.x + currentNode.width / 2) * scale;
+    const y = rect.height / 2 - (currentNode.y + currentNode.height / 2) * scale;
+    setTransform({ x, y, scale });
+  }, [layoutNodes, treeData?.current_node_id]);
 
   const fitToView = useCallback(() => {
     if (graphWidth > 0 && graphHeight > 0 && containerRef.current) {
