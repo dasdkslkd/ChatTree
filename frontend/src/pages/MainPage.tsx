@@ -3014,6 +3014,22 @@ export default function ChatPage() {
                             </DropdownMenuItem>
                           </DropdownMenuContent>
                         </DropdownMenu>
+                        <TextTooltip content="在此项目新建对话">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="app-session-more"
+                            aria-label={`在${group.label}中新建对话`}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setSelectedProjectId(group.id);
+                              handleNewConversation();
+                              setChatViewMode('chat');
+                            }}
+                          >
+                            <Plus className="h-4 w-4" />
+                          </Button>
+                        </TextTooltip>
                       </div>
                     </TextTooltip>
                     {!group.isCollapsed && (
