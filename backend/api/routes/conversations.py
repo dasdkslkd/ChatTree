@@ -450,10 +450,8 @@ async def get_conversation_transcript(
             run_id = str(run.get("run_id") or run.get("id") or "")
             if not run_id or not run.get("target_node_id"):
                 continue
-            stream = assembler.stream_from_run_events(
-                run,
-                run_manager.read_events(run_id, 0),
-            )
+            snapshot = run_manager.timeline_snapshot(run_id)
+            stream = {**snapshot["state"], "revision": snapshot["revision"]}
             stream["conversation_id"] = conversation_id
             stream["target_node_id"] = run.get("target_node_id")
             stream["node_id"] = run.get("target_node_id")

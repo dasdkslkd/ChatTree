@@ -822,7 +822,7 @@ class RunManager:
             self.read_records(run_id, 0),
             transient_events=(
                 self.journal.read_stream(self._events[run_id])
-                if not finished and run_id in self._events and run.get("stream_revision")
+                if not finished and run_id in self._events
                 else None
             ),
             blobs=self._blob_store(),

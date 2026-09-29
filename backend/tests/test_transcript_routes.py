@@ -159,7 +159,7 @@ def test_live_status_and_progress_reuse_node_history(tmp_path, monkeypatch):
             metadata=CHAT_METADATA,
             initial_records=[_message(manager, "user-cache", "user", "question")],
         )
-        assert assembler._load_node_projection(conversation_id, node_id)["runs"] == []
+        assert assembler._load_node_projection(conversation_id, node_id)["runs"][0]["run_id"] == run.run_id
         session = assembler.patch_session(run.to_dict())
         session.restore(manager.timeline_snapshot(run.run_id))
         session.restored_patch()
@@ -327,6 +327,96 @@ def test_conversation_transcript_includes_active_transient_buffer(tmp_path):
     )
     assert process["run_id"] == run_id
     assert process["blocks"][0]["content"] == "正在回答"
+
+
+@pytest.mark.parametrize("retry_mode", ["manual", "automatic"])
+def test_retry_keeps_committed_text_and_uses_its_own_run_duration(tmp_path, monkeypatch, retry_mode):
+    persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
+    assembler = TranscriptAssembler(persistence)
+    clock = [100.0]
+    monkeypatch.setattr("backend.core.runs.run_manager.time", lambda: clock[0])
+    monkeypatch.setattr("backend.core.transcript.time.time", lambda: clock[0])
+
+    async def scenario():
+        previous = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "previous-answer", "assistant", "上一轮回答",
+                                      reasoning=manager.stored_text("上一轮思考"))],
+        )
+        clock[0] = 105.0
+        await manager.finish_run(previous.run_id, RunStatus.COMPLETED)
+        clock[0] = 200.0
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "retry-question", "user", "继续")],
+        )
+        await manager.append_event(run.run_id, _message(
+            manager, "retry-round", "assistant", "已提交正文", round_index=0,
+            reasoning=manager.stored_text("已提交思考"),
+            tool_calls=[{"ref": 0, "tool_call_id": "retry-read", "name": "read",
+                         "arguments": manager.stored_text('{"path":"hello.txt"}')}],
+        ))
+        await manager.append_event(run.run_id, canonical_run_record("tool_result_committed", {
+            "ref": 0, "result_id": "retry-result", "status": "completed",
+            "output": "读取完成", "created_at": 205.0,
+        }))
+        if retry_mode == "manual":
+            clock[0] = 210.0
+            await manager.finish_run(run.run_id, RunStatus.FAILED, "连接中断")
+            await manager.reactivate_failed_run(run.run_id)
+        clock[0] = 300.0
+
+        def check(items):
+            processes = [item for item in items if item["type"] == "assistant_process" and item["run_id"] == run.run_id]
+            assert len(processes) == 1
+            assert processes[0]["duration_ms"] == 100_000
+            blocks = processes[0]["blocks"]
+            assert [block["type"] for block in blocks] == ["reasoning", "content", "tool_call"]
+            assert [block["content"] for block in blocks[:2]] == ["已提交思考", "已提交正文"]
+            assert blocks[2]["tool_result_id"] == "retry-result"
+
+        with _client(persistence, manager) as client:
+            page = client.get(f"/conversations/{conversation_id}/transcript", params={"node_id": node_id}).json()
+            check(page["items"])
+            assert page["run_revisions"][run.run_id] == manager.get_run(run.run_id)["stream_revision"]
+
+            # 无新事件时的恢复与已有新事件时的恢复必须保留同一份历史。
+            session = assembler.patch_session(manager.get_run(run.run_id))
+            snapshot = manager.timeline_snapshot(run.run_id)
+            assert snapshot["revision"] == manager.get_run(run.run_id)["stream_revision"]
+            session.restore(snapshot)
+            check([op["item"] for op in session.restored_patch()["operations"] if op["op"] == "upsert"])
+            event = await manager.append_event(run.run_id, {
+                "event_type": "provider_status", "phase": "waiting", "started_at": 300.0,
+                "retry_count": 1, "error_code": None,
+            })
+            session.feed(event)
+            stream = runs_route._subscribe_sse(manager, assembler, run.run_id)
+            try:
+                patch = json.loads((await anext(stream)).removeprefix("data: "))
+                check([op["item"] for op in patch["operations"] if op["op"] == "upsert"])
+            finally:
+                await stream.aclose()
+
+            for payload in [
+                {"event_type": "reasoning_delta", "text": "未提交思考"},
+                {"event_type": "process_content_delta", "text": "未提交正文"},
+                {"event_type": "provider_status", "phase": "retrying", "started_at": 300.0,
+                 "retry_count": 2, "error_code": "NETWORK"},
+            ]:
+                session.feed(await manager.append_event(run.run_id, payload))
+            check(list(session._emitted.values()))
+            check(client.get(f"/conversations/{conversation_id}/transcript", params={"node_id": node_id}).json()["items"])
+            restored = assembler.patch_session(manager.get_run(run.run_id))
+            restored.restore(manager.timeline_snapshot(run.run_id))
+            check([op["item"] for op in restored.restored_patch()["operations"] if op["op"] == "upsert"])
+            await manager.append_event(run.run_id, _message(manager, "retry-answer", "assistant", "重试完成"))
+            await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+            check(assembler.snapshot(conversation_id, node_id)["items"])
+
+    asyncio.run(scenario())
 
 
 def test_provider_wait_status_survives_snapshot_and_is_removed_before_retry_output(tmp_path):

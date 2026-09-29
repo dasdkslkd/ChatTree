@@ -178,7 +178,7 @@ type TranscriptRow = { key: string; nodeId: string | null } & (
   | { kind: 'fold'; group: Extract<TranscriptGroup, { kind: 'process' }>; stateKey: string; expanded: boolean }
   | { kind: 'block'; block: ProcessRenderBlock; isTail: boolean }
   | { kind: 'tools'; count: number; expanded: boolean }
-  | { kind: 'tool'; tool: ToolRenderItem }
+  | { kind: 'tool'; tool: ToolRenderItem; groupPosition?: 'middle' | 'last' }
 );
 
 function transcriptRows(groups: TranscriptGroup[], expanded: Record<string, boolean>): TranscriptRow[] {
@@ -219,8 +219,9 @@ function transcriptRows(groups: TranscriptGroup[], expanded: Record<string, bool
           rows.push({ kind: 'tools', key: blockKey, nodeId, count: block.items.length, expanded: toolsOpen });
           if (!toolsOpen) return;
         }
-        for (const tool of block.items) {
-          rows.push({ kind: 'tool', key: `${item.id}:tool:${tool.key}`, nodeId, tool });
+        for (const [index, tool] of block.items.entries()) {
+          rows.push({ kind: 'tool', key: `${item.id}:tool:${tool.key}`, nodeId, tool,
+            groupPosition: block.items.length > 1 ? (index === block.items.length - 1 ? 'last' : 'middle') : undefined });
         }
       });
     }
@@ -355,7 +356,7 @@ export function TranscriptList({
         content = renderTimelineBlock(row.block, row.isTail, expanded[stateKey], (value) => changeExpanded(stateKey, value));
         break;
       }
-      case 'tools': content = <div className={cn('tool-group', !row.expanded && 'collapsed')}>
+      case 'tools': content = <div className={cn('tool-group', row.expanded ? 'tool-group-start' : 'collapsed')}>
         <button type="button" className="tool-group-header" aria-expanded={row.expanded}
           onClick={() => changeExpanded(row.key, !row.expanded)}>
           <ChevronRight className="tg-chevron" /><span>工具调用</span><span className="tg-count">{row.count} 个</span>
@@ -364,8 +365,14 @@ export function TranscriptList({
       case 'tool': content = <ToolCallCard item={row.tool} expanded={expanded[row.key] ?? false}
         onExpandedChange={(value) => changeExpanded(row.key, value)} />; break;
     }
-    return <div className="transcript-row w-full min-w-0 py-0.5" data-history-row-id={row.key}
-      data-history-node-id={row.nodeId ?? undefined}>{content}</div>;
+    const groupedTool = row.kind === 'tool' && row.groupPosition;
+    return <div className={cn('transcript-row w-full min-w-0', !groupedTool && 'pt-0.5',
+      (row.kind !== 'tools' || !row.expanded) && groupedTool !== 'middle' && 'pb-0.5')}
+      data-history-row-id={row.key} data-history-node-id={row.nodeId ?? undefined}>
+      {groupedTool ? <div className={cn('tool-group tool-group-continuation', groupedTool === 'last' && 'tool-group-end')}>
+        {content}
+      </div> : content}
+    </div>;
   };
   return (
     <div className="transcript-list w-full min-w-0" role="list">

@@ -891,8 +891,30 @@
   border-radius: 0;
 }
 
-.tool-group .tool-call:last-child {
+.tool-group-body .tool-call:last-child,
+.tool-group-end .tool-call {
   border-bottom: none;
+}
+
+.tool-group-start {
+  margin-bottom: 0;
+  border-bottom: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.tool-group-continuation {
+  margin: 0;
+  border-top: 0;
+  border-bottom: 0;
+  border-radius: 0;
+}
+
+.tool-group-end {
+  margin-bottom: 6px;
+  border-bottom: 0.5px solid var(--border, rgba(255,247,240,0.09));
+  border-bottom-left-radius: var(--radius-md, 8px);
+  border-bottom-right-radius: var(--radius-md, 8px);
 }
 
 .tool-approval-header {

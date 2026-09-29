@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from itertools import tee
 from tempfile import SpooledTemporaryFile
 from typing import Any, Iterable, Mapping, TextIO
 
@@ -58,6 +59,7 @@ class RunTimelineReducer:
         self.status = "running"
         self.assistant_message_id = assistant_message_id
         self.entries: list[dict[str, Any]] = []
+        self._committed_entry_count = 0
         self.tool_calls: list[dict[str, Any]] = []
         self._tool_call_by_ref: dict[int, dict[str, Any]] = {}
         self._active_block_type: str | None = None
@@ -116,6 +118,7 @@ class RunTimelineReducer:
             self.assistant_message_id = str(payload["assistant_message_id"])
         elif event_type == "message_committed":
             self._apply_message(payload)
+            self._committed_entry_count = len(self.entries)
         elif event_type == "usage_updated":
             rate = payload.pop("generation_rate", None)
             if rate is not None:
@@ -155,15 +158,10 @@ class RunTimelineReducer:
             self.status = str(payload["status"])
         elif event_type == "provider_status":
             if payload["phase"] == "retrying":
-                self.entries.clear()
-                self.tool_calls.clear()
-                self._tool_call_by_ref.clear()
-                self.result_overrides_by_call_id.clear()
-                self.result_call_ids_seen.clear()
+                del self.entries[self._committed_entry_count:]
                 self._active_block_type = None
                 self._text_buffer.seek(0)
                 self._text_buffer.truncate()
-                self.answer = ""
             self.provider_status = payload
         elif event_type == "run_stop_requested":
             self.status = "stopping"
@@ -223,6 +221,7 @@ class RunTimelineReducer:
             "conversation_id": self.conversation_id,
             "node_id": self.node_id,
             "active_block_type": self._active_block_type,
+            "committed_entry_count": self._committed_entry_count,
             "result_call_ids_seen": sorted(self.result_call_ids_seen),
             "state": deepcopy(self.snapshot()),
         }
@@ -243,6 +242,7 @@ class RunTimelineReducer:
         )
         reducer.status = str(state.get("status") or "running")
         reducer.entries = deepcopy(state.get("entries") or [])
+        reducer._committed_entry_count = int(snapshot["committed_entry_count"])
         reducer.tool_calls = deepcopy(state.get("tool_calls") or [])
         reducer._tool_call_by_ref = {
             int(call["call_index"]): call
@@ -458,7 +458,14 @@ def project_timeline(
         assistant_message_id=f"run-answer:{run_id}",
         blobs=blobs,
     )
-    source: Iterable[dict[str, Any]] = transient_events or records
+    source: Iterable[dict[str, Any]] = records
+    if transient_events is not None:
+        source, probe = tee(transient_events)
+        first_record = next((item["record_index"] for item in probe if "record_index" in item), len(records))
+        del probe
+        # 创建或重试时已有的规范记录不在实时流中；只补齐这段前缀，避免重复回放。
+        for item in records[:first_record]:
+            reducer.apply(item)
     revision = 0
     for item in source:
         reducer.apply(item)

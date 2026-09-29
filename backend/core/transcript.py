@@ -11,7 +11,8 @@ from .persistence.database import SQLitePersistence
 from .persistence.repository import ChatRepository
 from .persistence.run_repository import SQLiteRunRepository
 from .chat.canonical_reader import messages_by_node, tool_history_by_node
-from .runs.projector import resolve_text
+from .runs.journal import RunJournal
+from .runs.projector import project_run, resolve_text
 from .runs.timeline import RunTimelineReducer, persistent_tool_call_id
 from .tool_visibility import is_housekeeping_tool
 
@@ -387,16 +388,6 @@ class TranscriptAssembler:
             if ref in call_by_ref and call_by_ref[ref]["status"] == "running":
                 call_by_ref[ref]["status"] = status
         return calls, results
-
-    def stream_from_run_events(
-        self,
-        run: dict[str, Any],
-        events: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        session = TranscriptPatchSession(self, run)
-        for event in events:
-            session.feed(event, emit=False)
-        return {**session._stream_state(), "revision": session.revision}
 
     def patch_session(
         self,
@@ -949,11 +940,16 @@ class TranscriptAssembler:
         return [dict(row) for row in rows]
 
     def _load_runs(self, conn: Any, conversation_id: str, node_ids: list[str]) -> list[dict[str, Any]]:
-        # 活动运行由流式状态合并，历史投影只使用已提交运行。
+        journal = RunJournal(self.persistence.home / "conversations")
         return [
-            run
+            run if run["committed_at"] is not None else project_run(
+                run_id=run["id"],
+                conversation_id=conversation_id,
+                created_at=run["created_at"],
+                committed_at=None,
+                records=journal.read_records(conversation_id, run["id"]),
+            )
             for run in SQLiteRunRepository(self.persistence).list_runs(conversation_id, node_ids=node_ids)
-            if run["committed_at"] is not None
         ]
 
     def _load_task_notifications(self, conn: Any, conversation_id: str, node_ids: list[str]) -> list[dict[str, Any]]:
