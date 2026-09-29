@@ -3367,14 +3367,17 @@ export default function ChatPage() {
               onKeyDown={(event) => adjustSidebarWidthFromKeyboard(event, 'right')}
             />
           )}
-          <div className="flex justify-between items-center p-3 sticky top-0 z-[1] min-h-[56px]"
+          <div className="flex items-center p-3 sticky top-0 z-[1] min-h-[56px]"
                style={{ background: 'var(--bg-surface)' }}>
             {!outlineCollapsed && (
-              <div className="flex min-w-0 items-center gap-1">
+              <div
+                className="app-right-panel-tabs flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+                onWheel={(event) => { event.currentTarget.scrollLeft += event.deltaY; }}
+              >
                 <Button
                   variant={rightPanelView === 'outline' ? 'secondary' : 'ghost'}
                   size="sm"
-                  className="h-8 gap-1.5 px-2 text-xs"
+                  className="h-8 shrink-0 gap-1.5 px-2 text-xs"
                   onClick={() => setRightPanelView('outline')}
                 >
                   <FileText className="h-3.5 w-3.5" />
@@ -3383,7 +3386,7 @@ export default function ChatPage() {
                 <Button
                   variant={rightPanelView === 'side' ? 'secondary' : 'ghost'}
                   size="sm"
-                  className="h-8 min-w-0 gap-1.5 px-2 text-xs"
+                  className="h-8 shrink-0 gap-1.5 px-2 text-xs"
                   onClick={() => setRightPanelView('side')}
                   aria-label="运行"
                 >
@@ -3401,7 +3404,7 @@ export default function ChatPage() {
                 <Button
                   variant={rightPanelView === 'tasks' ? 'secondary' : 'ghost'}
                   size="sm"
-                  className="h-8 min-w-0 gap-1.5 px-2 text-xs"
+                  className="h-8 shrink-0 gap-1.5 px-2 text-xs"
                   onClick={() => setRightPanelView('tasks')}
                   aria-label="任务"
                 >
@@ -3419,7 +3422,7 @@ export default function ChatPage() {
                 <Button
                   variant={rightPanelView === 'files' ? 'secondary' : 'ghost'}
                   size="sm"
-                  className="h-8 min-w-0 gap-1.5 px-2 text-xs"
+                  className="h-8 shrink-0 gap-1.5 px-2 text-xs"
                   onClick={() => setRightPanelView('files')}
                   aria-label="文件"
                 >
@@ -3428,17 +3431,19 @@ export default function ChatPage() {
                 </Button>
               </div>
             )}
-            <TextTooltip content={outlineCollapsed ? '展开大纲' : '收起大纲'}>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="app-panel-toggle"
-                onClick={() => setOutlineCollapsed(!outlineCollapsed)}
-                aria-label={outlineCollapsed ? '展开大纲' : '收起大纲'}
-              >
-                {outlineCollapsed ? <PanelRightOpen className="h-5 w-5" /> : <PanelRightClose className="h-5 w-5" />}
-              </Button>
-            </TextTooltip>
+            <div className="app-right-panel-toggle-zone">
+              <TextTooltip content={outlineCollapsed ? '展开大纲' : '收起大纲'}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="app-panel-toggle"
+                  onClick={() => setOutlineCollapsed(!outlineCollapsed)}
+                  aria-label={outlineCollapsed ? '展开大纲' : '收起大纲'}
+                >
+                  {outlineCollapsed ? <PanelRightOpen className="h-5 w-5" /> : <PanelRightClose className="h-5 w-5" />}
+                </Button>
+              </TextTooltip>
+            </div>
           </div>
 
           {!outlineCollapsed && (

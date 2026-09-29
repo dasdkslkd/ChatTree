@@ -287,6 +287,32 @@
   position: relative;
 }
 
+.app-right-panel-tabs {
+  scrollbar-width: none;
+}
+
+.app-right-panel-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.app-right-panel-toggle-zone {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  background: var(--bg-surface);
+}
+
+.app-right-panel-toggle-zone::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -18px;
+  width: 18px;
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--bg-surface));
+}
+
 .app-sidebar.is-resizing,
 .app-right-panel.is-resizing {
   transition: none;
