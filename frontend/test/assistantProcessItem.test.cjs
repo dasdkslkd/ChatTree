@@ -111,7 +111,9 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
     return module.exports;
   }
   const renderer = compile(rendererSource);
-  const html = renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item }));
+  const html = renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item, expanded: true, onExpandedChange() {} }));
+  const foldedSummary = renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item, expanded: false, onExpandedChange() {} }));
+  assert.ok(!foldedSummary.includes('完整摘要正文'), '收起的摘要不挂载正文');
   assert.match(html, /class="transcript-prune-summary/);
   assert.match(html, /<details[^>]*><summary/);
   for (const text of ['从此处引入剪枝摘要', 'source-node', '覆盖 1 个子分支、2 个节点', '完整摘要正文', '覆盖说明', formatClockTime(item.created_at)]) {
@@ -119,7 +121,10 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
   }
   assert.doesNotMatch(html, /msg-action|复制消息|编辑消息|processed-fold|已处理/);
   imports['./TranscriptItemRenderer'] = renderer;
-  const list = compile(fs.readFileSync(path.join(__dirname, '../src/components/transcript/TranscriptList.tsx'), 'utf8'), '\nexports.groupTranscriptItems = groupTranscriptItems; exports.ProcessedItemsFold = ProcessedItemsFold;');
+  imports['./items/AssistantProcessTimeline'] = { renderTimelineBlock: () => null };
+  imports['./items/ToolCallRenderer'] = { ToolCallCard: () => null };
+  imports['./items/AssistantProcessItem'] = { timelineFromBlocks: () => [] };
+  const list = compile(fs.readFileSync(path.join(__dirname, '../src/components/transcript/TranscriptList.tsx'), 'utf8'), '\nexports.groupTranscriptItems = groupTranscriptItems; exports.ProcessedItemsFold = ProcessedItemsFold; exports.transcriptRows = transcriptRows;');
   const groups = list.groupTranscriptItems([
     { id: 'process-before', type: 'assistant_process', node_id: item.node_id, run_id: item.run_id },
     item,
@@ -133,7 +138,7 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
     trigger, created_at: item.created_at + index,
   }));
   for (const compact of compactItems) {
-    const markup = renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item: compact }));
+    const markup = renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, { item: compact, expanded: true, onExpandedChange() {} }));
     assert.match(markup, /class="transcript-compact/);
     assert.match(markup, /<details[^>]*><summary/);
     assert.ok(markup.includes(compact.trigger === 'auto' ? '上下文已自动压缩' : '上下文已手动压缩'));
@@ -153,16 +158,21 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
     compactItems.map(compact => compact.id), '同一节点的多次压缩必须保持独立边界');
   const folded = renderToStaticMarkup(React.createElement(list.ProcessedItemsFold, {
     items: compactGroups[0].items, totalDuration: compactGroups[0].duration,
-    renderInner: entry => React.createElement(renderer.TranscriptItemRenderer, { item: entry }),
+    expanded: false, onToggle: () => {},
   }));
   assert.equal((folded.match(/class="processed-fold-button"/g) ?? []).length, 1);
-  assert.equal((folded.match(/class="processed-blocks-shell"/g) ?? []).length, 1,
-    '同一运行的过程和压缩边界必须共用一个折叠容器');
-  assert.equal((folded.match(/class="transcript-compact/g) ?? []).length, 2);
-  assert.ok(folded.indexOf('processed-blocks-inner') < folded.indexOf('transcript-compact'));
-  assert.match(folded, /<\/details><\/div><\/div><\/div><\/div>$/,
-    '最后一条压缩边界也必须处于折叠容器内');
-  for (const compact of compactItems) assert.ok(folded.includes(compact.content));
+  assert.doesNotMatch(folded, /transcript-compact|processed-blocks-inner/,
+    '收起时不能挂载过程与压缩正文');
+  const foldedRows = list.transcriptRows(compactGroups, {});
+  assert.deepEqual(foldedRows.map(row => row.kind), ['fold', 'item']);
+  const expandedRows = list.transcriptRows(compactGroups, { 'fold:first-process:false': true });
+  assert.deepEqual(expandedRows.filter(row => row.item?.type === 'compact').map(row => row.item.id),
+    compactItems.map(item => item.id), '展开后压缩边界仍在同一组内按顺序出现');
+  const running = list.groupTranscriptItems([{ id: 'live', type: 'assistant_process', node_id: 'n', run_id: 'r', status: 'running' }], []);
+  assert.equal(list.transcriptRows(running, {})[0].expanded, true);
+  assert.equal(list.transcriptRows(running, {})[1].item.id, 'live', '尚无过程块时继续复用思考中状态');
+  running[0].items[0].status = 'complete';
+  assert.equal(list.transcriptRows(running, {})[0].expanded, false);
   const distinctRuns = list.groupTranscriptItems([
     ...compactGroups[0].items,
     { id: 'next-run-process', type: 'assistant_process', node_id: item.node_id, run_id: 'another-run' },

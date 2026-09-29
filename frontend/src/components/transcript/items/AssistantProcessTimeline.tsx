@@ -27,8 +27,12 @@ export type AssistantProcessRenderProps = {
   status: string | null;
 };
 
-function ThoughtBlock({ reasoning, streaming }: { reasoning: string; streaming?: boolean }) {
-  const [expanded, setExpanded] = useState(Boolean(streaming));
+function ThoughtBlock({ reasoning, streaming, expanded: controlledExpanded, onExpandedChange }: {
+  reasoning: string; streaming?: boolean; expanded?: boolean; onExpandedChange?: (expanded: boolean) => void;
+}) {
+  const [localExpanded, setLocalExpanded] = useState(Boolean(streaming));
+  const expanded = controlledExpanded ?? localExpanded;
+  const setExpanded = onExpandedChange ?? setLocalExpanded;
   if (!reasoning) return null;
   return (
     <div className={cn('thought', expanded && 'expanded')}>
@@ -36,7 +40,7 @@ function ThoughtBlock({ reasoning, streaming }: { reasoning: string; streaming?:
         type="button"
         className="thought-head"
         aria-expanded={expanded}
-        onClick={() => setExpanded((value) => !value)}
+        onClick={() => setExpanded(!expanded)}
       >
         <ChevronRight className="thought-chevron" />
         <span>{streaming ? '思考中' : '思考完成'}</span>
@@ -110,13 +114,15 @@ function StreamCursor({ active }: { active: boolean }) {
   );
 }
 
-function renderTimelineBlock(block: ProcessRenderBlock, isTail: boolean) {
+export function renderTimelineBlock(block: ProcessRenderBlock, isTail: boolean, expanded?: boolean, onExpandedChange?: (expanded: boolean) => void) {
   if (block.type === 'reasoning') {
     return (
       <ThoughtBlock
         key={`${block.key}:${block.streaming}`}
         reasoning={block.reasoning}
         streaming={block.streaming}
+        expanded={expanded}
+        onExpandedChange={onExpandedChange}
       />
     );
   }

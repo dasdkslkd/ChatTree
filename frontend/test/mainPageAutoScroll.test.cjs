@@ -23,26 +23,18 @@ function testScrollPositionOwnsFollowState() {
 }
 
 function testStreamingAndSendingFollowBottom() {
-  assert.match(
-    source,
-    /useLayoutEffect\(\(\) => \{\s*if \(currentBranchHasStreamingChat && autoScrollRef\.current\) \{\s*scrollToBottom\(\);/,
-    'Streaming renders should follow the bottom before paint while follow mode is active',
-  );
-  assert.match(
-    source,
-    /\}, \[currentBranchHasStreamingChat, scrollToBottom, transcriptItems\]\);/,
-    'Every rendered transcript patch should drive bottom following during a stream',
-  );
+  assert.match(source, /followOutput={autoScrollRef\.current}/, '主页面把当前跟随状态交给虚拟列表');
+  const list = fs.readFileSync(path.join(__dirname, '../src/components/transcript/TranscriptList.tsx'), 'utf8');
+  assert.match(list, /if \(followOutput\) virtuoso\.current\?\.autoscrollToBottom\(\)/, '已挂载尾项增长时继续跟随');
+  assert.match(list, /\[items, followOutput, bottomPadding\]/, '流式更新和输入框高度变化都参与跟随');
   assert.match(
     source,
     /const handleSend = async \([\s\S]*?if \(!val\.trim\(\)\) return;\s*autoScrollRef\.current = true;\s*requestAnimationFrame\(scrollToBottom\);/,
     'Sending a message should restore bottom-follow mode and request a scroll',
   );
-  assert.match(
-    source,
-    /pendingScrollId\.current = null;\s*autoScrollRef\.current = isAtBottom\(\);/,
-    'Restoring a conversation should derive follow mode from its restored position',
-  );
+  assert.match(source, /scrollToAnchor\(anchor\)/, '恢复历史位置使用消息锚点');
+  assert.match(source, /prependAnchorRef\.current = historyListRef\.current\?\.getAnchor\(\)/, '补页前保存可见锚点');
+
 }
 
 testScrollPositionOwnsFollowState();

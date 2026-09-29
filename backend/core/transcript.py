@@ -34,31 +34,65 @@ class TranscriptAssembler:
         conversation_id: str,
         node_id: str | None = None,
         active_streams: list[dict[str, Any]] | None = None,
+        *,
+        before: str | None = None,
+        budget_bytes: int | None = None,
     ) -> dict[str, Any]:
         with self.persistence.connect() as conn:
             conversation = conn.execute(
-                """
-                SELECT id, current_node_id, root_node_id
-                FROM conversations
-                WHERE id = ?
-                """,
+                "SELECT id, current_node_id, root_node_id FROM conversations WHERE id = ?",
                 (conversation_id,),
             ).fetchone()
             if conversation is None:
                 raise KeyError(conversation_id)
             tip_node_id = node_id or conversation["current_node_id"] or conversation["root_node_id"]
-            if not tip_node_id:
-                return {
-                    "conversation_id": conversation_id,
-                    "node_id": None,
-                    "revision": 0,
-                    "run_revisions": {},
-                    "items": [],
-                }
-            branch = self._load_branch(conn, conversation_id, str(tip_node_id))
-            if not branch:
-                raise KeyError(str(tip_node_id))
-            node_ids = [str(row["id"]) for row in branch]
+            branch = self._load_branch(conn, conversation_id, str(tip_node_id)) if tip_node_id else []
+        if tip_node_id and not branch:
+            raise KeyError(str(tip_node_id))
+        if budget_bytes is None:
+            return self._snapshot_nodes(conversation_id, tip_node_id, branch, active_streams)
+
+        branch_ids = [str(node["id"]) for node in branch]
+        if before is not None and before not in branch_ids:
+            raise ValueError("历史游标不属于当前分支")
+        end = branch_ids.index(before) if before is not None else len(branch)
+        items: list[dict[str, Any]] = []
+        run_revisions: dict[str, int | None] = {}
+        loaded_ids: list[str] = []
+        used = 0
+        # 完整节点是取数单位。只投影候选节点，首个非空节点允许独占超预算的一页。
+        for node in reversed(branch[:end]):
+            snapshot = self._snapshot_nodes(conversation_id, tip_node_id, [node], active_streams)
+            node_items = snapshot["items"]
+            size = len(json.dumps(node_items, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            if items and used + size > budget_bytes:
+                break
+            items = node_items + items
+            loaded_ids.insert(0, str(node["id"]))
+            run_revisions.update(snapshot["run_revisions"])
+            used += size
+            if items and used >= budget_bytes:
+                break
+        return {
+            "conversation_id": conversation_id,
+            "node_id": tip_node_id,
+            "revision": 0,
+            "run_revisions": run_revisions,
+            "items": items,
+            "node_ids": loaded_ids,
+            "branch_node_ids": branch_ids,
+            "next_cursor": loaded_ids[0] if loaded_ids and branch_ids.index(loaded_ids[0]) > 0 else None,
+        }
+
+    def _snapshot_nodes(
+        self,
+        conversation_id: str,
+        tip_node_id: str | None,
+        branch: list[Any],
+        active_streams: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        node_ids = [str(row["id"]) for row in branch]
+        with self.persistence.connect() as conn:
             messages = self._load_messages(conn, conversation_id, node_ids)
             tool_calls, tool_results = self._load_tool_data(conversation_id, node_ids)
             plans = self._load_plans(conn, conversation_id)
@@ -115,7 +149,7 @@ class TranscriptAssembler:
 
         return {
             "conversation_id": conversation_id,
-            "node_id": str(tip_node_id),
+            "node_id": tip_node_id,
             "revision": 0,
             "run_revisions": {
                 **{str(run.get("run_id") or run.get("id")): None for run in runs

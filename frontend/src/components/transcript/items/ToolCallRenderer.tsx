@@ -661,8 +661,12 @@ export function ToolCallPreview({
   return <div className="tc-detail">{spec.detail(args, result, 'done')}</div>;
 }
 
-export function ToolCallCard({ item }: { item: ToolRenderItem }) {
-  const [expanded, setExpanded] = useState(false);
+export function ToolCallCard({ item, expanded: controlledExpanded, onExpandedChange }: {
+  item: ToolRenderItem; expanded?: boolean; onExpandedChange?: (expanded: boolean) => void;
+}) {
+  const [localExpanded, setLocalExpanded] = useState(false);
+  const expanded = controlledExpanded ?? localExpanded;
+  const setExpanded = onExpandedChange ?? setLocalExpanded;
   const [rawOutput, setRawOutput] = useState<string | null>(null);
   const [rawHasMore, setRawHasMore] = useState(false);
   const [rawLoading, setRawLoading] = useState(false);
@@ -706,7 +710,7 @@ export function ToolCallCard({ item }: { item: ToolRenderItem }) {
         className="tc-header"
         aria-expanded={expanded}
         aria-label={`${item.name} · ${statusLabel}`}
-        onClick={() => setExpanded((value) => !value)}
+        onClick={() => setExpanded(!expanded)}
       >
         <Icon className="tc-icon" />
         <span className="tc-name">{item.name}</span>

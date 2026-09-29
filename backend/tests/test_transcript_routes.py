@@ -73,6 +73,72 @@ def _message(manager, message_id, role, content, **extra):
     })
 
 
+def test_transcript_pages_keep_whole_nodes_and_original_identifiers(tmp_path, monkeypatch):
+    persistence, repository, conversation_id, root, manager = _runtime(tmp_path)
+    nodes = []
+    contents = ["早期甲" * 500, "早期乙" * 500, "```python\n" + "过程🙂" * 12000 + "\n```", "最近甲" * 500, "最近乙" * 500]
+
+    async def complete():
+        parent = root
+        for index, content in enumerate(contents):
+            node = repository.create_node(conversation_id, parent_id=parent)
+            nodes.append(node)
+            run = await manager.create_run(
+                conversation_id=conversation_id, kind="chat", target_node_id=node,
+                metadata=CHAT_METADATA,
+                initial_records=[_message(manager, f"user-page-{index}", "user", "问题"),
+                                 _message(manager, f"answer-page-{index}", "assistant", content)],
+            )
+            await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+            parent = node
+
+    asyncio.run(complete())
+    assembler = TranscriptAssembler(persistence)
+    full = assembler.snapshot(conversation_id, nodes[-1])
+    first = assembler.snapshot(conversation_id, nodes[-1], budget_bytes=32768)
+    assert first["node_ids"] == nodes[-2:]
+    assert first["next_cursor"] == nodes[-2]
+    assert first["branch_node_ids"] == [root, *nodes]
+    assert {item["node_id"] for item in first["items"]} == set(nodes[-2:])
+
+    loaded = []
+    load_messages = assembler._load_messages
+    def observed(conn, conversation_id, node_ids):
+        loaded.extend(node_ids)
+        return load_messages(conn, conversation_id, node_ids)
+    monkeypatch.setattr(assembler, "_load_messages", observed)
+    middle = assembler.snapshot(conversation_id, nodes[-1], before=first["next_cursor"], budget_bytes=32768)
+    assert middle["node_ids"] == [nodes[2]]
+    assert loaded == [nodes[2]], "超预算节点单独成页，不读取更早节点的正文"
+    assert middle["items"][-1]["content"] == contents[2]
+    assert len(json.dumps(middle["items"], ensure_ascii=False).encode("utf-8")) > 32768
+    older = assembler.snapshot(conversation_id, nodes[-1], before=middle["next_cursor"], budget_bytes=32768)
+    assert older["next_cursor"] is None
+    assert older["items"] + middle["items"] + first["items"] == full["items"]
+    assert {**older["run_revisions"], **middle["run_revisions"], **first["run_revisions"]} == full["run_revisions"]
+
+    new_tip = repository.create_node(conversation_id, parent_id=nodes[-1])
+    stable = assembler.snapshot(conversation_id, new_tip, before=first["next_cursor"], budget_bytes=32768)
+    assert stable["items"] == middle["items"], "尾部增长不改变旧节点游标"
+    client = _client(persistence, manager)
+    page = client.get(f"/conversations/{conversation_id}/transcript", params={"node_id": nodes[-1], "budget_bytes": 32768})
+    assert page.status_code == 200
+    assert page.json() == first
+    invalid = client.get(f"/conversations/{conversation_id}/transcript", params={"node_id": nodes[-1], "before": new_tip})
+    assert invalid.status_code == 409
+
+
+def test_transcript_page_default_budget_and_empty_root(tmp_path):
+    persistence, _repository, conversation_id, root, manager = _runtime(tmp_path)
+    client = _client(persistence, manager)
+    response = client.get(f"/conversations/{conversation_id}/transcript", params={"node_id": root})
+    assert response.status_code == 200
+    page = response.json()
+    assert page["items"] == []
+    assert page["node_ids"] == [root]
+    assert page["next_cursor"] is None
+
+
 def test_live_status_and_progress_reuse_node_history(tmp_path, monkeypatch):
     persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
     assembler = TranscriptAssembler(persistence)

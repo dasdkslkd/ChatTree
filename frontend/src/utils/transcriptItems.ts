@@ -1,4 +1,4 @@
-import type { TranscriptItem, TranscriptPatch, TranscriptSnapshot, UserMessageItem } from '../types/transcript';
+import type { TranscriptItem, TranscriptPage, TranscriptPatch, TranscriptSnapshot, UserMessageItem } from '../types/transcript';
 import { parseFileMention } from './fileMention';
 
 export interface TranscriptState {
@@ -7,6 +7,7 @@ export interface TranscriptState {
   revision: number;
   runRevisions: Record<string, number | null>;
   items: TranscriptItem[];
+  window?: { nodeIds: string[]; nextCursor: string | null };
 }
 
 export type TranscriptScrollTarget = {
@@ -20,24 +21,6 @@ export function getTranscriptItemNodeId(item: TranscriptItem): string | null {
 
 export function getTranscriptItemMessageId(item: TranscriptItem): string | null {
   return 'message_id' in item ? item.message_id : null;
-}
-
-export function findTranscriptAnchorElement(
-  container: HTMLElement | null,
-  target: TranscriptScrollTarget,
-): HTMLElement | null {
-  const anchors = Array.from(
-    container?.querySelectorAll<HTMLElement>('[data-transcript-message-id], [data-transcript-node-id]') ?? [],
-  );
-  if (target.messageId) {
-    const byMessage = anchors.find((element) => element.dataset.transcriptMessageId === target.messageId);
-    if (byMessage) return byMessage;
-  }
-  if (target.nodeId) {
-    const byNode = anchors.find((element) => element.dataset.transcriptNodeId === target.nodeId);
-    if (byNode) return byNode;
-  }
-  return null;
 }
 
 export function isTranscriptItemVisibleNow(
@@ -133,6 +116,49 @@ export function stateFromTranscriptSnapshot(snapshot: TranscriptSnapshot): Trans
   };
 }
 
+export function mergeTranscriptPage(state: TranscriptState, page: TranscriptPage, older: boolean): TranscriptState {
+  const previous = state.conversationId === page.conversation_id ? state : stateFromTranscriptSnapshot({
+    ...page, items: [], run_revisions: {},
+  });
+  const replaceNodes = new Set(page.node_ids);
+  if (older) {
+    previous.window?.nodeIds.forEach((id) => replaceNodes.delete(id));
+  }
+  // 请求历史期间实时流仍会推进；较旧快照不能覆盖更高修订或已完成的节点。
+  for (const item of [...previous.items, ...page.items]) {
+    const runId = 'run_id' in item ? item.run_id : null;
+    if (!runId || !item.node_id) continue;
+    const current = previous.runRevisions[runId];
+    const incoming = page.run_revisions[runId];
+    if (typeof incoming === 'number' && (current === null || (typeof current === 'number' && current > incoming))) {
+      replaceNodes.delete(item.node_id);
+    }
+  }
+  const byNode = new Map<string, TranscriptItem[]>();
+  for (const item of [...previous.items.filter((item) => !item.node_id || !replaceNodes.has(item.node_id)),
+    ...page.items.filter((item) => item.node_id && replaceNodes.has(item.node_id))]) {
+    if (!item.node_id) continue;
+    const entries = byNode.get(item.node_id) ?? [];
+    entries.push(item);
+    byNode.set(item.node_id, entries);
+  }
+  const knownNodes = new Set([...(previous.window?.nodeIds ?? []), ...page.node_ids]);
+  let start = page.branch_node_ids.length;
+  while (start > 0 && knownNodes.has(page.branch_node_ids[start - 1])) start -= 1;
+  const nodeIds = page.branch_node_ids.slice(start);
+  const runRevisions = { ...previous.runRevisions };
+  for (const [runId, revision] of Object.entries(page.run_revisions)) {
+    const current = runRevisions[runId];
+    if (current === null || (typeof current === 'number' && typeof revision === 'number' && current > revision)) continue;
+    runRevisions[runId] = revision;
+  }
+  return {
+    conversationId: page.conversation_id, nodeId: page.node_id, revision: page.revision, runRevisions,
+    items: nodeIds.flatMap((id) => byNode.get(id) ?? []),
+    window: { nodeIds, nextCursor: start > 0 ? nodeIds[0] : null },
+  };
+}
+
 export function applyTranscriptPatch(
   state: TranscriptState,
   patch: TranscriptPatch,
@@ -145,6 +171,9 @@ export function applyTranscriptPatch(
   const isCurrentNode = state.nodeId === patch.node_id;
   if (!isCurrentNode && (!patch.node_id || !branchNodeIds?.has(patch.node_id))) {
     return { status: 'snapshot_needed', state };
+  }
+  if (!isCurrentNode && state.window && !state.window.nodeIds.includes(patch.node_id!)) {
+    return { status: 'ignored', state };
   }
 
   // 游标属于运行事件；两个订阅读取同一事件时必须看到相同游标。

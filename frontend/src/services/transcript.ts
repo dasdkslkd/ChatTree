@@ -1,5 +1,5 @@
 import { apiClient } from '../api/client';
-import type { TranscriptSnapshot } from '../types/transcript';
+import type { TranscriptPage } from '../types/transcript';
 import type { AxiosInstance } from 'axios';
 
 type TranscriptApiClient = Pick<AxiosInstance, 'get'>;
@@ -10,10 +10,11 @@ export function createTranscriptService(client: TranscriptApiClient) {
       conversationId: string,
       tipNodeId: string,
       signal?: AbortSignal,
-    ): Promise<TranscriptSnapshot> {
-      const response = await client.get<TranscriptSnapshot>(
+      beforeNodeId?: string,
+    ): Promise<TranscriptPage> {
+      const response = await client.get<TranscriptPage>(
         `/conversations/${encodeURIComponent(conversationId)}/transcript`,
-        { ...(signal ? { signal } : {}), params: { node_id: tipNodeId } },
+        { ...(signal ? { signal } : {}), params: { node_id: tipNodeId, ...(beforeNodeId ? { before: beforeNodeId } : {}) } },
       );
       return response.data;
     },

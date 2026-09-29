@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { Check, Loader2, MessageSquare } from 'lucide-react';
 import type { PlanQuestionItem, TranscriptPlanQuestionAnswerHandler } from '../../../types/transcript';
 
@@ -7,27 +6,30 @@ export function PlanQuestionCard({
   onAnswerPlanQuestion,
   planActionPending = null,
   planErrorByItem = {},
+  drafts,
+  onDraftsChange,
 }: {
   item: PlanQuestionItem;
   onAnswerPlanQuestion?: TranscriptPlanQuestionAnswerHandler;
   planActionPending?: string | null;
   planErrorByItem?: Record<string, string>;
+  drafts: string[];
+  onDraftsChange: (drafts: string[]) => void;
 }) {
   const questions = Array.isArray(item.questions) ? item.questions : [];
-  const [drafts, setDrafts] = useState<string[]>(() => questions.map(() => ''));
   const answered = item.status === 'answered';
   const answering = planActionPending === 'answer';
   const allAnswered = drafts.length > 0 && drafts.every((draft) => draft.trim().length > 0);
   const answers = item.answers ?? [];
 
   const setDraft = (index: number, value: string) => {
-    setDrafts((prev) => prev.map((draft, i) => (i === index ? value : draft)));
+    onDraftsChange(drafts.map((draft, i) => (i === index ? value : draft)));
   };
 
   const submit = async () => {
     if (!allAnswered) return;
     await onAnswerPlanQuestion?.(item, drafts.map((draft) => draft.trim()));
-    setDrafts(questions.map(() => ''));
+    onDraftsChange(questions.map(() => ''));
   };
 
   return (

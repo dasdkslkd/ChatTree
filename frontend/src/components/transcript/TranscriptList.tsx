@@ -1,10 +1,14 @@
-import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { ChevronRight, Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import MarkdownContent from '../MarkdownContent';
 import type { TranscriptActionHandlers, TranscriptItem } from '../../types/transcript';
 import { formatProcessedDuration } from '../../utils/time';
 import { TranscriptItemRenderer } from './TranscriptItemRenderer';
+import { timelineFromBlocks } from './items/AssistantProcessItem';
+import { renderTimelineBlock, type ProcessRenderBlock, type ToolRenderItem } from './items/AssistantProcessTimeline';
+import { ToolCallCard } from './items/ToolCallRenderer';
 
 const PROCESS_ITEM_TYPES = new Set<TranscriptItem['type']>([
   'assistant_process',
@@ -44,7 +48,25 @@ function PendingUserMessage({ content }: { content: string }) {
   );
 }
 
+export interface TranscriptScrollAnchor {
+  id: string;
+  nodeId: string | null;
+  offset: number;
+}
+
+export interface TranscriptListHandle {
+  getAnchor: () => TranscriptScrollAnchor | null;
+  scrollToAnchor: (anchor: TranscriptScrollAnchor) => boolean;
+  scrollToNode: (nodeId: string) => boolean;
+  scrollToBottom: () => void;
+}
+
 interface TranscriptListProps extends TranscriptActionHandlers {
+  ref?: Ref<TranscriptListHandle>;
+  scrollParent?: HTMLElement;
+  followOutput?: boolean;
+  bottomPadding?: number;
+
   items: TranscriptItem[];
   isLoading?: boolean;
   transcriptError?: string | null;
@@ -55,18 +77,16 @@ interface TranscriptListProps extends TranscriptActionHandlers {
 function ProcessedItemsFold({
   items,
   totalDuration,
-  renderInner,
+  expanded,
+  onToggle,
 }: {
   items: TranscriptItem[];
   totalDuration: number;
-  renderInner: (item: TranscriptItem) => ReactNode;
+  expanded: boolean;
+  onToggle: () => void;
 }) {
   const streaming = items.some((item) => (item as { status?: string }).status === 'running');
-  const [expanded, setExpanded] = useState(streaming);
   const [durationMs, setDurationMs] = useState(totalDuration);
-  useEffect(() => {
-    setExpanded(streaming);
-  }, [streaming]);
   useEffect(() => {
     if (!streaming) return;
     const baseAt = Date.now() - totalDuration;
@@ -83,16 +103,11 @@ function ProcessedItemsFold({
           type="button"
           className="processed-fold-button"
           aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
+          onClick={onToggle}
         >
           <span>{duration > 0 ? `已处理 ${formatProcessedDuration(duration) ?? ''}`.trim() : '已处理'}</span>
           <ChevronRight className="processed-fold-chevron" />
         </button>
-      </div>
-      <div className={cn('processed-blocks-shell', expanded && 'expanded')}>
-        <div className="processed-blocks-inner">
-          {items.map((item) => <Fragment key={item.id}>{renderInner(item)}</Fragment>)}
-        </div>
       </div>
     </div>
   );
@@ -157,11 +172,78 @@ function groupTranscriptItems(
   return ordered;
 }
 
+type TranscriptRow = { key: string; nodeId: string | null } & (
+  | { kind: 'item'; item: TranscriptItem }
+  | { kind: 'pending'; content: string }
+  | { kind: 'fold'; group: Extract<TranscriptGroup, { kind: 'process' }>; stateKey: string; expanded: boolean }
+  | { kind: 'block'; block: ProcessRenderBlock; isTail: boolean }
+  | { kind: 'tools'; count: number; expanded: boolean }
+  | { kind: 'tool'; tool: ToolRenderItem }
+);
+
+function transcriptRows(groups: TranscriptGroup[], expanded: Record<string, boolean>): TranscriptRow[] {
+  const rows: TranscriptRow[] = [];
+  for (const group of groups) {
+    if (group.kind === 'pending') {
+      rows.push({ kind: 'pending', key: group.id, nodeId: null, content: group.content });
+      continue;
+    }
+    if (group.kind === 'single') {
+      rows.push({ kind: 'item', key: group.item.id, nodeId: group.item.node_id, item: group.item });
+      continue;
+    }
+    const nodeId = group.items[0].node_id;
+    const key = `fold:${group.items[0].id}`;
+    const streaming = group.items.some((item) => 'status' in item && item.status === 'running');
+    const stateKey = `${key}:${streaming}`;
+    const open = expanded[stateKey] ?? streaming;
+    rows.push({ kind: 'fold', key, nodeId, group, stateKey, expanded: open });
+    if (!open) continue;
+    for (const item of group.items) {
+      if (item.type !== 'assistant_process') {
+        rows.push({ kind: 'item', key: item.id, nodeId, item });
+        continue;
+      }
+      const timeline = timelineFromBlocks(item);
+      if (timeline.length === 0 && item.status === 'running') {
+        rows.push({ kind: 'item', key: item.id, nodeId, item });
+      }
+      timeline.forEach((block, index) => {
+        const blockKey = `${item.id}:${block.key}`;
+        if (block.type !== 'tools') {
+          rows.push({ kind: 'block', key: blockKey, nodeId, block, isTail: index === timeline.length - 1 });
+          return;
+        }
+        if (block.items.length > 1) {
+          const toolsOpen = expanded[blockKey] ?? true;
+          rows.push({ kind: 'tools', key: blockKey, nodeId, count: block.items.length, expanded: toolsOpen });
+          if (!toolsOpen) return;
+        }
+        for (const tool of block.items) {
+          rows.push({ kind: 'tool', key: `${item.id}:tool:${tool.key}`, nodeId, tool });
+        }
+      });
+    }
+  }
+  return rows;
+}
+
+const EMPTY_DRAFTS: string[] = [];
+const EMPTY_PENDING: Array<{ id: string; runId: string; content: string }> = [];
+
+function TranscriptFooter({ context }: { context?: { bottomPadding: number } }) {
+  return <div style={{ height: context?.bottomPadding ?? 0 }} />;
+}
+
 export function TranscriptList({
+  ref,
+  scrollParent,
+  followOutput = false,
+  bottomPadding = 0,
   items,
   isLoading = false,
   transcriptError = null,
-  pendingUserItems = [],
+  pendingUserItems = EMPTY_PENDING,
   onApprovePlan,
   onRejectPlan,
   onAnswerPlanQuestion,
@@ -183,10 +265,46 @@ export function TranscriptList({
     () => groupTranscriptItems(items, pendingUserItems),
     [items, pendingUserItems],
   );
+  const virtuoso = useRef<VirtuosoHandle>(null);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [questionDrafts, setQuestionDrafts] = useState<Record<string, string[]>>({});
+  const rows = useMemo(() => transcriptRows(groups, expanded), [groups, expanded]);
+  const changeExpanded = (key: string, value: boolean) => setExpanded((state) => ({ ...state, [key]: value }));
+  useImperativeHandle(ref, () => ({
+    getAnchor: () => {
+      if (!scrollParent) return null;
+      const top = scrollParent.getBoundingClientRect().top;
+      const elements = scrollParent.querySelectorAll<HTMLElement>('[data-history-row-id]');
+      const element = Array.from(elements).find((entry) => entry.getBoundingClientRect().bottom > top);
+      if (!element) return null;
+      return { id: element.dataset.historyRowId!, nodeId: element.dataset.historyNodeId || null,
+        offset: top - element.getBoundingClientRect().top };
+    },
+    scrollToAnchor: (anchor) => {
+      const index = rows.findIndex((row) => row.key === anchor.id);
+      if (index < 0) return false;
+      virtuoso.current?.scrollToIndex({ index, align: 'start', offset: anchor.offset });
+      return true;
+    },
+    scrollToNode: (nodeId) => {
+      const index = rows.findIndex((row) => row.nodeId === nodeId);
+      if (index < 0) return false;
+      virtuoso.current?.scrollToIndex({ index, align: 'start' });
+      return true;
+    },
+    scrollToBottom: () => virtuoso.current?.scrollToIndex({ index: 'LAST', align: 'end' }),
+  }), [rows, scrollParent]);
+  useEffect(() => {
+    if (followOutput) virtuoso.current?.autoscrollToBottom();
+  }, [items, followOutput, bottomPadding]);
   const renderDefault = useCallback(
     (item: TranscriptItem) => (
       <TranscriptItemRenderer
         item={item}
+        expanded={expanded[item.id] ?? (item.type === 'plan_approval' && item.status === 'awaiting_approval')}
+        onExpandedChange={(value) => setExpanded((state) => ({ ...state, [item.id]: value }))}
+        questionDrafts={questionDrafts[item.id] ?? (item.type === 'plan_question' ? item.questions.map(() => '') : EMPTY_DRAFTS)}
+        onQuestionDraftsChange={(drafts) => setQuestionDrafts((state) => ({ ...state, [item.id]: drafts }))}
         onApprovePlan={onApprovePlan}
         onRejectPlan={onRejectPlan}
         onAnswerPlanQuestion={onAnswerPlanQuestion}
@@ -203,7 +321,7 @@ export function TranscriptList({
         toolApprovalErrorByItem={toolApprovalErrorByItem}
       />
     ),
-    [onApprovePlan, onRejectPlan, onAnswerPlanQuestion, onApproveTool, onRejectTool, onCopyItem, onEditUserMessage, onDeleteUserMessage, onRetry, onEditBranchAnswer, planActionPending, planErrorByItem, toolApprovalPending, toolApprovalErrorByItem],
+    [expanded, questionDrafts, onApprovePlan, onRejectPlan, onAnswerPlanQuestion, onApproveTool, onRejectTool, onCopyItem, onEditUserMessage, onDeleteUserMessage, onRetry, onEditBranchAnswer, planActionPending, planErrorByItem, toolApprovalPending, toolApprovalErrorByItem],
   );
 
   if (items.length === 0 && pendingUserItems.length === 0) {
@@ -221,35 +339,49 @@ export function TranscriptList({
     );
   }
 
+  const renderRow = (_index: number, row: TranscriptRow) => {
+    let content: ReactNode;
+    switch (row.kind) {
+      case 'pending': content = <PendingUserMessage content={row.content} />; break;
+      case 'item': {
+        const defaultItem = renderDefault(row.item);
+        content = renderItem ? renderItem(row.item, defaultItem) : defaultItem;
+        break;
+      }
+      case 'fold': content = <ProcessedItemsFold items={row.group.items} totalDuration={row.group.duration}
+        expanded={row.expanded} onToggle={() => changeExpanded(row.stateKey, !row.expanded)} />; break;
+      case 'block': {
+        const stateKey = `${row.key}:${row.block.type === 'reasoning' && row.block.streaming}`;
+        content = renderTimelineBlock(row.block, row.isTail, expanded[stateKey], (value) => changeExpanded(stateKey, value));
+        break;
+      }
+      case 'tools': content = <div className={cn('tool-group', !row.expanded && 'collapsed')}>
+        <button type="button" className="tool-group-header" aria-expanded={row.expanded}
+          onClick={() => changeExpanded(row.key, !row.expanded)}>
+          <ChevronRight className="tg-chevron" /><span>工具调用</span><span className="tg-count">{row.count} 个</span>
+        </button>
+      </div>; break;
+      case 'tool': content = <ToolCallCard item={row.tool} expanded={expanded[row.key] ?? false}
+        onExpandedChange={(value) => changeExpanded(row.key, value)} />; break;
+    }
+    return <div className="transcript-row w-full min-w-0 py-0.5" data-history-row-id={row.key}
+      data-history-node-id={row.nodeId ?? undefined}>{content}</div>;
+  };
   return (
-    <div className="transcript-list flex w-full flex-col" role="list">
-      {transcriptError && (
-        <div className="transcript-error py-2 text-center text-xs" style={{ color: 'var(--destructive)' }} role="status">
-          {transcriptError}
-        </div>
-      )}
-      {groups.map((group, index) => {
-        if (group.kind === 'pending') {
-          return <PendingUserMessage key={group.id} content={group.content} />;
-        }
-        if (group.kind === 'single') {
-          const item = group.item;
-          const defaultItem = renderDefault(item);
-          return (
-            <Fragment key={item.id}>
-              {renderItem ? renderItem(item, defaultItem) : defaultItem}
-            </Fragment>
-          );
-        }
-        return (
-          <ProcessedItemsFold
-            key={group.items[0]?.id ? `fold-${group.items[0].id}` : `fold-${index}`}
-            items={group.items}
-            totalDuration={group.duration}
-            renderInner={renderDefault}
-          />
-        );
-      })}
+    <div className="transcript-list w-full min-w-0" role="list">
+      {transcriptError && <div className="py-2 text-center text-xs" style={{ color: 'var(--destructive)' }} role="status">{transcriptError}</div>}
+      {scrollParent ? <Virtuoso
+        ref={virtuoso}
+        customScrollParent={scrollParent}
+        context={{ bottomPadding }}
+        components={{ Footer: TranscriptFooter }}
+        data={rows}
+        computeItemKey={(_index, row) => row.key}
+        initialTopMostItemIndex={{ index: rows.length - 1, align: 'end' }}
+        followOutput={followOutput ? 'auto' : false}
+        increaseViewportBy={{ top: 600, bottom: 600 }}
+        itemContent={renderRow}
+      /> : rows.map((row, index) => <Fragment key={row.key}>{renderRow(index, row)}</Fragment>)}
     </div>
   );
 }

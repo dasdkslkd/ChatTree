@@ -10,7 +10,7 @@ require.extensions['.ts'] = function loadTs(module, filename) {
     fileName: filename,
   }).outputText, filename);
 };
-const { applyTranscriptPatch, stateFromTranscriptSnapshot } = require('../src/utils/transcriptItems.ts');
+const { applyTranscriptPatch, stateFromTranscriptSnapshot, mergeTranscriptPage } = require('../src/utils/transcriptItems.ts');
 const { shouldPatchRunIntoMainConversation, isPruneSummaryRun, getBranchNodeIds } = require('../src/utils/runVisibility.ts');
 const source = ts.createSourceFile('MainPage.tsx', fs.readFileSync(
   path.join(__dirname, '../src/pages/MainPage.tsx'), 'utf8',
@@ -31,7 +31,9 @@ test('手动重试先刷新规范转录再接收同编号流', async () => {
     } }],
   };
   assert.equal(applyTranscriptPatch(transcript, resumedPatch).status, 'ignored');
+  const transcriptStateRef = { current: transcript };
   const retry = loadHook('useCallback', 'streamManager.retryRun(', {
+    transcriptStateRef,
     streamManager: {
       async retryRun(runId, onStarted) {
         calls.push(`retry:${runId}`);
@@ -44,10 +46,11 @@ test('手动重试先刷新规范转录再接收同编号流', async () => {
     transcriptRequestCoordinatorRef: { current: { cancelActive: () => calls.push('cancel') } },
     refreshVisibleTranscriptSnapshot: async (conversationId) => {
       calls.push(`snapshot:${conversationId}`);
-      transcript = stateFromTranscriptSnapshot({
+      transcript = mergeTranscriptPage(transcriptStateRef.current, {
         conversation_id: conversationId, node_id: 'node-1', revision: 3,
         run_revisions: { 'run-1': 3 }, items: [],
-      });
+        node_ids: ['node-1'], branch_node_ids: ['node-1'], next_cursor: null,
+      }, false);
     },
   });
   await retry({ type: 'run_status', run_id: 'run-1', conversation_id: 'conv-1' });
@@ -389,8 +392,48 @@ test('离开对话或清空节点选择时取消等待中的历史校准', () =>
       selectedBranchTipId: null,
       transcriptRequestCoordinatorRef: { current: { cancelActive() { cancelled += 1; } } },
       transcriptStateRef: { current: {} },
-      setTranscriptItems() {}, setTranscriptError() {}, setTranscriptLoading() {},
+      setTranscriptItems() {}, setTranscriptError() {}, setTranscriptLoading() {}, setTranscriptHasOlder() {},
     })();
     assert.equal(cancelled, 1);
   }
+});
+
+test('树和大纲跳转先补页，目标进入窗口后再定位', () => {
+  const calls = [];
+  const bindings = {
+    pendingScrollNodeId: 'ancestor', selectedBranchTipId: 'tip', chatViewMode: 'chat',
+    transcriptLoading: false, historyElement: {}, transcriptHasOlder: true, transcriptError: null,
+    transcriptStateRef: { current: { nodeId: 'tip', window: { nodeIds: ['tip'] } } },
+    loadOlderTranscript() { calls.push('load'); }, autoScrollRef: { current: true },
+    historyListRef: { current: { scrollToNode(id) { calls.push(id); } } },
+    clearPendingScroll() { calls.push('clear'); },
+  };
+  const jump = loadHook('useEffect', 'state.window?.nodeIds.includes(pendingScrollNodeId)', bindings);
+  jump();
+  assert.deepEqual(calls, ['load']);
+  bindings.transcriptStateRef.current.window.nodeIds.unshift('ancestor');
+  jump();
+  assert.deepEqual(calls, ['load', 'ancestor', 'clear']);
+  assert.equal(bindings.autoScrollRef.current, false);
+});
+
+test('恢复位置时仅补齐目标节点，已加载的折叠内容不会导致继续加载全部历史', () => {
+  const calls = [];
+  const bindings = {
+    currentConversation: { id: 'conv-1' }, pendingScrollId: { current: 'conv-1' },
+    transcriptLoading: false, historyElement: {}, transcriptHasOlder: true, transcriptError: null,
+    transcriptStateRef: { current: { conversationId: 'conv-1', window: { nodeIds: ['tip'] } } },
+    scrollPositions: { 'conv-1': { id: 'hidden-block', nodeId: 'ancestor', offset: 10 } },
+    historyListRef: { current: { scrollToAnchor() { return false; }, scrollToNode(id) { calls.push(id); } } },
+    loadOlderTranscript() { calls.push('load'); }, autoScrollRef: { current: true }, scrollToBottom() {},
+  };
+  const restore = loadHook('useLayoutEffect', 'const anchor = scrollPositions[conversationId];', bindings);
+  restore();
+  assert.deepEqual(calls, ['load']);
+  assert.equal(bindings.pendingScrollId.current, 'conv-1');
+  bindings.transcriptStateRef.current.window.nodeIds.unshift('ancestor');
+  restore();
+  assert.deepEqual(calls, ['load', 'ancestor']);
+  assert.equal(bindings.pendingScrollId.current, null);
+  assert.equal(bindings.autoScrollRef.current, false);
 });

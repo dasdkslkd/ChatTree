@@ -21,11 +21,15 @@ type PreviewTarget = {
 
 export function UserMessageItem({
   item,
+  expanded,
+  onExpandedChange,
   onCopy,
   onEdit,
   onDelete,
 }: {
   item: UserMessageTranscriptItem;
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
   onCopy?: TranscriptCopyHandler;
   onEdit?: TranscriptUserMessageActionHandler;
   onDelete?: TranscriptUserMessageDeleteHandler;
@@ -36,7 +40,6 @@ export function UserMessageItem({
   const [preview, setPreview] = useState<PreviewTarget | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState(false);
   const textRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
 
@@ -206,7 +209,7 @@ export function UserMessageItem({
                 type="button"
                 className="flex items-center gap-0.5 p-0 text-[11px] leading-4 cursor-pointer transition-opacity hover:opacity-75"
                 style={{ color: 'var(--icon-accent)' }}
-                onClick={() => setExpanded((value) => !value)}
+                onClick={() => onExpandedChange(!expanded)}
                 aria-expanded={expanded}
               >
                 <ChevronRight className={cn('h-2.5 w-2.5 transition-transform', expanded && 'rotate-90')} />

@@ -384,7 +384,7 @@ function testBodyIsConditionallyRendered() {
   assert.match(source, /\{expanded && \(/);
   assert.match(source, /<div className="tc-body">/);
   // 折叠态下 tc-body 不应常驻 DOM
-  const cardBlock = source.match(/export function ToolCallCard\([\s\S]*?\n\}/);
+  const cardBlock = source.match(/export function ToolCallCard\([\s\S]*?\n\}(?!\))/);
   assert.ok(cardBlock, 'ToolCallCard should be exported');
   assert.match(cardBlock[0], /\{expanded && \(\s*<div className="tc-body">/);
 }

@@ -93,6 +93,10 @@ async function testFetchBranchSnapshotReturnsCompleteResponseWithoutSignal() {
 async function main() {
   await testFetchBranchSnapshotEncodesBothIdsAndForwardsSignal();
   await testFetchBranchSnapshotReturnsCompleteResponseWithoutSignal();
+  const { client, calls } = fakeClient({ node_ids: ['older'], next_cursor: 'older' });
+  const page = await createTranscriptService(client).fetchBranchSnapshot('conv-1', 'tip', undefined, 'before-node');
+  assert.deepEqual(calls[0].config.params, { node_id: 'tip', before: 'before-node' });
+  assert.equal(page.next_cursor, 'older');
   console.log('transcriptService tests passed');
 }
 

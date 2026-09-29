@@ -188,6 +188,12 @@ export interface TranscriptSnapshot {
   items: TranscriptItem[];
 }
 
+export interface TranscriptPage extends TranscriptSnapshot {
+  node_ids: string[];
+  branch_node_ids: string[];
+  next_cursor: string | null;
+}
+
 export interface TranscriptPatch {
   type: 'transcript_patch';
   conversation_id: string;

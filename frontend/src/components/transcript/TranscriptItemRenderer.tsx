@@ -14,6 +14,10 @@ import { formatClockTime } from '../../utils/time';
 
 interface TranscriptItemRendererProps extends TranscriptActionHandlers {
   item: TranscriptItem;
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
+  questionDrafts: string[];
+  onQuestionDraftsChange: (drafts: string[]) => void;
 }
 
 function UnknownTranscriptItem({ item }: { item: TranscriptItem }) {
@@ -83,6 +87,8 @@ function RunStatusTranscriptItem({ item, onRetry }: { item: RunStatusItem; onRet
 export const TranscriptItemRenderer = memo(
   function TranscriptItemRenderer({
     item,
+    expanded,
+    onExpandedChange,
     onApprovePlan,
     onRejectPlan,
     onAnswerPlanQuestion,
@@ -97,12 +103,16 @@ export const TranscriptItemRenderer = memo(
     planErrorByItem,
     toolApprovalPending,
     toolApprovalErrorByItem,
+    questionDrafts,
+    onQuestionDraftsChange,
   }: TranscriptItemRendererProps) {
   switch (item.type) {
     case 'user_message':
       return (
         <UserMessageItem
           item={item}
+          expanded={expanded}
+          onExpandedChange={onExpandedChange}
           onCopy={onCopyItem}
           onEdit={onEditUserMessage}
           onDelete={onDeleteUserMessage}
@@ -125,6 +135,8 @@ export const TranscriptItemRenderer = memo(
       return (
         <PlanQuestionCard
           item={item}
+          drafts={questionDrafts}
+          onDraftsChange={onQuestionDraftsChange}
           onAnswerPlanQuestion={onAnswerPlanQuestion}
           planActionPending={planActionPending}
           planErrorByItem={planErrorByItem}
@@ -134,6 +146,8 @@ export const TranscriptItemRenderer = memo(
       return (
         <PlanApprovalCard
           item={item}
+          expanded={expanded}
+          onExpandedChange={onExpandedChange}
           onApprovePlan={onApprovePlan}
           onRejectPlan={onRejectPlan}
           planActionPending={planActionPending}
@@ -156,14 +170,15 @@ export const TranscriptItemRenderer = memo(
     case 'prune_summary':
       return (
         <div className={`${item.type === 'compact' ? 'transcript-compact' : 'transcript-prune-summary'} w-full py-3`} role="listitem">
-          <details className="group/summary min-w-0 border-y py-2" style={{ borderColor: 'var(--border)' }}>
+          <details open={expanded} onToggle={(event) => onExpandedChange(event.currentTarget.open)}
+            className="group/summary min-w-0 border-y py-2" style={{ borderColor: 'var(--border)' }}>
             <summary className="flex cursor-pointer list-none items-center gap-2 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
               <Scissors className="h-3.5 w-3.5 shrink-0" />
               <span>{item.type === 'compact' ? `上下文已${item.trigger === 'auto' ? '自动' : '手动'}压缩` : '从此处引入剪枝摘要'}</span>
               <time>{formatClockTime(item.created_at)}</time>
               <ChevronRight className="h-3.5 w-3.5 transition-transform group-open/summary:rotate-90" />
             </summary>
-            <div className="mt-3 min-w-0 text-sm" style={{ color: 'var(--fg-secondary)' }}>
+            {expanded && <div className="mt-3 min-w-0 text-sm" style={{ color: 'var(--fg-secondary)' }}>
               {item.type === 'prune_summary' && (
                 <p className="mb-2 break-all text-xs" style={{ color: 'var(--fg-tertiary)' }}>
                   来源节点：{item.node_id} · 覆盖 {item.covered_direct_child_ids.length} 个子分支、{item.covered_node_ids.length} 个节点
@@ -175,7 +190,7 @@ export const TranscriptItemRenderer = memo(
                   {item.coverage_notes.map((note, index) => <li key={index}>{note}</li>)}
                 </ul>
               )}
-            </div>
+            </div>}
           </details>
         </div>
       );
@@ -188,6 +203,8 @@ export const TranscriptItemRenderer = memo(
   (prevProps, nextProps) => {
     // 行组件按 item 内容跳过重渲染：未变化的历史消息不再重建 Markdown/折叠等 DOM
     return prevProps.item === nextProps.item
+      && prevProps.expanded === nextProps.expanded
+      && prevProps.questionDrafts === nextProps.questionDrafts
       && prevProps.planActionPending === nextProps.planActionPending
       && prevProps.planErrorByItem === nextProps.planErrorByItem
       && prevProps.toolApprovalPending === nextProps.toolApprovalPending

@@ -1,5 +1,5 @@
 # backend/api/routes/conversations.py
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 import asyncio
@@ -438,6 +438,8 @@ async def delete_conversation(
 async def get_conversation_transcript(
     conversation_id: str,
     node_id: Optional[str] = None,
+    before: Optional[str] = None,
+    budget_bytes: int = Query(default=1048576, ge=32768, le=1048576),
     assembler: TranscriptAssembler = Depends(get_transcript_assembler),
     run_manager: RunManager = Depends(get_run_manager),
 ):
@@ -456,7 +458,13 @@ async def get_conversation_transcript(
             stream["target_node_id"] = run.get("target_node_id")
             stream["node_id"] = run.get("target_node_id")
             active_streams.append(stream)
-        return assembler.snapshot(conversation_id, node_id, active_streams)
+        try:
+            return assembler.snapshot(
+                conversation_id, node_id, active_streams,
+                before=before, budget_bytes=budget_bytes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Transcript branch not found") from exc
     except HTTPException:

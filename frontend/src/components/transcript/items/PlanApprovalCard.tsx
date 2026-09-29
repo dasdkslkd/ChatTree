@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { Check, ChevronRight, ClipboardList, Loader2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import MarkdownContent from '../../MarkdownContent';
@@ -14,19 +13,22 @@ function statusLabel(status: string | null | undefined, pending: string | null):
 
 export function PlanApprovalCard({
   item,
+  expanded,
+  onExpandedChange,
   onApprovePlan,
   onRejectPlan,
   planActionPending = null,
   planErrorByItem = {},
 }: {
   item: PlanApprovalItem;
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
   onApprovePlan?: TranscriptPlanActionHandler;
   onRejectPlan?: TranscriptPlanActionHandler;
   planActionPending?: string | null;
   planErrorByItem?: Record<string, string>;
 }) {
   const awaiting = item.status === 'awaiting_approval';
-  const [expanded, setExpanded] = useState(awaiting);
   const label = statusLabel(item.status, planActionPending);
   const title = (item.plan || '').split(/\r?\n/).map((line) => line.trim().replace(/^#+\s*/, '')).find(Boolean) || '计划';
 
@@ -39,7 +41,7 @@ export function PlanApprovalCard({
             type="button"
             className="flex min-w-0 flex-1 items-center gap-2 text-left"
             style={{ color: 'inherit' }}
-            onClick={() => setExpanded((value) => !value)}
+            onClick={() => onExpandedChange(!expanded)}
             aria-expanded={expanded}
           >
             <span className="shrink-0">计划 · {label}</span>

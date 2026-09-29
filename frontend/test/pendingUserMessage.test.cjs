@@ -19,7 +19,7 @@ function testPendingUserBubbleRendersImmediateFeedback() {
 
 function testTranscriptListAcceptsPendingUserItemsProp() {
   assert.match(transcriptList, /pendingUserItems\?: Array<\{ id: string; runId: string; content: string \}>/);
-  assert.match(transcriptList, /pendingUserItems = \[\],/);
+  assert.match(transcriptList, /pendingUserItems = EMPTY_PENDING,/);
   assert.match(transcriptList, /if \(items\.length === 0 && pendingUserItems\.length === 0\)/);
   // 按 run 定位到对应的模型输出之前，未开始输出时才放在末尾
   assert.match(transcriptList, /const pendingByRunId = new Map\(pendingUserItems\.map\(\(item\) => \[item\.runId, item\]\)\)/);

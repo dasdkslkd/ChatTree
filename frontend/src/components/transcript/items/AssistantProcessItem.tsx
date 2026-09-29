@@ -37,7 +37,7 @@ function toolBlockToRenderItem(
   };
 }
 
-function timelineFromBlocks(item: AssistantProcessTranscriptItem): ProcessRenderBlock[] {
+export function timelineFromBlocks(item: AssistantProcessTranscriptItem): ProcessRenderBlock[] {
   const blocks = Array.isArray(item.blocks) ? item.blocks : [];
   const timeline: ProcessRenderBlock[] = [];
   let pendingTools: ToolRenderItem[] = [];
@@ -46,7 +46,7 @@ function timelineFromBlocks(item: AssistantProcessTranscriptItem): ProcessRender
     if (pendingTools.length === 0) return;
     timeline.push({
       type: 'tools',
-      key: `tools:${pendingTools.map((tool) => tool.key).join(':')}`,
+      key: `tools:${pendingTools[0].key}`,
       items: pendingTools,
     });
     pendingTools = [];

@@ -122,7 +122,7 @@ import {
   getStreamStatusText as getStreamStatusLabel,
 } from '../utils/streaming';
 import { ChatInput } from '../components/ChatInput';
-import { TranscriptList } from '../components/transcript/TranscriptList';
+import { TranscriptList, type TranscriptListHandle, type TranscriptScrollAnchor } from '../components/transcript/TranscriptList';
 import TreeView from './TreeView';
 import { FileBrowser } from '../components/FileBrowser';
 import {
@@ -145,8 +145,7 @@ import {
 import {
   applyTranscriptPatch,
   normalizeTranscriptItems,
-  stateFromTranscriptSnapshot,
-  findTranscriptAnchorElement,
+  mergeTranscriptPage,
   isTranscriptItemVisibleNow,
   isTranscriptItemOnCurrentBranch,
   getTranscriptItemNodeId,
@@ -218,7 +217,7 @@ export default function ChatPage() {
     readStoredSidebarWidth(getBrowserStorage(), PROFILE_RIGHT_PANEL_STORAGE_KEY, RIGHT_PANEL_WIDTH),
   );
   const [resizingSidebar, setResizingSidebar] = useState<SidebarResizeSide | null>(null);
-  const [scrollPositions, setScrollPositions] = useState<Record<string, number>>({});
+  const [scrollPositions, setScrollPositions] = useState<Record<string, TranscriptScrollAnchor | null>>({});
   const [isScrolling, setIsScrolling] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [composerHeight, setComposerHeight] = useState(0);
@@ -246,6 +245,7 @@ export default function ChatPage() {
   const [taskContextMode, setTaskContextMode] = useState<TaskContextMode>('attached');
   const [transcriptItems, setTranscriptItems] = useState<TranscriptItem[]>([]);
   const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const [transcriptHasOlder, setTranscriptHasOlder] = useState(false);
   const [transcriptError, setTranscriptError] = useState<string | null>(null);
   const [planActionPending, setPlanActionPending] = useState<string | null>(null);
   const [planError, setPlanError] = useState<Record<string, string>>({});
@@ -280,6 +280,14 @@ export default function ChatPage() {
   const pendingImageUrlsRef = useRef(new Map<string, string>());
   const scrollTimeoutRef = useRef<number | null>(null);
   const historyRef = useRef<HTMLDivElement>(null);
+  const historyListRef = useRef<TranscriptListHandle>(null);
+  const prependAnchorRef = useRef<TranscriptScrollAnchor | null>(null);
+  const [historyElement, setHistoryElement] = useState<HTMLDivElement | null>(null);
+  const previousScrollTopRef = useRef(0);
+  const historyContainerRef = useCallback((element: HTMLDivElement | null) => {
+    historyRef.current = element;
+    setHistoryElement(element);
+  }, []);
   const composerObserverRef = useRef<ResizeObserver | null>(null);
   // 监听底部输入框高度变化，动态调整对话列表底部留白，避免长输入增高后遮挡最后一条消息
   const composerRef = useCallback((node: HTMLElement | null) => {
@@ -313,9 +321,11 @@ export default function ChatPage() {
       fetchSnapshot: transcriptService.fetchBranchSnapshot,
       getVisibleTarget: getCurrentVisibleTranscriptTip,
       onLoadingChange: setTranscriptLoading,
-      onSnapshot: (snapshot) => {
-        const next = stateFromTranscriptSnapshot(snapshot);
+      onSnapshot: (snapshot, older) => {
+        if (older) prependAnchorRef.current = historyListRef.current?.getAnchor() ?? null;
+        const next = mergeTranscriptPage(transcriptStateRef.current, snapshot, older);
         transcriptStateRef.current = next;
+        setTranscriptHasOlder(Boolean(next.window?.nextCursor));
         setTranscriptItems(normalizeTranscriptItems(next.items));
       },
       onErrorChange: (error) => setTranscriptError(
@@ -323,6 +333,22 @@ export default function ChatPage() {
       ),
     });
   }
+
+  const loadOlderTranscript = useCallback(async () => {
+    const target = getCurrentVisibleTranscriptTip();
+    const state = transcriptStateRef.current;
+    const beforeNodeId = state.window?.nextCursor;
+    if (!target || !beforeNodeId || state.conversationId !== target.conversationId || state.nodeId !== target.tipNodeId) return;
+    autoScrollRef.current = false;
+    return transcriptRequestCoordinatorRef.current?.request({ ...target, beforeNodeId });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (prependAnchorRef.current) {
+      historyListRef.current?.scrollToAnchor(prependAnchorRef.current);
+      prependAnchorRef.current = null;
+    }
+  }, [transcriptItems]);
 
   useEffect(
     () => importAssetPreviewCache.subscribe(
@@ -458,18 +484,24 @@ export default function ChatPage() {
   }, []);
 
   const scrollToBottom = useCallback(() => {
-    const container = historyRef.current;
-    if (!container) return;
-    container.scrollTop = container.scrollHeight;
+    autoScrollRef.current = true;
+    historyListRef.current?.scrollToBottom();
   }, []);
 
   const handleScroll = useCallback(() => {
     setIsScrolling(true);
     autoScrollRef.current = isAtBottom();
     setShowScrollToBottom(!isAtBottom(160));
+    const container = historyRef.current;
+    if (container) {
+      if (container.scrollTop < previousScrollTopRef.current && container.scrollTop < container.clientHeight) {
+        void loadOlderTranscript();
+      }
+      previousScrollTopRef.current = container.scrollTop;
+    }
     if (scrollTimeoutRef.current) clearTimeout(scrollTimeoutRef.current);
     scrollTimeoutRef.current = window.setTimeout(() => setIsScrolling(false), 1000);
-  }, [isAtBottom]);
+  }, [isAtBottom, loadOlderTranscript]);
 
   const {
     conversations, currentConversation,
@@ -676,6 +708,7 @@ export default function ChatPage() {
     if (!conversationId || !tipNodeId) {
       transcriptRequestCoordinatorRef.current?.cancelActive();
       transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, runRevisions: {}, items: [] };
+      setTranscriptHasOlder(false);
       setTranscriptItems([]);
       setTranscriptError(null);
       setTranscriptLoading(false);
@@ -1017,6 +1050,7 @@ export default function ChatPage() {
     if (!conversationId || !selectedBranchTipId) {
       transcriptRequestCoordinatorRef.current?.cancelActive();
       transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, runRevisions: {}, items: [] };
+      setTranscriptHasOlder(false);
       setTranscriptItems([]);
       setTranscriptError(null);
       setTranscriptLoading(false);
@@ -1874,32 +1908,6 @@ export default function ChatPage() {
     refreshTaskNotifications,
   ]);
 
-  useLayoutEffect(() => {
-    if (currentBranchHasStreamingChat && autoScrollRef.current) {
-      scrollToBottom();
-    }
-  }, [currentBranchHasStreamingChat, scrollToBottom, transcriptItems]);
-
-  // 内容异步增高（懒加载 Markdown/公式/代码高亮等）时，若处于底部则继续贴底
-  useEffect(() => {
-    const container = historyRef.current;
-    const content = container?.firstElementChild;
-    if (!container || !content) return;
-    const observer = new ResizeObserver(() => {
-      if (autoScrollRef.current) container.scrollTop = container.scrollHeight;
-      setShowScrollToBottom(!isAtBottom(160));
-    });
-    observer.observe(content);
-    return () => observer.disconnect();
-  }, [currentConversation?.id, isAtBottom]);
-
-  // 输入框高度变化后若处于底部则继续贴底，避免增高后遮挡最后一条消息
-  useLayoutEffect(() => {
-    if (autoScrollRef.current) {
-      scrollToBottom();
-    }
-  }, [composerHeight, scrollToBottom]);
-
   useEffect(() => {
     loadConversations();
   }, [loadConversations]);
@@ -2064,11 +2072,8 @@ export default function ChatPage() {
     saveComposerDraft();
     resetEditState();
     if (currentConversation && historyRef.current) {
-      const el = historyRef.current;
-      setScrollPositions(prev => ({
-        ...prev,
-        [currentConversation.id]: el.scrollTop
-      }));
+      const anchor = autoScrollRef.current ? null : historyListRef.current?.getAnchor() ?? null;
+      setScrollPositions(prev => ({ ...prev, [currentConversation.id]: anchor }));
     }
     pendingScrollId.current = id;
     resetEditState();
@@ -2086,36 +2091,40 @@ export default function ChatPage() {
   };
 
   useLayoutEffect(() => {
-    if (pendingScrollId.current && historyRef.current && currentConversation?.id === pendingScrollId.current) {
-      const savedPosition = scrollPositions[pendingScrollId.current];
-      if (savedPosition !== undefined) {
-        historyRef.current.scrollTop = savedPosition;
-      } else {
-        historyRef.current.scrollTop = historyRef.current.scrollHeight;
+    const conversationId = currentConversation?.id;
+    if (!conversationId || pendingScrollId.current !== conversationId || transcriptLoading
+      || transcriptStateRef.current.conversationId !== conversationId || !historyElement) return;
+    const anchor = scrollPositions[conversationId];
+    if (anchor) {
+      const restored = historyListRef.current?.scrollToAnchor(anchor);
+      const nodeLoaded = anchor.nodeId && transcriptStateRef.current.window?.nodeIds.includes(anchor.nodeId);
+      if (!restored && !nodeLoaded && transcriptHasOlder && !transcriptError) {
+        void loadOlderTranscript();
+        return;
       }
-      pendingScrollId.current = null;
-      autoScrollRef.current = isAtBottom();
+      if (!restored && anchor.nodeId) historyListRef.current?.scrollToNode(anchor.nodeId);
+      autoScrollRef.current = false;
+    } else {
+      scrollToBottom();
     }
-  }, [currentConversation, isAtBottom, transcriptItems, scrollPositions]);
+    pendingScrollId.current = null;
+  }, [currentConversation?.id, transcriptItems, transcriptLoading, transcriptHasOlder, transcriptError,
+    historyElement, scrollPositions, loadOlderTranscript, scrollToBottom]);
 
-  // 从树视图双击跳转：等待消息渲染后滚动到目标节点
+  // 树与大纲跳转先补齐目标节点，再交给虚拟列表定位，不等待离屏的页面元素。
   useEffect(() => {
-    if (!pendingScrollNodeId || chatViewMode !== 'chat') return;
-    const pendingRendered = transcriptItems.some((item) => getTranscriptItemNodeId(item) === pendingScrollNodeId);
-    if (!pendingRendered) return;
-    const tryScroll = () => {
-      const el = findTranscriptAnchorElement(historyRef.current, {
-        nodeId: pendingScrollNodeId,
-      });
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        clearPendingScroll();
-      } else {
-        requestAnimationFrame(tryScroll);
-      }
-    };
-    requestAnimationFrame(tryScroll);
-  }, [pendingScrollNodeId, transcriptItems, chatViewMode, clearPendingScroll]);
+    if (!pendingScrollNodeId || chatViewMode !== 'chat' || transcriptLoading || !historyElement) return;
+    const state = transcriptStateRef.current;
+    if (state.nodeId !== selectedBranchTipId) return;
+    if (!state.window?.nodeIds.includes(pendingScrollNodeId)) {
+      if (transcriptHasOlder && !transcriptError) void loadOlderTranscript();
+      return;
+    }
+    autoScrollRef.current = false;
+    historyListRef.current?.scrollToNode(pendingScrollNodeId);
+    clearPendingScroll();
+  }, [pendingScrollNodeId, selectedBranchTipId, transcriptItems, transcriptLoading, transcriptHasOlder,
+    transcriptError, historyElement, chatViewMode, clearPendingScroll, loadOlderTranscript]);
 
   // 对话切换后预载树数据：驱动消息操作行的分支翻页器与节点引用补全
   const activeConversationId = currentConversation?.id;
@@ -2409,6 +2418,9 @@ export default function ChatPage() {
       try {
         await streamManager.retryRun(item.run_id, async () => {
           transcriptRequestCoordinatorRef.current?.cancelActive();
+          const runRevisions = { ...transcriptStateRef.current.runRevisions };
+          delete runRevisions[item.run_id!];
+          transcriptStateRef.current = { ...transcriptStateRef.current, runRevisions };
           await refreshVisibleTranscriptSnapshot(item.conversation_id);
         });
       } catch (error) {
@@ -2455,22 +2467,16 @@ export default function ChatPage() {
   }, [liveBranchToolPermissionMode, currentBranchToolPermissionMode, selectedBranchTipId, switchNode]);
 
   const handleJumpToMessage = (target: TranscriptScrollTarget) => {
-    const element = findTranscriptAnchorElement(historyRef.current, target);
-    if (element) {
-      element.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    if (target.nodeId) useConversationStore.setState({ pendingScrollNodeId: target.nodeId });
   };
 
-  const outline = useMemo(() => transcriptItems
-    .filter((item): item is UserMessageItem => item.type === 'user_message')
-    .map((m) => {
-      const clean = getUserDisplayContent(m);
-      return {
-        text: clean,
-        messageId: m.id,
-        nodeId: m.node_id,
-      };
-    }), [transcriptItems]);
+  const outline = useMemo(() => {
+    const nodes = treeData?.nodes ?? [];
+    return [...getBranchNodeIds(nodes, selectedBranchTipId)].reverse()
+      .map((id) => nodes.find((node) => node.id === id))
+      .filter((node) => node && node.user_content)
+      .map((node) => ({ text: parseFileMention(node!.user_content)?.cleanContent ?? node!.user_content, nodeId: node!.id, messageId: null }));
+  }, [treeData, selectedBranchTipId]);
 
   const renderTranscriptItem = (item: TranscriptItem, defaultItem: React.ReactNode) => {
     const nodeId = getTranscriptItemNodeId(item);
@@ -3196,19 +3202,31 @@ export default function ChatPage() {
           ) : (
             <>
               <div
-                ref={historyRef}
+                ref={historyContainerRef}
                 className={cn(
                   'chat-history-scroll w-full flex-1 overflow-y-scroll pt-4 flex flex-col items-center custom-scrollbar',
                   isScrolling && 'scrollbar-visible'
                 )}
-                style={{ paddingBottom: Math.max(composerHeight + 40, 140) }}
                 onScroll={handleScroll}
+                onWheel={(event) => {
+                  const container = historyRef.current;
+                  if (event.deltaY < 0 && container && container.scrollTop < container.clientHeight) void loadOlderTranscript();
+                }}
               >
                 <div
                   className="flex flex-col px-4"
                   style={{ width: 'min(var(--content-max-width), 100%)' }}
                 >
+                  {transcriptHasOlder && <button type="button" className="py-2 text-xs" style={{ color: 'var(--fg-tertiary)' }}
+                    disabled={transcriptLoading} onClick={() => void loadOlderTranscript()}>
+                    {transcriptLoading ? '正在加载更早消息…' : '加载更早消息'}
+                  </button>}
                   <TranscriptList
+                    key={currentConversation?.id}
+                    ref={historyListRef}
+                    scrollParent={historyElement ?? undefined}
+                    followOutput={autoScrollRef.current}
+                    bottomPadding={Math.max(composerHeight + 40, 140)}
                     items={displayTranscriptItems}
                     pendingUserItems={pendingUserItems}
                     isLoading={transcriptLoading}
