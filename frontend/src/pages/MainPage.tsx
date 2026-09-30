@@ -2945,7 +2945,6 @@ export default function ChatPage() {
               />
               <kbd className="app-search-kbd">⌘K</kbd>
             </div>
-            <div className="app-sidebar-project-heading">项目</div>
             <div className="app-sidebar-projects custom-scrollbar">
               {projectGroups.map((group) => {
                 const visible = getVisibleProjectConversations(group);
