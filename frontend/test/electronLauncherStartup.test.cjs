@@ -233,3 +233,47 @@ test('窗口重新激活时聚焦当前页面，导航页和连接中页面保�
   shellWindow.emit('focus');
   assert.deepEqual(focused, ['local', 'remote']);
 });
+
+test('开发版使用独立桌面存储，安装版目录和显式启动器目录保持不变', () => {
+  const projectRoot = path.resolve(__dirname, '../..');
+  const installedHome = path.join(projectRoot, '.build', 'installed-user-data');
+  const configuredClientHome = path.join(projectRoot, 'tmp', 'client');
+  const startupSource = source.slice(0, source.indexOf('let launcherProcess')) + source.slice(
+    source.indexOf('function isDevMode()'),
+    source.indexOf('function startAutoUpdater()'),
+  );
+  for (const isPackaged of [false, true]) {
+    for (const clientHome of [undefined, configuredClientHome]) {
+      let userData = installedHome;
+      const directories = [];
+      const app = {
+        isPackaged,
+        getPath: () => userData,
+        setPath(name, value) {
+          assert.equal(name, 'userData');
+          assert.ok(directories.includes(value), '设置用户目录前必须先创建目录');
+          userData = value;
+        },
+      };
+      const settings = vm.runInNewContext(`${startupSource}\n({ CLIENT_HOME, LOG_DIR, THEME_FILE })`, {
+        require(name) {
+          if (name === 'electron') return { app };
+          if (name === 'electron-updater') return {};
+          if (name === 'fs') return { mkdirSync: (directory) => directories.push(directory) };
+          return require(name);
+        },
+        __dirname: path.join(projectRoot, 'frontend', 'electron'),
+        process: {
+          env: { CHATTREE_CLIENT_HOME: clientHome },
+          resourcesPath: path.join(projectRoot, 'resources'),
+        },
+      });
+      const expectedHome = isPackaged ? installedHome : path.join(projectRoot, 'tmp', 'electron');
+      assert.equal(userData, expectedHome);
+      assert.equal(settings.CLIENT_HOME, clientHome || path.join(expectedHome, 'client'));
+      assert.equal(settings.LOG_DIR, path.join(expectedHome, 'logs'));
+      assert.equal(settings.THEME_FILE, path.join(expectedHome, 'theme.json'));
+      if (isPackaged) assert.deepEqual(directories, []);
+    }
+  }
+});

@@ -49,11 +49,11 @@ function testEveryMainPagePersistenceKeyIsProfileScoped() {
   assert.match(projectStorage, /const PROFILE_ID = getProfileContext\(\)\.profileId;/);
   assert.match(
     projectStorage,
-    /profileStorageKey\(PROFILE_ID, PROJECT_ORDER_STORAGE_KEY\)/,
-    'PROJECT_ORDER_STORAGE_KEY must be scoped by the immutable route Profile',
+    /profileStorageKey\(PROFILE_ID, logicalKey\)/,
+    '项目状态存储键必须按当前连接配置隔离',
   );
-  assert.match(projectStorage, /localStorage\.getItem\(PROFILE_PROJECT_ORDER_STORAGE_KEY\)/);
-  assert.match(projectStorage, /localStorage\.setItem\(PROFILE_PROJECT_ORDER_STORAGE_KEY,/);
+  assert.match(projectStorage, /localStorage\.getItem\(profileStorageKey\(PROFILE_ID, logicalKey\)\)/);
+  assert.match(projectStorage, /localStorage\.setItem\(profileStorageKey\(PROFILE_ID, logicalKey\),/);
   for (const key of [
     'PROFILE_LEFT_SIDEBAR_STORAGE_KEY',
     'PROFILE_RIGHT_PANEL_STORAGE_KEY',

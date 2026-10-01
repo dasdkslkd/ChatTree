@@ -6,6 +6,14 @@ const { spawn } = require("child_process");
 const http = require("http");
 const { createInterface } = require("readline");
 
+const PROJECT_ROOT = path.join(__dirname, "..", "..");
+
+if (isDevMode()) {
+  const userDataPath = path.join(PROJECT_ROOT, "tmp", "electron");
+  fs.mkdirSync(userDataPath, { recursive: true });
+  app.setPath("userData", userDataPath);
+}
+
 const LAUNCHER_READY_PREFIX = "CHATTREE_LAUNCHER_READY ";
 const CLIENT_HOME = process.env.CHATTREE_CLIENT_HOME
   ? path.resolve(process.env.CHATTREE_CLIENT_HOME)
@@ -13,7 +21,6 @@ const CLIENT_HOME = process.env.CHATTREE_CLIENT_HOME
 const FRONTEND_DIST = app.isPackaged
   ? path.join(process.resourcesPath, "frontend")
   : path.join(__dirname, "..", "dist");
-const PROJECT_ROOT = path.join(__dirname, "..", "..");
 const LOG_DIR = path.join(app.getPath("userData"), "logs");
 const LOG_FILE = path.join(LOG_DIR, "launcher.log");
 const THEME_FILE = path.join(app.getPath("userData"), "theme.json");

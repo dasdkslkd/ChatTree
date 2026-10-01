@@ -77,12 +77,14 @@ function testCanonicalKeysAndCentralKeySets() {
   assert.deepEqual(ALL_PROFILE_STORAGE_KEYS, [
     'conversation-storage',
     'chattree.projectOrder',
+    'chattree.collapsedProjectIds',
     'chattree.leftSidebarWidth',
     'chattree.rightPanelWidth',
   ]);
   assert.deepEqual(SERVER_BOUND_PROFILE_STORAGE_KEYS, [
     'conversation-storage',
     'chattree.projectOrder',
+    'chattree.collapsedProjectIds',
   ]);
 }
 
@@ -228,7 +230,7 @@ function testFirstBindSameBindAndExactRebindCleanup() {
       null,
     );
   }
-  for (const logicalKey of ALL_PROFILE_STORAGE_KEYS.slice(2)) {
+  for (const logicalKey of ALL_PROFILE_STORAGE_KEYS.slice(SERVER_BOUND_PROFILE_STORAGE_KEYS.length)) {
     assert.notEqual(
       harness.storage.getItem(profileStorageKey('profile-a', logicalKey)),
       null,
@@ -316,12 +318,57 @@ function testStorageFailuresAreWrappedAndRebindIsRetryable() {
   assert.equal(harness.values.has(failingKey), false);
 }
 
+function testProjectCollapseSurvivesRestart() {
+  const {
+    COLLAPSED_PROJECT_IDS_STORAGE_KEY,
+    PROJECT_ORDER_STORAGE_KEY,
+  } = require(profileStorageModule);
+  const contextModule = path.join(__dirname, '../src/runtime/profileContext.ts');
+  const projectModule = path.join(__dirname, '../src/utils/projectStorage.ts');
+  const { groupConversationsByProject } = require('../src/utils/projectGroups.ts');
+  const harness = memoryStorage();
+  const previousWindow = global.window;
+  global.window = { localStorage: harness.storage };
+  const restart = (profileId) => {
+    delete require.cache[contextModule];
+    delete require.cache[projectModule];
+    require(contextModule).initializeProfileContext(`http://localhost/s/${profileId}`);
+    return require(projectModule);
+  };
+  try {
+    let projects = restart('profile-a');
+    assert.deepEqual(projects.loadProjectIds(COLLAPSED_PROJECT_IDS_STORAGE_KEY), []);
+    projects.saveProjectIds(PROJECT_ORDER_STORAGE_KEY, ['b', 'a']);
+    projects.saveProjectIds(COLLAPSED_PROJECT_IDS_STORAGE_KEY, ['a']);
+
+    projects = restart('profile-a');
+    const groups = groupConversationsByProject([], {
+      extraWorkspaces: [{ project_id: 'a', cwd: '/a' }, { project_id: 'b', cwd: '/b' }],
+      projectOrder: projects.loadProjectIds(PROJECT_ORDER_STORAGE_KEY),
+      collapsedProjectIds: new Set(projects.loadProjectIds(COLLAPSED_PROJECT_IDS_STORAGE_KEY)),
+    });
+    assert.deepEqual(groups.map((group) => [group.id, group.isCollapsed]), [['b', false], ['a', true]]);
+
+    assert.deepEqual(restart('profile-b').loadProjectIds(COLLAPSED_PROJECT_IDS_STORAGE_KEY), [],
+      '其他连接配置的项目折叠状态独立保存');
+    projects = restart('profile-a');
+    projects.saveProjectIds(COLLAPSED_PROJECT_IDS_STORAGE_KEY, []);
+    projects = restart('profile-a');
+    assert.deepEqual(projects.loadProjectIds(COLLAPSED_PROJECT_IDS_STORAGE_KEY), [],
+      '项目重新展开后，重启也保持展开');
+    assert.deepEqual(projects.loadProjectIds(PROJECT_ORDER_STORAGE_KEY), ['b', 'a']);
+  } finally {
+    global.window = previousWindow;
+  }
+}
+
 function main() {
   testCanonicalKeysAndCentralKeySets();
   testOnlyLocalAdoptsLegacyOnceWithoutOverwritingScopedValues();
   testMigrationFailureLeavesMarkerUnsetAndRetryConverges();
   testFirstBindSameBindAndExactRebindCleanup();
   testStorageFailuresAreWrappedAndRebindIsRetryable();
+  testProjectCollapseSurvivesRestart();
   console.log('profile storage tests passed');
 }
 

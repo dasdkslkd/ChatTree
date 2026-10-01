@@ -69,7 +69,9 @@ import {
   ImportAssetPreviewCache,
 } from '../runtime/importAssetPreview';
 import {
+  COLLAPSED_PROJECT_IDS_STORAGE_KEY,
   LEFT_SIDEBAR_STORAGE_KEY,
+  PROJECT_ORDER_STORAGE_KEY,
   RIGHT_PANEL_STORAGE_KEY,
   profileStorageKey,
 } from '../runtime/profileStorage';
@@ -160,8 +162,8 @@ import { MarkdownView } from '../components/markdown/MarkdownView';
 import { SyntaxHighlighter, oneDark } from '../components/markdown/languages';
 import {
   getBrowserStorage,
-  loadProjectOrder,
-  saveProjectOrder,
+  loadProjectIds,
+  saveProjectIds,
 } from '../utils/projectStorage';
 import {
   normalizeTaskContextMode,
@@ -257,13 +259,15 @@ export default function ChatPage() {
   const [conversationSearch, setConversationSearch] = useState('');
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [projectPickerSearch, setProjectPickerSearch] = useState('');
-  const [collapsedProjectIds, setCollapsedProjectIds] = useState<Set<string>>(() => new Set());
+  const [collapsedProjectIds, setCollapsedProjectIds] = useState<Set<string>>(() =>
+    new Set(loadProjectIds(COLLAPSED_PROJECT_IDS_STORAGE_KEY)),
+  );
   const [expandedHistoryProjectIds, setExpandedHistoryProjectIds] = useState<Set<string>>(() => new Set());
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const modelConfig = useModelStore((state) => state.config);
   const defaultToolPermissionMode = getConfiguredDefaultToolPermissionMode(modelConfig);
   const [projectWorkspaces, setProjectWorkspaces] = useState<WorkspaceContext[]>([]);
-  const [projectOrder, setProjectOrder] = useState<string[]>(() => loadProjectOrder());
+  const [projectOrder, setProjectOrder] = useState<string[]>(() => loadProjectIds(PROJECT_ORDER_STORAGE_KEY));
   const [projectConfigs, setProjectConfigs] = useState<Record<string, ProjectCapabilityConfig>>({});
   const [draggingProjectId, setDraggingProjectId] = useState<string | null>(null);
   const [projectFolderSubmitting, setProjectFolderSubmitting] = useState(false);
@@ -1208,6 +1212,10 @@ export default function ChatPage() {
     }
   }, [currentConversation?.workspace?.cwd, allProjectGroups, selectedProjectId]);
 
+  useEffect(() => {
+    saveProjectIds(COLLAPSED_PROJECT_IDS_STORAGE_KEY, Array.from(collapsedProjectIds));
+  }, [collapsedProjectIds]);
+
   const toggleProjectCollapsed = (projectId: string) => {
     setCollapsedProjectIds((prev) => {
       const next = new Set(prev);
@@ -1219,7 +1227,7 @@ export default function ChatPage() {
 
   const updateProjectOrder = useCallback((order: string[]) => {
     setProjectOrder(order);
-    saveProjectOrder(order);
+    saveProjectIds(PROJECT_ORDER_STORAGE_KEY, order);
   }, []);
 
   const handleProjectDragStart = useCallback((event: DragEvent, projectId: string) => {

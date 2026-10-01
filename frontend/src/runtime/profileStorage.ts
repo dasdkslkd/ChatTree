@@ -1,11 +1,13 @@
 export const CONVERSATION_STORAGE_KEY = 'conversation-storage';
 export const PROJECT_ORDER_STORAGE_KEY = 'chattree.projectOrder';
+export const COLLAPSED_PROJECT_IDS_STORAGE_KEY = 'chattree.collapsedProjectIds';
 export const LEFT_SIDEBAR_STORAGE_KEY = 'chattree.leftSidebarWidth';
 export const RIGHT_PANEL_STORAGE_KEY = 'chattree.rightPanelWidth';
 
 export const ALL_PROFILE_STORAGE_KEYS = [
   CONVERSATION_STORAGE_KEY,
   PROJECT_ORDER_STORAGE_KEY,
+  COLLAPSED_PROJECT_IDS_STORAGE_KEY,
   LEFT_SIDEBAR_STORAGE_KEY,
   RIGHT_PANEL_STORAGE_KEY,
 ] as const;
@@ -13,6 +15,7 @@ export const ALL_PROFILE_STORAGE_KEYS = [
 export const SERVER_BOUND_PROFILE_STORAGE_KEYS = [
   CONVERSATION_STORAGE_KEY,
   PROJECT_ORDER_STORAGE_KEY,
+  COLLAPSED_PROJECT_IDS_STORAGE_KEY,
 ] as const;
 
 export const LEGACY_MIGRATION_MARKER = 'legacy-storage-migrated-v1';
