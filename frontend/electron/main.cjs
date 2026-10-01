@@ -14,6 +14,7 @@ if (isDevMode()) {
   app.setPath("userData", userDataPath);
 }
 
+const TAB_BAR_HEIGHT = 36;
 const LAUNCHER_READY_PREFIX = "CHATTREE_LAUNCHER_READY ";
 const CLIENT_HOME = process.env.CHATTREE_CLIENT_HOME
   ? path.resolve(process.env.CHATTREE_CLIENT_HOME)
@@ -499,7 +500,7 @@ function layoutActiveTab() {
   const tab = tabs[activeTabId];
   if (!tab?.view) return;
   const bounds = shellWindow.getContentBounds();
-  tab.view.setBounds({ x: 0, y: 40, width: bounds.width, height: bounds.height - 40 });
+  tab.view.setBounds({ x: 0, y: TAB_BAR_HEIGHT, width: bounds.width, height: bounds.height - TAB_BAR_HEIGHT });
 }
 
 // ── Window creation ────────────────────────────────────────────────────
@@ -510,6 +511,12 @@ async function createShellWindow() {
     height: 800,
     minWidth: 800,
     minHeight: 600,
+    titleBarStyle: "hidden",
+    titleBarOverlay: {
+      height: TAB_BAR_HEIGHT,
+      color: "#00000000",
+      symbolColor: nativeTheme.shouldUseDarkColors ? "#fbf7f4" : "#2a1c14",
+    },
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -620,6 +627,13 @@ app.on("web-contents-created", (_event, contents) => {
     if (launcherOrigin && url.startsWith(launcherOrigin)) return;
     event.preventDefault();
     if (isExternalUrl(url)) shell.openExternal(url);
+  });
+});
+
+nativeTheme.on("updated", () => {
+  if (process.platform === "darwin") return;
+  shellWindow?.setTitleBarOverlay({
+    symbolColor: nativeTheme.shouldUseDarkColors ? "#fbf7f4" : "#2a1c14",
   });
 });
 

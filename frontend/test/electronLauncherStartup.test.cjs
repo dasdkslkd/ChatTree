@@ -209,6 +209,8 @@ test('窗口重新激活时聚焦当前页面，导航页和连接中页面保�
       connecting: { view: null },
     },
     activeTabId: 'local',
+    TAB_BAR_HEIGHT: 36,
+    nativeTheme: { shouldUseDarkColors: false },
     handleShortcut() {},
     layoutActiveTab() {},
   };

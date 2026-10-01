@@ -49,6 +49,7 @@ function renderTabs() {
     el.appendChild(dot);
 
     const label = document.createElement("span");
+    label.className = "tab-label";
     label.textContent = tab.label;
     el.appendChild(label);
 
