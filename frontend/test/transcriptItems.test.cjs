@@ -37,12 +37,14 @@ function testSnapshotCreatesPatchState() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 5,
+    run_revisions: { run: 5 },
     items: [{ id: 'u', type: 'user_message', node_id: 'node-1' }],
   });
 
   assert.equal(state.conversationId, 'conv-1');
   assert.equal(state.nodeId, 'node-1');
   assert.equal(state.revision, 5);
+  assert.deepEqual(state.runRevisions, { run: 5 });
   assert.deepEqual(state.items.map((item) => item.id), ['u']);
 }
 
@@ -53,6 +55,7 @@ function testUpsertReplacesSameIdWithoutReplacingWholeList() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [first, { id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'old' }, last],
   });
 
@@ -61,6 +64,7 @@ function testUpsertReplacesSameIdWithoutReplacingWholeList() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false, terminal: false,
     operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'new' }, index: 1 }],
   });
 
@@ -75,6 +79,7 @@ function testMultiUpsertReordersOnlyThePatchedSlice() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [
       { id: 'u', type: 'user_message', node_id: 'node-1' },
       { id: 'plan', type: 'plan_approval', node_id: 'node-1' },
@@ -87,6 +92,7 @@ function testMultiUpsertReordersOnlyThePatchedSlice() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false, terminal: false,
     operations: [
       { op: 'upsert', item: { id: 'process', type: 'assistant_process', node_id: 'node-1' }, index: 1 },
       { op: 'upsert', item: { id: 'plan', type: 'plan_approval', node_id: 'node-1' }, index: 2 },
@@ -103,6 +109,7 @@ function testRemoveDeletesByIdOnly() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [
       { id: 'keep', type: 'user_message', node_id: 'node-1' },
       { id: 'remove', type: 'assistant_process', node_id: 'node-1' },
@@ -114,6 +121,7 @@ function testRemoveDeletesByIdOnly() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false, terminal: false,
     operations: [{ op: 'remove', id: 'remove' }],
   });
 
@@ -125,21 +133,30 @@ function testRevisionGapRequestsSnapshotCalibration() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [],
   });
 
-  const result = applyTranscriptPatch(state, {
+  const patch = {
     type: 'transcript_patch',
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 3,
+    run_id: 'run', base_revision: 2, reset: false, terminal: false,
     operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'latest' }, index: 0 }],
-  });
+  };
+  const result = applyTranscriptPatch(state, patch);
 
   assert.equal(result.status, 'snapshot_needed');
   assert.equal(result.state, state);
   assert.deepEqual(result.state.items.map((item) => item.id), []);
   assert.equal(result.state.revision, 1);
+
+  // 事件编号允许跳跃；只要基准修订已应用，就没有遗漏展示增量。
+  const continuous = applyTranscriptPatch(state, { ...patch, base_revision: 1 });
+  assert.equal(continuous.status, 'applied');
+  assert.deepEqual(continuous.state.items.map((item) => item.id), ['a']);
+  assert.equal(continuous.state.runRevisions.run, 3);
 }
 
 function testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot() {
@@ -147,6 +164,7 @@ function testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'parent-node',
     revision: 0,
+    run_revisions: { run: 0 },
     items: [{ id: 'message:parent', type: 'user_message', node_id: 'parent-node', content: 'parent' }],
   });
 
@@ -155,6 +173,7 @@ function testInitialTargetMismatchDiscardsPatchAndNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'child-node',
     revision: 1,
+    run_id: 'run', base_revision: 0, reset: false, terminal: false,
     operations: [
       { op: 'upsert', item: { id: 'message:child-user', type: 'user_message', node_id: 'child-node', content: 'child' }, index: 0 },
       { op: 'upsert', item: { id: 'message:child-answer', type: 'assistant_answer', node_id: 'child-node', content: 'answer' }, index: 1 },
@@ -171,6 +190,7 @@ function testDuplicateRevisionIsIgnored() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
+    run_revisions: { run: 2 },
     items: [{ id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'current' }],
   });
 
@@ -179,6 +199,7 @@ function testDuplicateRevisionIsIgnored() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false, terminal: false,
     operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', node_id: 'node-1', content: 'stale' }, index: 0 }],
   });
 
@@ -191,6 +212,7 @@ function testNewUpsertUsesBackendIndexInsteadOfAppending() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [
       { id: 'u', type: 'user_message', node_id: 'node-1' },
       { id: 'answer', type: 'assistant_answer', node_id: 'node-1' },
@@ -202,6 +224,7 @@ function testNewUpsertUsesBackendIndexInsteadOfAppending() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false, terminal: false,
     operations: [
       { op: 'upsert', item: { id: 'process', type: 'assistant_process', node_id: 'node-1' }, index: 1 },
     ],
@@ -216,6 +239,7 @@ function testUpsertWithoutBackendIndexNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 1,
+    run_revisions: { run: 1 },
     items: [{ id: 'u', type: 'user_message', node_id: 'node-1' }],
   });
 
@@ -224,6 +248,7 @@ function testUpsertWithoutBackendIndexNeedsSnapshot() {
     conversation_id: 'conv-1',
     node_id: 'node-1',
     revision: 2,
+    run_id: 'run', base_revision: 1, reset: false, terminal: false,
     operations: [{ op: 'upsert', item: { id: 'a', type: 'assistant_answer', node_id: 'node-1' } }],
   });
 
