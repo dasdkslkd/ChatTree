@@ -3252,7 +3252,7 @@ export default function ChatPage() {
                     key={currentConversation?.id}
                     ref={historyListRef}
                     scrollParent={historyElement ?? undefined}
-                    followOutput={autoScrollRef.current}
+                    followOutput={() => autoScrollRef.current}
                     bottomPadding={Math.max(composerHeight + 40, 140)}
                     items={displayTranscriptItems}
                     pendingUserItems={pendingUserItems}

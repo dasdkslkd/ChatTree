@@ -64,7 +64,7 @@ export interface TranscriptListHandle {
 interface TranscriptListProps extends TranscriptActionHandlers {
   ref?: Ref<TranscriptListHandle>;
   scrollParent?: HTMLElement;
-  followOutput?: boolean;
+  followOutput?: () => boolean;
   bottomPadding?: number;
 
   items: TranscriptItem[];
@@ -239,7 +239,7 @@ function TranscriptFooter({ context }: { context?: { bottomPadding: number } }) 
 export function TranscriptList({
   ref,
   scrollParent,
-  followOutput = false,
+  followOutput,
   bottomPadding = 0,
   items,
   isLoading = false,
@@ -271,6 +271,9 @@ export function TranscriptList({
   const [questionDrafts, setQuestionDrafts] = useState<Record<string, string[]>>({});
   const rows = useMemo(() => transcriptRows(groups, expanded), [groups, expanded]);
   const changeExpanded = (key: string, value: boolean) => setExpanded((state) => ({ ...state, [key]: value }));
+  const scrollToBottom = useCallback(() => {
+    virtuoso.current?.scrollToIndex({ index: 'LAST', align: 'end' });
+  }, []);
   useImperativeHandle(ref, () => ({
     getAnchor: () => {
       if (!scrollParent) return null;
@@ -293,11 +296,8 @@ export function TranscriptList({
       virtuoso.current?.scrollToIndex({ index, align: 'start' });
       return true;
     },
-    scrollToBottom: () => virtuoso.current?.scrollToIndex({ index: 'LAST', align: 'end' }),
-  }), [rows, scrollParent]);
-  useEffect(() => {
-    if (followOutput) virtuoso.current?.autoscrollToBottom();
-  }, [items, followOutput, bottomPadding]);
+    scrollToBottom,
+  }), [rows, scrollParent, scrollToBottom]);
   const renderDefault = useCallback(
     (item: TranscriptItem) => (
       <TranscriptItemRenderer
@@ -385,7 +385,9 @@ export function TranscriptList({
         data={rows}
         computeItemKey={(_index, row) => row.key}
         initialTopMostItemIndex={{ index: rows.length - 1, align: 'end' }}
-        followOutput={followOutput ? 'auto' : false}
+        totalListHeightChanged={() => {
+          if (followOutput?.()) scrollToBottom();
+        }}
         increaseViewportBy={{ top: 600, bottom: 600 }}
         itemContent={renderRow}
       /> : rows.map((row, index) => <Fragment key={row.key}>{renderRow(index, row)}</Fragment>)}
