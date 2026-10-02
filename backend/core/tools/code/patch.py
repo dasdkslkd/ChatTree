@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from io import StringIO
 import os
 import re
 import tempfile
@@ -130,16 +131,20 @@ def _looks_like_numbered_read_line(text: str) -> bool:
     return any(re.match(r"^\s*\d+(?:\t|\u2192)", line) for line in text.splitlines())
 
 
-def _apply_simple_unified_patch(workspace: CodeWorkspace, file_patches: List[_FilePatch], targets: List[Path]) -> List[str]:
+def _apply_simple_unified_patch(workspace: CodeWorkspace, file_patches: List[_FilePatch], targets: List[Path]) -> tuple[List[str], Dict[str, str], Dict[str, str]]:
     changed: List[str] = []
+    before: Dict[str, str] = {}
+    after: Dict[str, str] = {}
     for file_patch, target in zip(file_patches, targets):
         if not target.exists():
             raise ValueError(f"target file does not exist: {file_patch.path}")
-        _apply_file_patch_streaming(target, file_patch)
+        old_content, new_content = _apply_file_patch_streaming(target, file_patch)
+        before.setdefault(str(target), old_content)
+        after[str(target)] = new_content
         changed.append(workspace.relative(target))
     if not changed:
         raise ValueError("no file changes found in patch")
-    return changed
+    return changed, before, after
 
 
 def _parse_unified_patch(patch: str) -> List[_FilePatch]:
@@ -191,7 +196,7 @@ def _parse_unified_patch(patch: str) -> List[_FilePatch]:
     return file_patches
 
 
-def _apply_file_patch_streaming(target: Path, file_patch: _FilePatch) -> None:
+def _apply_file_patch_streaming(target: Path, file_patch: _FilePatch) -> tuple[str, str]:
     resolved_hunks = _resolve_patch_hunk_offsets(target, file_patch)
     eol = _file_newline(target)
     temp_name: Optional[str] = None
@@ -204,8 +209,9 @@ def _apply_file_patch_streaming(target: Path, file_patch: _FilePatch) -> None:
             delete=False,
         ) as output:
             temp_name = output.name
-            _rewrite_patch_stream(target, output, resolved_hunks, file_patch.path, eol)
+            snapshot = _rewrite_patch_stream(target, output, resolved_hunks, file_patch.path, eol)
         os.replace(temp_name, target)
+        return snapshot
     except Exception:
         if temp_name:
             try:
@@ -280,16 +286,19 @@ def _find_unique_hunk_offset_streaming(target: Path, expected: List[str], path: 
     )
 
 
-def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: str, eol: str) -> None:
+def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: str, eol: str) -> tuple[str, str]:
+    before = StringIO()
+    after = StringIO()
     hunk_index = 0
     current_index = 0
     with target.open("r", encoding="utf-8") as source:
         while True:
             next_hunk = hunks[hunk_index] if hunk_index < len(hunks) else None
             if next_hunk is not None and current_index == next_hunk.old_index:
-                _consume_expected_lines(source, next_hunk.remove, path, next_hunk.header)
+                before.write(_consume_expected_lines(source, next_hunk.remove, path, next_hunk.header))
                 for line in next_hunk.add:
                     output.write(line + eol)
+                    after.write(line + "\n")
                 current_index += len(next_hunk.remove)
                 hunk_index += 1
                 continue
@@ -297,7 +306,9 @@ def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: s
             raw_line = source.readline()
             if raw_line == "":
                 break
+            before.write(raw_line)
             output.write(_strip_line_ending(raw_line) + eol)
+            after.write(_strip_line_ending(raw_line) + "\n")
             current_index += 1
 
         while hunk_index < len(hunks):
@@ -306,11 +317,16 @@ def _rewrite_patch_stream(target: Path, output, hunks: List[_PatchHunk], path: s
                 raise ValueError(f"hunk does not match target file: {path}; {hunk.header}")
             for line in hunk.add:
                 output.write(line + eol)
+                after.write(line + "\n")
             hunk_index += 1
+    return before.getvalue(), after.getvalue()
 
 
-def _consume_expected_lines(source, expected: List[str], path: str, hunk_header: str) -> None:
+def _consume_expected_lines(source, expected: List[str], path: str, hunk_header: str) -> str:
+    consumed: List[str] = []
     for expected_line in expected:
         raw_line = source.readline()
         if raw_line == "" or _strip_line_ending(raw_line) != expected_line:
             raise ValueError(f"hunk does not match target file: {path}; {hunk_header}")
+        consumed.append(raw_line)
+    return "".join(consumed)

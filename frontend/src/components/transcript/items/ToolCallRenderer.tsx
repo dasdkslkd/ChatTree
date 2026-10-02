@@ -339,19 +339,8 @@ function fileDiffSpec(icon: LucideIcon): ToolSpec {
           </>
         );
       }
-      if (!toolResultId) {
-        const content = asString(result?.content);
-        const summary = result ? asString(result.summary) : '';
-        const applied = result ? Boolean(result.applied ?? result.success) : null;
-        return (
-          <>
-            {path && <MetaRow items={[{ label: '文件', value: truncate(path, 80) }, { label: '状态', value: applied === true ? '已应用' : applied === false ? '未应用' : '', tone: applied === false ? 'error' : 'default' }]} />}
-            {status === 'running' && !result && <EmptyState text="执行中..." />}
-            {summary && <PreBlock variant="output">{summary}</PreBlock>}
-            {content && <PreBlock variant="output">{content}</PreBlock>}
-            {result && !content && !summary && <PreBlock variant="output">{JSON.stringify(result, null, 2)}</PreBlock>}
-          </>
-        );
+      if (status === 'running' && !result) {
+        return <><EmptyState text="执行中..." /><FileDiffView path={path} args={args} /></>;
       }
       return (
         <FileDiffView
@@ -629,6 +618,7 @@ const TOOL_SPECS: Record<string, ToolSpec> = {
   read: readSpec(),
   edit: fileDiffSpec(Pencil),
   write: fileDiffSpec(Pencil),
+  patch: fileDiffSpec(Pencil),
   web: {
     icon: Globe,
     detail: (args, result, status) => (
@@ -673,7 +663,7 @@ export function ToolCallCard({ item, expanded: controlledExpanded, onExpandedCha
   const [rawLoadError, setRawLoadError] = useState(false);
   const args = useMemo(() => asObject(tryParseJSON(item.argsText)) || {}, [item.argsText]);
   const storedResult = useMemo(() => asObject(tryParseJSON(item.outputText)), [item.outputText]);
-  const hasRawResult = storedResult?.truncated === true && typeof storedResult.preview === 'string';
+  const hasRawResult = !['edit', 'write', 'patch'].includes(item.name) && storedResult?.truncated === true && typeof storedResult.preview === 'string';
   const displayOutput = rawOutput ?? item.outputText;
   const result = useMemo(() => asObject(tryParseJSON(displayOutput)), [displayOutput]);
   const spec = getToolSpec(item.name);

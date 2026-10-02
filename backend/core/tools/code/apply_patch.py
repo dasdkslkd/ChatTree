@@ -45,11 +45,17 @@ class ApplyPatchTool(common._CodeTool):
             targets = [self.workspace.check_write(base / file_patch.path) for file_patch in file_patches]
             with common._path_locks(targets):
                 try:
-                    changed = patch._apply_simple_unified_patch(self.workspace, file_patches, targets)
+                    changed, before, after = patch._apply_simple_unified_patch(self.workspace, file_patches, targets)
                 finally:
                     for target in targets:
                         common._file_observations(kwargs).pop(str(target), None)
         except (common.CodeToolError, UnicodeDecodeError, ValueError) as exc:
             message = str(exc) or type(exc).__name__
             return common._error("patch_failed", message)
-        return common._json({"applied": True, "files_changed": changed})
+        return common._json({
+            "applied": True,
+            "files_changed": changed,
+            "before": before,
+            "after": after,
+            "existed": {path: True for path in before},
+        })

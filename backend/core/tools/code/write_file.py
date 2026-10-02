@@ -69,5 +69,6 @@ class WriteFileTool(common._CodeTool):
             "mode": "overwrite" if exists else "create",
             "before_path": str(target),
             "before": before,
+            "after": content,
             "existed": exists,
         })

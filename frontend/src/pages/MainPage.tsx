@@ -127,6 +127,7 @@ import { ChatInput } from '../components/ChatInput';
 import { TranscriptList, type TranscriptListHandle, type TranscriptScrollAnchor } from '../components/transcript/TranscriptList';
 import TreeView from './TreeView';
 import { FileBrowser } from '../components/FileBrowser';
+import { ReviewPanel } from '../components/ReviewPanel';
 import {
   getVisibleProjectConversations,
   getWorkspaceForNewConversation,
@@ -210,7 +211,7 @@ type QueuedMessage = {
 export default function ChatPage() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [outlineCollapsed, setOutlineCollapsed] = useState(false);
-  const [rightPanelView, setRightPanelView] = useState<'outline' | 'side' | 'tasks' | 'files'>('outline');
+  const [rightPanelView, setRightPanelView] = useState<'outline' | 'side' | 'tasks' | 'files' | 'review'>('outline');
   const [selectedSideRunId, setSelectedSideRunId] = useState<string | null>(null);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(() =>
     readStoredSidebarWidth(getBrowserStorage(), PROFILE_LEFT_SIDEBAR_STORAGE_KEY, LEFT_SIDEBAR_WIDTH),
@@ -3427,6 +3428,16 @@ export default function ChatPage() {
                   )}
                 </Button>
                 <Button
+                  variant={rightPanelView === 'review' ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className="h-8 shrink-0 gap-1.5 px-2 text-xs"
+                  onClick={() => setRightPanelView('review')}
+                  aria-label="审查"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span className="min-w-0 truncate">审查</span>
+                </Button>
+                <Button
                   variant={rightPanelView === 'files' ? 'secondary' : 'ghost'}
                   size="sm"
                   className="h-8 shrink-0 gap-1.5 px-2 text-xs"
@@ -3471,6 +3482,8 @@ export default function ChatPage() {
                     </TextTooltip>
                   ))}
                 </div>
+              ) : rightPanelView === 'review' ? (
+                <ReviewPanel conversationId={currentConversation?.id} items={displayTranscriptItems} roots={fileBrowserRoots} />
               ) : rightPanelView === 'tasks' ? (
                 renderTaskPanel()
               ) : rightPanelView === 'files' ? null : selectedSideRunItem ? (

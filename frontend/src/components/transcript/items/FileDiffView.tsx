@@ -1,200 +1,89 @@
-import { useCallback, useEffect, useState } from 'react';
-import { diffLines } from 'diff';
-import { RotateCcw } from 'lucide-react';
-import { toast } from '@/utils/toast';
-import { messageApi } from '../../../api/message';
+import { useEffect, useMemo, useState } from 'react';
+import { parsePatch, structuredPatch, type StructuredPatch } from 'diff';
+import { ChevronRight, FileText } from 'lucide-react';
+import { messageApi, type ToolResultSlice } from '../../../api/message';
+import { snapshotDiffs, diffStats } from './toolCallFormatting';
 
-interface FileDiffViewProps {
-  path: string;
-  toolResultId?: string;
-  conversationId?: string;
-  args: Record<string, unknown>;
-}
-
-interface DiffEntry {
-  before: string;
-  after?: string;
-}
-
-const CONTEXT_LINES = 3;
-
-interface DiffRow {
-  kind: 'ctx' | 'add' | 'del' | 'gap';
-  text: string;
-}
-
-function buildDiffRows(before: string, after: string): { rows: DiffRow[]; added: number; removed: number } {
-  const parts = diffLines(before, after);
-  let added = 0;
-  let removed = 0;
-  const flat: DiffRow[] = [];
-  for (const part of parts) {
-    if (part.added) added += part.value.split('\n').filter((line) => line).length;
-    if (part.removed) removed += part.value.split('\n').filter((line) => line).length;
-    const kind: DiffRow['kind'] = part.added ? 'add' : part.removed ? 'del' : 'ctx';
-    const lines = part.value.replace(/\n$/, '').split('\n');
-    for (const text of lines) flat.push({ kind, text });
-  }
-
-  const changed = flat.flatMap((row, index) => (row.kind === 'ctx' ? [] : [index]));
-  if (changed.length === 0) return { rows: flat, added, removed };
-
-  // 以每个变更行为中心保留 CONTEXT_LINES 行上下文，相邻窗口合并为一个 hunk
-  const hunks: Array<[number, number]> = [];
-  let start = -1;
-  let end = -1;
-  for (const index of changed) {
-    const hunkStart = Math.max(0, index - CONTEXT_LINES);
-    const hunkEnd = Math.min(flat.length - 1, index + CONTEXT_LINES);
-    if (start === -1) {
-      start = hunkStart;
-      end = hunkEnd;
-    } else if (hunkStart <= end + 1) {
-      end = Math.max(end, hunkEnd);
-    } else {
-      hunks.push([start, end]);
-      start = hunkStart;
-      end = hunkEnd;
-    }
-  }
-  if (start !== -1) hunks.push([start, end]);
-
-  const rows: DiffRow[] = [];
-  let cursor = 0;
-  for (const [hunkStart, hunkEnd] of hunks) {
-    if (hunkStart > cursor) rows.push({ kind: 'gap', text: `⋯ ${hunkStart - cursor} 行` });
-    for (let index = hunkStart; index <= hunkEnd; index += 1) rows.push(flat[index]);
-    cursor = hunkEnd + 1;
-  }
-  if (cursor < flat.length) rows.push({ kind: 'gap', text: `⋯ ${flat.length - cursor} 行` });
-  return { rows, added, removed };
-}
-
-function DiffHunk({ before, after }: { before: string; after: string }) {
-  const { rows, added, removed } = buildDiffRows(before, after);
+export function FileDiff({ diff, defaultOpen = true }: { diff: StructuredPatch; defaultOpen?: boolean }) {
+  const { added, removed } = diffStats([diff]);
+  const rawPath = (diff.newFileName === '/dev/null' ? diff.oldFileName : diff.newFileName) || diff.oldFileName || '';
+  const path = diff.isGit ? rawPath.replace(/^[ab]\//, '') : rawPath;
+  const split = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  let previousEnd = 1;
   return (
-    <div className="tc-diff">
-      <div className="tc-diff-meta">
-        <span className="tc-diff-add">+{added}</span>
-        <span className="tc-diff-del">-{removed}</span>
-      </div>
-      <div className="tc-diff-body">
-        {rows.map((row, index) => {
-          if (row.kind === 'gap') {
-            return (
-              <div key={index} className="tc-diff-line tc-diff-line-gap">
-                <span className="tc-diff-mark" />
-                <span className="tc-diff-text">{row.text}</span>
-              </div>
-            );
-          }
-          const mark = row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : '';
-          const className = row.kind === 'add'
-            ? 'tc-diff-line tc-diff-line-add'
-            : row.kind === 'del'
-              ? 'tc-diff-line tc-diff-line-del'
-              : 'tc-diff-line tc-diff-line-ctx';
+    <details className="tc-file-diff" open={defaultOpen}>
+      <summary className="tc-diff-toolbar">
+        <ChevronRight className="tc-diff-chevron" />
+        <FileText className="tc-diff-file-icon" />
+        <span className="tc-diff-path"><span>{path.slice(0, split + 1)}</span>{path.slice(split + 1)}</span>
+        <span className="tc-diff-meta" aria-label={`新增 ${added} 行，删除 ${removed} 行`}>
+          <span className="tc-diff-add">+{added}</span>
+          <span className="tc-diff-del">-{removed}</span>
+        </span>
+      </summary>
+      <div className="tc-diff-body custom-scrollbar">
+        {diff.isBinary ? <div className="tc-empty">二进制文件已修改</div> : diff.hunks.length === 0 ? (
+          <div className="tc-empty">{diff.isCreate ? '新建空文件' : diff.isDelete ? '文件已删除' : '文件属性已修改'}</div>
+        ) : diff.hunks.map((hunk, hunkIndex) => {
+          let oldLine = hunk.oldStart;
+          let newLine = hunk.newStart;
+          const skipped = hunk.oldStart - previousEnd;
+          previousEnd = hunk.oldStart + hunk.oldLines;
           return (
-            <div key={index} className={className}>
-              <span className="tc-diff-mark">{mark}</span>
-              <span className="tc-diff-text">{row.text}</span>
+            <div key={hunkIndex}>
+              {skipped > 0 && <div className="tc-diff-line-gap">{skipped} 行未修改</div>}
+              {hunk.lines.map((line, index) => {
+                const mark = line[0];
+                if (mark === '\\') return <div key={index} className="tc-diff-line-gap">文件末尾无换行</div>;
+                const kind = mark === '+' ? 'add' : mark === '-' ? 'del' : 'ctx';
+                const oldNumber = mark === '+' ? '' : oldLine++;
+                const newNumber = mark === '-' ? '' : newLine++;
+                return (
+                  <div key={index} className={`tc-diff-line tc-diff-line-${kind}`}>
+                    <span className="tc-diff-number">{oldNumber}</span>
+                    <span className="tc-diff-number">{newNumber}</span>
+                    <span className="tc-diff-mark">{mark === ' ' ? '' : mark}</span>
+                    <span className="tc-diff-text">{line.slice(1)}</span>
+                  </div>
+                );
+              })}
             </div>
           );
         })}
       </div>
-    </div>
+    </details>
   );
 }
 
-export function FileDiffView({ path, toolResultId, conversationId, args }: FileDiffViewProps) {
-  const [entry, setEntry] = useState<DiffEntry | null>(null);
-  const [loading, setLoading] = useState(Boolean(toolResultId));
-  const [loadError, setLoadError] = useState(false);
-  const [reverting, setReverting] = useState(false);
-
-  useEffect(() => {
-    if (!toolResultId || !conversationId) {
-      setLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setLoadError(false);
-    messageApi
-      .getToolResult(conversationId, toolResultId)
-      .then((slice) => {
-        if (cancelled) return;
-        const before = slice.diff_before;
-        const first = before ? Object.entries(before)[0] : null;
-        if (first) {
-          setEntry({ before: first[1].before, after: first[1].after });
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setLoadError(true);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [conversationId, toolResultId]);
-
-  const hasAfter = (entry && typeof entry.after === 'string')
-    || Object.prototype.hasOwnProperty.call(args, 'content');
-  const after = (entry && typeof entry.after === 'string')
-    ? entry.after
-    : (typeof args.content === 'string' ? args.content : '');
-
-  const handleRevert = useCallback(async () => {
-    if (!toolResultId || !conversationId) return;
-    if (!window.confirm('确定要回退这个文件的变更吗？')) return;
-    setReverting(true);
-    try {
-      await messageApi.revertToolResult(conversationId, toolResultId);
-      toast.success('已回退变更');
-    } catch {
-      toast.error('回退失败');
-    } finally {
-      setReverting(false);
-    }
-  }, [conversationId, toolResultId]);
-
-  const revertible = Boolean(toolResultId);
-
-  return (
-    <div className="tc-file-diff">
-      <MetaRow path={path} revertible={revertible} reverting={reverting} onRevert={handleRevert} />
-      {loading && <div className="tc-empty">加载变更中...</div>}
-      {!loading && loadError && <div className="tc-empty">加载变更记录失败</div>}
-      {!loading && !loadError && !revertible && <div className="tc-empty">该改动发生在本功能启用之前，暂无变更快照可展示</div>}
-      {!loading && !loadError && revertible && entry === null && <div className="tc-empty">此改动无可回退的变更记录</div>}
-      {!loading && !loadError && entry !== null && !hasAfter && <div className="tc-empty">无法还原完整新内容，可回退该改动</div>}
-      {!loading && !loadError && entry !== null && hasAfter && <DiffHunk before={entry.before} after={after} />}
-    </div>
-  );
-}
-
-function MetaRow({
-  path,
-  revertible,
-  reverting,
-  onRevert,
-}: {
+export function FileDiffView({ path, toolResultId, conversationId, args }: {
   path: string;
-  revertible: boolean;
-  reverting: boolean;
-  onRevert: () => void;
+  toolResultId?: string;
+  conversationId?: string;
+  args: Record<string, unknown>;
 }) {
-  return (
-    <div className="tc-diff-toolbar">
-      <span className="tc-meta-value">{path}</span>
-      {revertible && (
-        <button type="button" className="tc-copy tc-copy-subtle" onClick={onRevert} disabled={reverting}>
-          <RotateCcw className="h-3 w-3" />
-          <span>{reverting ? '回退中...' : '回退改动'}</span>
-        </button>
-      )}
-    </div>
-  );
+  const [loaded, setLoaded] = useState<{ id: string; slice?: ToolResultSlice; error?: string } | null>(null);
+  useEffect(() => {
+    if (!toolResultId || !conversationId) return;
+    let cancelled = false;
+    messageApi.getToolResult(conversationId, toolResultId, 0, 1)
+      .then((slice) => { if (!cancelled) setLoaded({ id: toolResultId, slice }); })
+      .catch(() => { if (!cancelled) setLoaded({ id: toolResultId, error: '加载变更记录失败' }); });
+    return () => { cancelled = true; };
+  }, [conversationId, toolResultId]);
+
+  const diffs = useMemo(() => {
+    if (toolResultId) return loaded?.id === toolResultId ? snapshotDiffs(loaded.slice?.diff_before || {}) : [];
+    if (typeof args.patch === 'string') return parsePatch(args.patch);
+    if (typeof args.content === 'string') return snapshotDiffs({ [path]: { before: '', after: args.content, existed: false } });
+    if (Array.isArray(args.replacements)) return args.replacements.map((entry) => {
+      const replacement = entry as { old: string; new: string };
+      return structuredPatch(path, path, replacement.old, replacement.new, undefined, undefined, { context: 3 });
+    });
+    return [];
+  }, [args, loaded, path, toolResultId]);
+
+  if (toolResultId && loaded?.id !== toolResultId) return <div className="tc-empty">加载变更中...</div>;
+  if (loaded?.error) return <div className="tc-empty">{loaded.error}</div>;
+  if (!diffs.length) return <div className="tc-empty">{toolResultId ? '暂无文件变更记录' : '等待执行后展示变更'}</div>;
+  return <>{diffs.map((diff, index) => <FileDiff key={`${diff.newFileName}:${index}`} diff={diff} />)}</>;
 }

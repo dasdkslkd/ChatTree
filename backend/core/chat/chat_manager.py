@@ -54,6 +54,8 @@ from .refer_context import (
     parse_refer_prompt_args,
 )
 from .tool_result_format import (
+    _extract_diff_snapshot,
+    _strip_diff_snapshot,
     apply_round_tool_result_budget,
     format_persisted_tool_result,
     read_has_explicit_length,
@@ -3881,7 +3883,7 @@ class ChatManager:
         arguments: Optional[Dict[str, Any]] = None,
     ) -> Message:
         result = str(message.get("content") or "")
-        raw_result = result
+        raw_result = _strip_diff_snapshot(result) if name in {"edit", "write", "patch"} else result
         tool_result_id = str(uuid.uuid4())
         result = format_persisted_tool_result(
             raw_result=raw_result,
@@ -4117,6 +4119,7 @@ class ChatManager:
                     run_context=call_run_context,
                     tool_ref=tool_ref,
                 )
+                raw_result = str(message.get("content") or "")
                 model_message = self._model_visible_tool_message(
                     message,
                     name=name,
@@ -4220,11 +4223,7 @@ class ChatManager:
             }
             if raw_output != output:
                 result_payload["raw_output"] = raw_output
-            diff_before = (
-                parsed_result.get("diff_before")
-                if isinstance(parsed_result, dict)
-                else None
-            )
+            diff_before = _extract_diff_snapshot(raw_result) if name in {"edit", "write", "patch"} else None
             if isinstance(diff_before, dict) and diff_before:
                 result_payload["artifact_outputs"] = [
                     json.dumps(diff_before, ensure_ascii=False, separators=(",", ":"))

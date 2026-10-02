@@ -1041,7 +1041,7 @@ class TranscriptAssembler:
             "id": f"tool-call:{call['id']}",
             "tool_call_id": call.get("provider_tool_call_id") or call.get("id"),
             "tool_name": call.get("name") or "",
-            "args_preview": call.get("args_preview") or "",
+            "args_preview": (call.get("args_inline") if call.get("name") in {"edit", "write", "patch"} else call.get("args_preview")) or "",
             "result_preview": result.get("output_preview") if result else None,
             "status": status,
         }
@@ -1082,7 +1082,7 @@ class TranscriptAssembler:
             "run_id": call.get("run_id"),
             "tool_call_id": call.get("provider_tool_call_id") or call.get("id"),
             "tool_name": call.get("name") or "",
-            "args_preview": call.get("args_preview") or "",
+            "args_preview": (call.get("args_inline") if call.get("name") in {"edit", "write", "patch"} else call.get("args_preview")) or "",
             "result_preview": result.get("output_preview") if result else None,
             "status": status,
             "created_at": call.get("created_at"),

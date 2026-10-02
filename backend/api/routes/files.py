@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from backend.api.dependencies import get_config_manager
 from backend.api.errors import ApiError
 from backend.core.projects import normalize_projects_config
+from backend.core.subprocess_utils import subprocess_window_kwargs
 from backend.core.workspace import normalize_workspace
 
 router = APIRouter()
@@ -147,6 +149,43 @@ async def read_file(
         "truncated": len(raw) < size,
         "content": raw.decode("utf-8", errors="replace"),
     }
+
+
+@router.get("/files/diff")
+def workspace_diff(
+    path: str = Query(...),
+    config_manager=Depends(get_config_manager),
+) -> dict:
+    """读取工作区相对于当前提交的差异，包含暂存与未跟踪文件。"""
+    workspace = _resolve_project_path(path, config_manager)
+    run = partial(
+        subprocess.run,
+        cwd=workspace,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **subprocess_window_kwargs(),
+    )
+    git = ["git", "-c", "core.quotepath=false"]
+    try:
+        repository = run([*git, "rev-parse", "--is-inside-work-tree"])
+        if repository.returncode != 0 or repository.stdout.strip() != b"true":
+            return {"path": str(workspace), "is_git_repository": False, "patch": ""}
+        head = run([*git, "rev-parse", "--verify", "--quiet", "HEAD"])
+        base = "HEAD" if head.returncode == 0 else run([*git, "hash-object", "-t", "tree", "--stdin"], input=b"", check=True).stdout.decode("utf-8").strip()
+        options = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3"]
+        tracked = run([*git, "diff", *options, "--relative", base, "--", "."], check=True)
+        patches = [tracked.stdout.decode("utf-8", errors="replace")]
+        untracked = run([*git, "ls-files", "--others", "--exclude-standard", "-z", "--", "."], check=True)
+        for name in untracked.stdout.decode("utf-8").split("\0"):
+            if not name:
+                continue
+            diff = run([*git, "diff", "--no-index", *options, "--", os.devnull, name])
+            if diff.returncode not in {0, 1}:
+                raise subprocess.CalledProcessError(diff.returncode, diff.args, stderr=diff.stderr)
+            patches.append(diff.stdout.decode("utf-8", errors="replace"))
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ApiError(500, "diff_failed", "读取工作区差异失败", True) from exc
+    return {"path": str(workspace), "is_git_repository": True, "patch": "\n".join(patches)}
 
 
 class RenameFileRequest(BaseModel):

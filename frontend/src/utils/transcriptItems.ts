@@ -261,3 +261,29 @@ export function applyTranscriptPatch(
     },
   };
 }
+
+export function getLastTurnToolResultIds(items: TranscriptItem[]): string[] {
+  const activeNodes = new Set(items.flatMap((item) => (
+    (item.type === 'assistant_process' && item.status === 'running')
+      || (item.type === 'run_status' && ['running', 'stopping', 'reconnecting'].includes(item.status))
+      ? [item.node_id] : []
+  )));
+  const finishedNodes = new Set(items.flatMap((item) => (
+    item.type === 'assistant_answer'
+      || (item.type === 'assistant_process' && item.status !== 'running')
+      || (item.type === 'run_status' && ['stopped', 'error'].includes(item.status))
+      ? [item.node_id] : []
+  )));
+  const lastUser = [...items].reverse().find((item) => (
+    item.type === 'user_message' && finishedNodes.has(item.node_id) && !activeNodes.has(item.node_id)
+  ));
+  if (!lastUser || lastUser.type !== 'user_message') return [];
+  return [...new Set(items.flatMap((item) => (
+    item.type === 'assistant_process' && item.node_id === lastUser.node_id
+      ? item.blocks.flatMap((block) => (
+          block.type === 'tool_call' && ['edit', 'write', 'patch'].includes(block.tool_name)
+            && block.status === 'complete' && block.tool_result_id ? [block.tool_result_id] : []
+        ))
+      : []
+  )))];
+}

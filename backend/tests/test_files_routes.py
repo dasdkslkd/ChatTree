@@ -275,3 +275,78 @@ def test_reveal_file(tmp_path, monkeypatch):
 
     assert response.status_code == 200
     assert calls and str(target) in calls[0]
+
+
+
+def _git(root, *args):
+    import subprocess
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True)
+
+
+def test_workspace_diff_includes_staged_unstaged_untracked_and_deleted_files(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    _git(root, "init", "--quiet")
+    _git(root, "config", "core.autocrlf", "false")
+    original = "".join(f"context {index}\n" for index in range(100))
+    (root / "app.py").write_text(original, encoding="utf-8", newline="\n")
+    (root / "deleted.md").write_text("deleted\n", encoding="utf-8", newline="\n")
+    _git(root, "add", ".")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial")
+    (root / "app.py").write_text(original.replace("context 50\n", "staged\n"), encoding="utf-8", newline="\n")
+    _git(root, "add", "app.py")
+    (root / "app.py").write_text(original.replace("context 50\n", "final\n\n"), encoding="utf-8", newline="\n")
+    (root / "deleted.md").unlink()
+    (root / "新文件 空格.md").write_text("created\n", encoding="utf-8", newline="\n")
+    (root / "binary.dat").write_bytes(b"\0\1")
+    (root / "empty.md").write_text("", encoding="utf-8")
+
+    response = _project_client([str(root)]).get("/api/v1/files/diff", params={"path": str(root)})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["is_git_repository"] is True
+    patch = payload["patch"]
+    assert "-context 50\n+final\n+\n" in patch
+    assert "+staged\n" not in patch
+    assert "context 1\n" not in patch
+    assert "-deleted\n" in patch
+    assert "新文件 空格.md" in patch and "+created\n" in patch
+    assert "Binary files" in patch and "binary.dat" in patch
+    assert "empty.md" in patch
+    assert (root / "app.py").read_text(encoding="utf-8") == original.replace("context 50\n", "final\n\n")
+
+
+def test_workspace_diff_handles_repository_before_first_commit(tmp_path):
+    _git(tmp_path, "init", "--quiet")
+    (tmp_path / "staged.txt").write_text("staged\n", encoding="utf-8", newline="\n")
+    _git(tmp_path, "add", "staged.txt")
+    (tmp_path / "new.txt").write_text("new\n", encoding="utf-8", newline="\n")
+    response = _project_client([str(tmp_path)]).get("/api/v1/files/diff", params={"path": str(tmp_path)})
+    assert response.status_code == 200
+    assert "+staged\n" in response.json()["patch"]
+    assert "+new\n" in response.json()["patch"]
+
+
+def test_workspace_diff_limits_git_output_to_configured_root(tmp_path):
+    _git(tmp_path, "init", "--quiet")
+    root = tmp_path / "allowed"
+    root.mkdir()
+    (root / "inside.txt").write_text("before\n", encoding="utf-8", newline="\n")
+    (tmp_path / "outside.txt").write_text("outside\n", encoding="utf-8", newline="\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", "initial")
+    (root / "inside.txt").write_text("after\n", encoding="utf-8", newline="\n")
+    (tmp_path / "outside.txt").write_text("changed\n", encoding="utf-8", newline="\n")
+    client = _project_client([str(root)])
+    response = client.get("/api/v1/files/diff", params={"path": str(root)})
+    assert response.status_code == 200
+    assert "inside.txt" in response.json()["patch"]
+    assert "outside.txt" not in response.json()["patch"]
+    assert client.get("/api/v1/files/diff", params={"path": str(tmp_path)}).status_code == 403
+
+
+def test_workspace_diff_reports_workspace_without_git(tmp_path):
+    response = _project_client([str(tmp_path)]).get("/api/v1/files/diff", params={"path": str(tmp_path)})
+    assert response.status_code == 200
+    assert response.json()["is_git_repository"] is False
+    assert response.json()["patch"] == ""

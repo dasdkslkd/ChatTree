@@ -23,7 +23,17 @@ export interface FileContentResponse {
   content: string;
 }
 
+export interface WorkspaceDiffResponse {
+  path: string;
+  is_git_repository: boolean;
+  patch: string;
+}
+
 export const filesApi = {
+  diff: async (path: string): Promise<WorkspaceDiffResponse> => {
+    const response = await apiClient.get('/files/diff', { params: { path } });
+    return response.data;
+  },
   // 用系统默认软件打开本地文件或目录
   open: async (path: string): Promise<OpenFileResponse> => {
     const response = await apiClient.post('/files/open', { path });

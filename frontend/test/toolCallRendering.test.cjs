@@ -60,6 +60,7 @@ function loadToolCallFormatting() {
 
   const moduleObj = { exports: {} };
   const requireMock = (name) => {
+    if (name === 'diff') return require('diff');
     if (name === 'react') return createMockReact();
     if (name === 'lucide-react') return createMockLucide();
     if (name === '@/lib/utils') return { cn: (...classes) => classes.filter(Boolean).join(' ') };

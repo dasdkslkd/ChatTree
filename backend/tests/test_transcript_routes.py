@@ -1277,3 +1277,84 @@ def test_plan_and_notification_patches_use_node_relative_indices():
     plan = _patch_for_tool_call(assembler, "conversation", "child", item["id"])
     for patch in (notification, plan):
         assert patch["operations"] == [{"op": "upsert", "index": 1, "item": item}]
+
+
+
+@pytest.mark.parametrize("operation", ["replace", "create", "patch"])
+def test_file_tool_persists_complete_diff_for_active_and_finished_runs(tmp_path, operation):
+    from backend.api.routes.messages import build_run_event_data
+    from backend.core.chat.chat_manager import ChatManager
+    from backend.core.tools.code import ApplyPatchTool, CodeToolConfig, EditFileTool
+    from backend.core.tools.security.capabilities import ToolCapability
+
+    persistence, repository, conversation_id, node_id, run_manager = _runtime(tmp_path / "home")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    before = "".join(f"line {index}\n" for index in range(3000))
+    target = workspace / "app.py"
+    target.write_text(before, encoding="utf-8", newline="\n")
+    other = workspace / "other.py"
+    other.write_text("old\n", encoding="utf-8", newline="\n")
+    config = CodeToolConfig.from_dict({"workspace_roots": [str(workspace)]})
+    tool = ApplyPatchTool(config) if operation == "patch" else EditFileTool(config)
+    if operation == "replace":
+        arguments = {"operation": "replace", "path": "app.py", "replacements": [{"old": "line 1500\n", "new": "changed\n\n"}]}
+        expected = {str(target): {"before": before, "after": before.replace("line 1500\n", "changed\n\n"), "existed": True}}
+    elif operation == "create":
+        arguments = {"operation": "create", "path": "created.py", "content": before + "last line\n"}
+        expected = {str(workspace / "created.py"): {"before": "", "after": arguments["content"], "existed": False}}
+    else:
+        arguments = {"patch": "--- a/app.py\n+++ b/app.py\n@@ -1501 +1501 @@\n-line 1500\n+changed\n--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-old\n+new\n"}
+        expected = {
+            str(target): {"before": before, "after": before.replace("line 1500\n", "changed\n"), "existed": True},
+            str(other): {"before": "old\n", "after": "new\n", "existed": True},
+        }
+
+    async def execute_tool(name, arguments, **kwargs):
+        return await tool.execute(**arguments)
+
+    chat = ChatManager.__new__(ChatManager)
+    chat.chat_repository = repository
+    chat.tool_orchestrator = None
+    chat.tool_manager = SimpleNamespace(execute_tool=execute_tool, capabilities_for=lambda *args, **kwargs: {ToolCapability.MUTATES_WORKSPACE})
+    encoded_arguments = json.dumps(arguments, ensure_ascii=False)
+    result_id = None
+
+    async def exercise():
+        nonlocal result_id
+        run = await run_manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CHAT_METADATA, initial_records=[_message(run_manager, "user", "user", "修改文件")],
+        )
+        await run_manager.append_event(run.run_id, _message(run_manager, "assistant", "assistant", "", round_index=0, tool_calls=[{
+            "ref": 0, "tool_call_id": "file-call", "name": tool.name,
+            "arguments": run_manager.stored_text(encoded_arguments),
+        }]))
+
+        async def emit(event):
+            chunk = {"event_type": event["event_type"], "payload": {key: value for key, value in event.items() if key != "event_type"}}
+            await run_manager.append_event(run.run_id, build_run_event_data(chunk, run_manager))
+
+        messages = await chat._execute_tool_calls(
+            [{"id": "file-call", "function": {"name": tool.name, "arguments": encoded_arguments}}],
+            node_id=node_id, conversation_id=conversation_id, emit_event=emit, tool_refs={"file-call": 0},
+        )
+        result_id = messages[0]["tool_result_id"]
+        assert "before" not in json.loads(messages[0]["raw_content"])
+        assert "after" not in json.loads(messages[0]["model_visible_content"])
+        slice_result = SQLiteRunRepository(persistence).get_tool_result_slice(conversation_id, result_id, offset=0, limit=1)
+        assert slice_result["diff_before"] == expected
+        assert len(slice_result["content"]) == 1
+        await run_manager.append_event(run.run_id, _message(run_manager, "answer", "assistant", "完成", round_index=1))
+        await run_manager.finish_run(run.run_id, RunStatus.COMPLETED)
+
+    asyncio.run(exercise())
+    client = _client(persistence, run_manager)
+    response = client.get(f"/tool-results/{result_id}", params={"conversation_id": conversation_id, "limit": 1})
+    assert response.status_code == 200
+    assert response.json()["diff_before"] == expected
+    assert client.get(f"/tool-results/{result_id}", params={"conversation_id": "other"}).status_code == 404
+    items = TranscriptAssembler(persistence).snapshot(conversation_id, node_id)["items"]
+    block = next(block for item in items if item["type"] == "assistant_process" for block in item["blocks"] if block["type"] == "tool_call")
+    assert block["args_preview"] == encoded_arguments
+    assert client.post(f"/tool-results/{result_id}/revert", params={"conversation_id": conversation_id}).status_code == 404

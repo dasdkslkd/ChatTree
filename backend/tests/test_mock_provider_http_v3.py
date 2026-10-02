@@ -2886,3 +2886,81 @@ def test_p1_08_same_node_continuation_orders_runs_and_hides_model_only_message(
     assert "Continue from where you left off." not in json.dumps(
         visible_after["items"], ensure_ascii=False
     )
+
+
+@pytest.mark.parametrize("operation", ["replace", "create", "overwrite", "patch"])
+def test_mock_provider_file_diffs_persist_full_snapshots_and_arguments(
+    http_v3_runtime, monkeypatch, operation,
+):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall
+
+    runtime = http_v3_runtime
+    runtime.mock_state.config["chunk_size"] = 256
+    target = runtime.home / "large.txt"
+    before = "".join(f"原始第{i:04d}行，用于核对完整文件差异附件。\n" for i in range(1, 1201))
+    after = before.replace("原始第0600行，用于核对完整文件差异附件。\n", "修改行\n\n")
+    if operation != "create":
+        target.write_text(before, encoding="utf-8", newline="\n")
+    if operation == "replace":
+        arguments = {"operation": operation, "path": target.name, "replacements": [{
+            "old": "原始第0600行，用于核对完整文件差异附件。\n", "new": "修改行\n\n",
+        }]}
+    elif operation in {"create", "overwrite"}:
+        after = before + "完整创建或覆盖参数末尾标记\n"
+        arguments = {"operation": operation, "path": target.name, "content": after}
+    else:
+        other = runtime.home / "other.txt"
+        other.write_text("补丁原始行\n", encoding="utf-8", newline="\n")
+        arguments = {"operation": operation, "patch": (
+            "--- a/large.txt\n+++ b/large.txt\n@@ -600 +600,2 @@\n"
+            "-原始第0600行，用于核对完整文件差异附件。\n+修改行\n+\n"
+            "--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-补丁原始行\n+补丁修改行\n"
+        )}
+    expected = {str(target): {
+        "before": "" if operation == "create" else before,
+        "after": after,
+        "existed": operation != "create",
+    }}
+    if operation == "patch":
+        expected[str(other)] = {"before": "补丁原始行\n", "after": "补丁修改行\n", "existed": True}
+    encoded_arguments = json.dumps(arguments, ensure_ascii=False)
+    calls = [ToolCall("edit", encoded_arguments)]
+    if operation == "overwrite":
+        calls.insert(0, ToolCall("read", json.dumps({"path": target.name, "line_count": 1200})))
+    scenario = {index: [call, Finish("tool_calls")] for index, call in enumerate(calls)}
+    scenario[len(calls)] = [Content("文件差异验收完成。"), Finish()]
+    monkeypatch.setitem(SCENARIOS, "test_file_diff", scenario)
+
+    conversation = _create_conversation(runtime, "文件差异模拟提供方验收")
+    run = _start_run(runtime, conversation, "test_file_diff", "file-diff-" + operation, permission_mode="full_allow")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    records = _records(runtime, run["run_id"])
+    results = [record for record in records if record["record_type"] == "tool_result_committed"]
+    assert len(results) == len(calls) and all(result["status"] == "completed" for result in results)
+    result = results[-1]
+    assert "before" not in json.loads(result["output"])
+    assert "after" not in json.loads(result["output"])
+    response = runtime.client.get(
+        f"/api/v1/tool-results/{result['result_id']}",
+        params={"conversation_id": conversation["id"], "offset": 0, "limit": 1},
+    )
+    assert response.status_code == 200
+    assert response.json()["diff_before"] == expected
+    assert len(response.json()["content"]) == 1
+    transcript = runtime.client.get(
+        f"/api/v1/conversations/{conversation['id']}/transcript",
+        params={"node_id": run["target_node_id"]},
+    ).json()
+    block = next(block for item in transcript["items"] if item["type"] == "assistant_process"
+                 for block in item["blocks"] if block.get("tool_result_id") == result["result_id"])
+    assert block["args_preview"] == encoded_arguments
+    assert target.read_text(encoding="utf-8") == after
+    if operation in {"create", "overwrite"}:
+        assert len(block["args_preview"]) > 4096
+    model_tool_message = next(message for message in reversed(runtime.mock_state.requests[-1]["messages"])
+                              if message["role"] == "tool")
+    assert "before" not in json.loads(model_tool_message["content"])
+    assert "after" not in json.loads(model_tool_message["content"])
+    assert records[-1]["record_type"] == "run_finished"
+    assert not runtime.run_manager.journal.path_for(conversation["id"], run["run_id"]).exists()
+    assert runtime.mock_state.errors == 0

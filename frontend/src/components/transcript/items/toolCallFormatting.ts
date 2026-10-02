@@ -1,3 +1,6 @@
+import { structuredPatch, type StructuredPatch } from 'diff';
+import type { FileSnapshot } from '../../../api/message';
+
 export type ToolStatus = 'done' | 'error' | 'running';
 export type ToolArgs = Record<string, unknown>;
 export type ToolResult = Record<string, unknown> | null;
@@ -179,4 +182,27 @@ export function summarizeToolCall(
     || asString(args.url);
   if (candidate) return truncate(singleLine(candidate), 80);
   return status === 'running' && !result ? '执行中...' : '工具调用';
+}
+
+export function snapshotDiffs(snapshot: Record<string, FileSnapshot>): StructuredPatch[] {
+  return Object.entries(snapshot)
+    .filter(([, entry]) => entry.before !== entry.after || !entry.existed)
+    .map(([path, entry]) => ({
+      ...structuredPatch(path, path, entry.before, entry.after, undefined, undefined, { context: 3 }),
+      isCreate: !entry.existed,
+    }));
+}
+
+export function diffStats(diffs: StructuredPatch[]): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const diff of diffs) {
+    for (const hunk of diff.hunks) {
+      for (const line of hunk.lines) {
+        if (line.startsWith('+')) added += 1;
+        if (line.startsWith('-')) removed += 1;
+      }
+    }
+  }
+  return { added, removed };
 }

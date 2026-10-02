@@ -10,10 +10,12 @@ import {
   ChatTreeApiError,
 } from './errors';
 
+export type FileSnapshot = { before: string; after: string; existed: boolean };
+
 export type ToolResultSlice = {
   tool_result_id: string;
   tool_name?: string | null;
-  diff_before?: Record<string, { before: string; existed: boolean; after?: string }> | null;
+  diff_before?: Record<string, FileSnapshot> | null;
   offset: number;
   limit: number;
   next_offset?: number | null;
@@ -164,19 +166,6 @@ export const messageApi = {
     const response = await apiClient.get(`/tool-results/${encodeURIComponent(toolResultId)}`, {
       params: { conversation_id: conversationId, offset, limit },
     });
-    return response.data;
-  },
-
-  // 回退写文件工具造成的变更
-  revertToolResult: async (
-    conversationId: string,
-    toolResultId: string,
-  ): Promise<{ tool_result_id: string; reverted: string[] }> => {
-    const response = await apiClient.post(
-      `/tool-results/${encodeURIComponent(toolResultId)}/revert`,
-      undefined,
-      { params: { conversation_id: conversationId } },
-    );
     return response.data;
   },
 

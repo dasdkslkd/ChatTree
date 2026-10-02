@@ -119,6 +119,8 @@
     --bg-surface: #ffffff;
     --bg-surface-under: #f6f2ee;
     --bg-editor: #fdfbf9;
+    --diff-add: #15803d;
+    --diff-del: #dc2626;
     --bg-elevated: rgba(255,255,255,0.80);
     --bg-input: #ffffff;
     --fg-85: rgba(42,28,20,0.88);
@@ -181,6 +183,8 @@
     --bg-surface: #1c1917;
     --bg-surface-under: #161210;
     --bg-editor: #221f1c;
+    --diff-add: #4ade80;
+    --diff-del: #f87171;
     --bg-elevated: #2a2723;
     --bg-input: #221f1c;
     --fg-85: rgba(251,247,244,0.88);
