@@ -2666,6 +2666,39 @@ def test_http_manual_retry_reuses_failed_run_and_counts_usage_once(
     assert "中断的思考不应保留。" not in json.dumps(snapshot, ensure_ascii=False)
 
 
+def test_http_continue_reuses_stopped_run(http_v3_runtime):
+    runtime = http_v3_runtime
+    (runtime.home / "hello.txt").write_text("MOCK_RETRY_FIRST_FILE", encoding="utf-8")
+    (runtime.home / "retry.txt").write_text("MOCK_RETRY_SECOND_FILE", encoding="utf-8")
+    conversation = _create_conversation(runtime, "停止后沿原运行继续")
+    run = _start_run(runtime, conversation, "test_retry_same_run stop_window=3", "stopped-continue")
+    _wait_value(lambda: len(runtime.mock_state.snapshot()["requests"]) == 2)
+    assert runtime.client.post(f"/api/v1/runs/{run['run_id']}/stop").status_code == 200
+    assert _wait_finished(runtime, run["run_id"])["status"] == "cancelled"
+    _wait_value(lambda: runtime.mock_state.snapshot()["active_streams"] == 0)
+    records = _records(runtime, run["run_id"])
+    permission_mode = records[0]["context"]["permission_mode"]
+    snapshot = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
+    assert snapshot["items"][-1]["status"] == "stopped"
+
+    continued = runtime.client.post(f"/api/v1/runs/{run['run_id']}/retry")
+    assert continued.status_code == 202
+    assert continued.json()["run_id"] == run["run_id"]
+    assert continued.json()["target_node_id"] == run["target_node_id"]
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    records = _records(runtime, run["run_id"])
+    assert len(runtime.run_manager.list_runs(conversation["id"])) == 1
+    assert records[0]["context"]["permission_mode"] == permission_mode
+    assert sum(record["record_type"] == "message_committed" and record["role"] == "user" for record in records) == 1
+    assert sum(record["record_type"] == "run_finished" for record in records) == 1
+    assert not any(record["record_type"] == "run_stop_requested" for record in records)
+    assert [record["ref"] for record in records if record["record_type"] == "tool_result_committed"] == [0, 1]
+    snapshot = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
+    assert "同一运行重试完成。" in json.dumps(snapshot, ensure_ascii=False)
+    assert not any(item["type"] == "run_status" for item in snapshot["items"])
+    assert runtime.mock_state.errors == 0
+
+
 @pytest.mark.parametrize("command,expected_tokens", [
     ("test9 prompt_tokens=123 completion_tokens=17", 140),
     ("test10", None),

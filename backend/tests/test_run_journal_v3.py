@@ -812,7 +812,8 @@ async def _terminal_sql_failure_keeps_sealed_journal_for_restart_commit(tmp_path
     assert not restarted_journal.path_for(conversation_id, run.run_id).exists()
 
 
-def test_retry_journal_recovers_after_crash_before_sql_reactivation(tmp_path):
+@pytest.mark.parametrize("terminal_status", [RunStatus.FAILED, RunStatus.CANCELLED])
+def test_retry_journal_recovers_after_crash_before_sql_reactivation(tmp_path, terminal_status):
     async def scenario():
         persistence, _chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
         run = await manager.create_run(
@@ -826,7 +827,7 @@ def test_retry_journal_recovers_after_crash_before_sql_reactivation(tmp_path):
         await manager.append_event(run.run_id, canonical_run_record(
             "usage_committed", {"usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}, "created_at": 1.0},
         ))
-        await manager.finish_run(run.run_id, RunStatus.FAILED, "上游中断")
+        await manager.finish_run(run.run_id, terminal_status, "上游中断" if terminal_status == RunStatus.FAILED else None)
         records = manager.repository.read_records(run.run_id)
         journal.create_journal(conversation_id, run.run_id, [
             {key: value for key, value in record.items() if key != "record_index"}

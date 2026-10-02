@@ -57,6 +57,7 @@ function RunStatusTranscriptItem({ item, onRetry }: { item: RunStatusItem; onRet
   const busy = item.status === 'running' || item.status === 'reconnecting' || item.status === 'stopping';
   const Icon = busy ? Loader2 : item.status === 'error' ? AlertCircle : Square;
   const message = waiting ? provider.phase === 'retry_wait' ? '等待重试' : '供应商无响应' : item.message || label;
+  const retryLabel = item.status === 'stopped' ? '继续' : '重试';
   return (
     <div className="transcript-run-status w-full flex flex-col items-start" role="listitem">
       <div
@@ -74,9 +75,9 @@ function RunStatusTranscriptItem({ item, onRetry }: { item: RunStatusItem; onRet
           {provider?.error_code && ` · 错误码 ${provider.error_code}`}
           {provider && ` · 已重试 ${provider.retry_count} 次`}
         </span>
-        {item.status === 'error' && canRetry && onRetry && (
-          <button type="button" className="msg-action-btn shrink-0" onClick={() => void onRetry(item)} aria-label="重试">
-            <RotateCw />重试
+        {(item.status === 'error' || item.status === 'stopped') && canRetry && onRetry && (
+          <button type="button" className="msg-action-btn shrink-0" onClick={() => void onRetry(item)} aria-label={retryLabel}>
+            <RotateCw />{retryLabel}
           </button>
         )}
       </div>

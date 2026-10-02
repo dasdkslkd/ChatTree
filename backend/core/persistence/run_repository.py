@@ -326,7 +326,7 @@ class SQLiteRunRepository:
             ).fetchall()
         return records_from_sql_rows(rows)
 
-    def reactivate_failed_run(self, run_id: str) -> None:
+    def reactivate_run(self, run_id: str) -> None:
         with self.persistence.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -337,8 +337,8 @@ class SQLiteRunRepository:
                 "SELECT payload_json FROM run_records WHERE run_id = ? ORDER BY record_index DESC LIMIT 1",
                 (run_id,),
             ).fetchone()
-            if row is None or row["committed_at"] is None or terminal is None or json.loads(terminal["payload_json"])["status"] != "failed":
-                raise ValueError("only a failed run can be retried")
+            if row is None or row["committed_at"] is None or terminal is None or json.loads(terminal["payload_json"])["status"] not in {"failed", "cancelled"}:
+                raise ValueError("only a failed or cancelled run can be retried")
             conn.execute("UPDATE runs SET committed_at = NULL WHERE id = ?", (run_id,))
 
     def get_tool_result_slice(

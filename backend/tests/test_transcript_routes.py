@@ -329,8 +329,12 @@ def test_conversation_transcript_includes_active_transient_buffer(tmp_path):
     assert process["blocks"][0]["content"] == "正在回答"
 
 
-@pytest.mark.parametrize("retry_mode", ["manual", "automatic"])
-def test_retry_keeps_committed_text_and_uses_its_own_run_duration(tmp_path, monkeypatch, retry_mode):
+@pytest.mark.parametrize(("retry_mode", "terminal_status"), [
+    ("manual", RunStatus.FAILED),
+    ("manual", RunStatus.CANCELLED),
+    ("automatic", None),
+])
+def test_retry_keeps_committed_text_and_uses_its_own_run_duration(tmp_path, monkeypatch, retry_mode, terminal_status):
     persistence, _repository, conversation_id, node_id, manager = _runtime(tmp_path)
     assembler = TranscriptAssembler(persistence)
     clock = [100.0]
@@ -364,8 +368,8 @@ def test_retry_keeps_committed_text_and_uses_its_own_run_duration(tmp_path, monk
         }))
         if retry_mode == "manual":
             clock[0] = 210.0
-            await manager.finish_run(run.run_id, RunStatus.FAILED, "连接中断")
-            await manager.reactivate_failed_run(run.run_id)
+            await manager.finish_run(run.run_id, terminal_status, "连接中断" if terminal_status == RunStatus.FAILED else None)
+            await manager.reactivate_run(run.run_id)
         clock[0] = 300.0
 
         def check(items):

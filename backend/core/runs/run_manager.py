@@ -439,16 +439,16 @@ class RunManager:
         ):
             return await self._finish_run_core(run_id, final_status, error)
 
-    async def reactivate_failed_run(self, run_id: str) -> RunRecord:
+    async def reactivate_run(self, run_id: str) -> RunRecord:
         async with self._lock:
             stored = self.repository.get_run(run_id)
-            if stored is None or stored.get("kind") != RunKind.CHAT.value or stored.get("status") != RunStatus.FAILED.value:
-                raise ValueError("only a failed chat run can be retried")
+            if stored is None or stored.get("kind") != RunKind.CHAT.value or stored.get("status") not in {RunStatus.FAILED.value, RunStatus.CANCELLED.value}:
+                raise ValueError("only a failed or cancelled chat run can be retried")
             if self._subscribers.get(run_id):
                 raise ValueError("run subscribers must finish before retry")
             target_node_id = stored.get("target_node_id")
             if not target_node_id:
-                raise ValueError("failed chat run is missing its target node")
+                raise ValueError("chat run is missing its target node")
             if self.repository.is_conversation_deleted(str(stored["conversation_id"])):
                 raise RunReferenceNotFoundError("conversation_id", str(stored["conversation_id"]))
             self._assert_target_available_locked(target_node_id)
@@ -462,7 +462,7 @@ class RunManager:
             ]
             self.journal.create_journal(stored["conversation_id"], run_id, history)
             try:
-                self.repository.reactivate_failed_run(run_id)
+                self.repository.reactivate_run(run_id)
             except BaseException:
                 self.journal.delete_journal(stored["conversation_id"], run_id)
                 raise
@@ -881,7 +881,7 @@ class RunManager:
                     repository.commit_records(run_id, rows)
                     journal.delete_journal(conversation_id, run_id)
                     continue
-                repository.reactivate_failed_run(run_id)
+                repository.reactivate_run(run_id)
             if rows[-1][1] != "run_finished":
                 declared = {
                     int(call["ref"])

@@ -463,7 +463,7 @@ async def _produce_chat_run(
 
 
 @router.post("/runs/{run_id}/retry", response_model=RunStartResponse)
-async def retry_failed_message_run(
+async def retry_message_run(
     run_id: str,
     run_manager: RunManager = Depends(get_run_manager),
     chat_manager: ChatManager = Depends(get_chat_manager),
@@ -471,8 +471,8 @@ async def retry_failed_message_run(
     previous = run_manager.get_run(run_id)
     if previous is None:
         raise HTTPException(status_code=404, detail="运行不存在")
-    if previous["kind"] != RunKind.CHAT.value or previous["status"] != RunStatus.FAILED.value:
-        raise HTTPException(status_code=409, detail="只能重试失败的对话运行")
+    if previous["kind"] != RunKind.CHAT.value or previous["status"] not in {RunStatus.FAILED.value, RunStatus.CANCELLED.value}:
+        raise HTTPException(status_code=409, detail="只能重试失败或已停止的对话运行")
     records = run_manager.read_records(run_id)
     user = next(record for record in records if record["record_type"] == "message_committed" and record["role"] == "user")
     metadata = previous["metadata"]
@@ -489,7 +489,7 @@ async def retry_failed_message_run(
     )
     retry_count = max((record["retry_count"] for record in records if record["record_type"] == "provider_status"), default=0) + 1
     try:
-        run = await run_manager.reactivate_failed_run(run_id)
+        run = await run_manager.reactivate_run(run_id)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
