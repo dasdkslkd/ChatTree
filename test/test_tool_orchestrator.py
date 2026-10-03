@@ -619,7 +619,8 @@ async def _command_policy_allows_common_shell_to_continue(tmp_path):
     assert json.loads(message["content"]) == {"ok": True, "name": "shell_exec"}
 
 
-def test_command_policy_allows_common_shell_to_continue(tmp_path):
+def test_command_policy_allows_common_shell_to_continue(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
     asyncio.run(_command_policy_allows_common_shell_to_continue(tmp_path))
 
 

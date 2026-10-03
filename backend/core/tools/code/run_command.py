@@ -8,28 +8,27 @@ from typing import Any, Dict
 from . import common
 from ..task_contract import task_step_parameter_schema
 from ...command_runtime import _command_env, public_command_result
-from ...shell_profile import ShellProfileResolver, render_command_tool_guidance
+from ...shell_profile import ShellProfile, ShellProfileResolver, render_command_tool_guidance
 from ...subprocess_utils import subprocess_window_kwargs
 
 
 class RunCommandTool(common._CodeTool):
+    def __init__(self, config: common.CodeToolConfig, *, shell_profile: ShellProfile | None = None):
+        super().__init__(config)
+        self.shell_profile = shell_profile or ShellProfileResolver().resolve()
+
     @property
     def name(self) -> str:
         return "shell"
 
     @property
     def description(self) -> str:
-        profile = ShellProfileResolver().resolve()
         return (
-            "Run a development command in the code workspace. "
-            "Use this for tests, builds, scripts, git, package-manager commands, and environment probes. "
-            "Do not use it for ordinary file listing, file reading, or text search; use glob, read, and grep instead. "
-            "Subagent commands wait for completion and never auto-background. "
-            "Outside subagents, when ChatTree runtime context is available, the command starts foreground, returns stdout/stderr/exit_code "
-            f"if it finishes within the initial wait window ({self.config.shell_initial_wait_seconds:g}s, config tools.code.shell_initial_wait_seconds), "
-            "and auto-backgrounds with a command_run_id if it keeps running. Commands do not time out on their own; stop them explicitly when needed. "
-            "After auto-backgrounding, do not start another shell command to poll it. Use `wait_command` when the terminal result is required; its wait timeout never stops the command.\n\n"
-            f"{render_command_tool_guidance(profile)}"
+            "Run development commands in the workspace. Use glob, read, and grep for file listing, reading, and search. "
+            f"A managed command starts in foreground and auto-backgrounds after {self.config.shell_initial_wait_seconds:g}s with command_run_id. "
+            "Subagents wait for completion. Commands have no execution timeout. "
+            "Use wait_command to get background results; its timeout only ends the wait.\n\n"
+            f"{render_command_tool_guidance(self.shell_profile)}"
         )
 
     def parameters_schema(self) -> Dict[str, Any]:
@@ -62,12 +61,10 @@ class RunCommandTool(common._CodeTool):
             )
         if kwargs.get("step") is not None:
             return common._error("missing_runtime_context", "step binding requires ChatTree runtime context")
-        python_c_args = common._windows_python_c_args(command)
-        profile = ShellProfileResolver().resolve()
         try:
             proc = await asyncio.to_thread(
                 subprocess.run,
-                args=python_c_args or profile.command_argv(command),
+                args=self.shell_profile.command_argv(command),
                 shell=False,
                 cwd=str(cwd),
                 env=_command_env(str(cwd)),
@@ -171,9 +168,7 @@ class WaitCommandTool(common._CodeTool):
     @property
     def description(self) -> str:
         return (
-            "Wait for a managed shell command run and return its terminal result. "
-            "The timeout applies only to this wait call; it never stops or times out the command. "
-            "A completed result is marked observed and removed from the run panel."
+            "Wait for a managed command's result. The timeout ends only this wait without stopping the command."
         )
 
     def parameters_schema(self) -> Dict[str, Any]:

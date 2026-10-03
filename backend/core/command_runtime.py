@@ -114,6 +114,19 @@ class CommandExecutor:
         self.run_manager = run_manager
         self.max_tail_chars = max(1000, int(max_tail_chars))
         self.shell_profile = shell_profile or ShellProfileResolver().resolve()
+        if self.shell_profile.platform == "windows":
+            version = subprocess.run(
+                self.shell_profile.command_argv("$PSVersionTable.PSVersion.ToString()"),
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                **subprocess_window_kwargs(),
+            ).stdout.strip()
+            if tuple(int(part) for part in version.split(".")[:2]) < (7, 6):
+                raise RuntimeError(
+                    f"Windows 命令执行需要 PowerShell 7.6 或更新版本，当前版本为 {version}：{self.shell_profile.executable}"
+                )
         self.task_service = task_service
         self._processes: Dict[str, Any] = {}
         self._jobs: dict[str, WindowsJob] = {}

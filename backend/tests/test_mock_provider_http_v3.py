@@ -1984,6 +1984,50 @@ def test_http_subagent_limit_is_scoped_to_resolved_provider(http_v3_runtime):
     _wait_finished(runtime, resumed.json()["run_id"])
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows PowerShell 7")
+@pytest.mark.parametrize("scenario,status,exit_code,output", [
+    ("test_command_quoting", "completed", 0, "MOCK_PWSH_QUOTES_OK"),
+    ("test_command_invalid_quote", "failed", 1, "UNCLOSED"),
+])
+def test_http_powershell_quoting_and_syntax_failure(http_v3_runtime, scenario, status, exit_code, output):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime, "命令引号与失败状态验收")
+    run = _start_run(runtime, conversation, scenario, scenario, permission_mode="bypass_permissions")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+
+    commands = [item for item in runtime.run_manager.list_runs(conversation["id"]) if item["kind"] == "command"]
+    assert len(commands) == 1
+    command = _wait_finished(runtime, commands[0]["run_id"])
+    assert command["status"] == status
+    result = runtime.app.state.command_executor.snapshot(command["run_id"])
+    assert result["exit_code"] == exit_code
+    assert output in result.get("stdout", "") + result.get("stderr", "")
+    assert command["run_id"] not in runtime.app.state.command_executor._processes
+
+    records = runtime.run_repository.read_records(command["run_id"])
+    assert records[0]["context"]["shell_id"] == "pwsh"
+    assert records[0]["context"]["shell"] == runtime.app.state.command_executor.shell_profile.executable
+    assert runtime.run_repository.get_run(command["run_id"])["committed_at"] is not None
+    assert sum(record["record_type"] == "run_finished" for record in records) == 1
+    assert records[-1]["status"] == status
+
+    requests = runtime.mock_state.snapshot()["requests"]
+    shell_schema = next(tool["function"] for tool in requests[0]["tools"] if tool["function"]["name"] == "shell")
+    assert runtime.app.state.command_executor.shell_profile.executable not in shell_schema["description"]
+    assert "PowerShell 7.6" in shell_schema["description"]
+    assert "executable" not in shell_schema["description"]
+    assert "Path separator" not in shell_schema["description"]
+    assert "examples" not in shell_schema["description"]
+    assert "tools.code" not in shell_schema["description"]
+    messages = requests[-1]["messages"]
+    results = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+    assert len(results) == 1
+    assert results[0]["status"] == status
+    assert results[0]["exit_code"] == exit_code
+    assert runtime.mock_state.stream_request_count == 2
+    assert runtime.mock_state.errors == 0
+
+
 @pytest.mark.parametrize(
     ("scenario", "command_status", "exit_code", "output"),
     [

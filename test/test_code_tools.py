@@ -1463,7 +1463,7 @@ def test_apply_patch_rejects_delete_file_patch(tmp_path):
 def test_run_command_runs_in_workspace_and_returns_output(tmp_path):
     tool = RunCommandTool(make_config(tmp_path))
 
-    result = load(run(tool.execute(command=f'"{sys.executable}" -c "print(\'hello\')"')))
+    result = load(run(tool.execute(command=f'{"& " if os.name == "nt" else ""}"{sys.executable}" -c "print(\'hello\')"')))
 
     assert result["exit_code"] == 0
     assert result["stdout"].strip() == "hello"
@@ -1495,7 +1495,7 @@ def test_run_command_passes_utf8_python_env_without_overwriting_existing_values(
 def test_run_command_python_stdout_defaults_to_utf8_for_unicode(tmp_path):
     tool = RunCommandTool(make_config(tmp_path))
 
-    result = load(run(tool.execute(command=f'"{sys.executable}" -c "print(\'Emoji 😀♪€\')"')))
+    result = load(run(tool.execute(command=f'{"& " if os.name == "nt" else ""}"{sys.executable}" -c "print(\'Emoji 😀♪€\')"')))
 
     assert result["exit_code"] == 0
     assert result["stdout"].strip() == "Emoji 😀♪€"
@@ -1525,17 +1525,16 @@ def test_run_command_uses_chardet_for_gbk_output_and_keeps_truncation(tmp_path, 
     assert result["stderr"] == "错误测试报告"
 
 
-def test_run_command_windows_python_c_uses_argument_list(tmp_path, monkeypatch):
+def test_run_command_python_uses_shell_argument_list(tmp_path, monkeypatch):
     real_run = subprocess.run
     calls = []
     code = "\nimport sys\nsys.stdout.write('no newline')\nsys.stdout.flush()\n"
-    command = f'"{sys.executable}" -c "{code}"'
+    command = f'{"& " if os.name == "nt" else ""}"{sys.executable}" -c "{code}"'
 
     def record_run(*args, **kwargs):
         calls.append(kwargs.copy())
         return real_run(*args, **kwargs)
 
-    monkeypatch.setattr(code_common, "_windows_python_c_args", lambda value: [sys.executable, "-c", code] if value == command else None)
     monkeypatch.setattr(subprocess, "run", record_run)
     tool = RunCommandTool(make_config(tmp_path))
 
@@ -1546,7 +1545,7 @@ def test_run_command_windows_python_c_uses_argument_list(tmp_path, monkeypatch):
     assert "command" not in result
     assert "stderr" not in result
     assert "timed_out" not in result
-    assert calls[0]["args"] == [sys.executable, "-c", code]
+    assert calls[0]["args"] == ShellProfileResolver().resolve().command_argv(command)
     assert calls[0]["shell"] is False
 
 
@@ -1557,7 +1556,6 @@ def test_run_command_non_python_command_keeps_shell_path(tmp_path, monkeypatch):
         calls.append(kwargs.copy())
         return subprocess.CompletedProcess(kwargs["args"], 0, b"plain shell", b"")
 
-    monkeypatch.setattr(code_common, "_windows_python_c_args", lambda value: None)
     monkeypatch.setattr(subprocess, "run", fake_run)
     tool = RunCommandTool(make_config(tmp_path))
 
@@ -1701,7 +1699,7 @@ def test_tool_manager_normalizes_compact_run_command_arguments(tmp_path):
         }
     })
 
-    result = load(run(manager.execute_tool("shell", {"arguments": f'"{sys.executable}" -c "print(\'compact\')"'})))
+    result = load(run(manager.execute_tool("shell", {"arguments": f'{"& " if os.name == "nt" else ""}"{sys.executable}" -c "print(\'compact\')"'})))
 
     assert result["exit_code"] == 0
     assert result["stdout"].strip() == "compact"
@@ -1714,7 +1712,7 @@ def test_run_command_does_not_use_event_loop_subprocess(tmp_path, monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_shell", fail_if_called)
     tool = RunCommandTool(make_config(tmp_path))
 
-    result = load(run(tool.execute(command=f'"{sys.executable}" -c "print(\'selector-safe\')"')))
+    result = load(run(tool.execute(command=f'{"& " if os.name == "nt" else ""}"{sys.executable}" -c "print(\'selector-safe\')"')))
 
     assert result["exit_code"] == 0
     assert result["stdout"].strip() == "selector-safe"

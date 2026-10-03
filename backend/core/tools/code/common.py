@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import locale
 import os
-import shlex
 import threading
 import time
 from contextlib import ExitStack
@@ -146,23 +145,6 @@ def _shell_env() -> Dict[str, str]:
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
     return env
-
-
-def _windows_python_c_args(command: str) -> Optional[List[str]]:
-    if os.name != "nt":
-        return None
-    try:
-        parts = shlex.split(command, posix=True)
-    except ValueError:
-        return None
-    if len(parts) != 3 or parts[1] != "-c":
-        return None
-    executable_name = parts[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if executable_name.endswith(".exe"):
-        executable_name = executable_name[:-4]
-    if executable_name not in {"python", "python3", "py"}:
-        return None
-    return [parts[0], "-c", parts[2]]
 
 
 @dataclass(frozen=True)

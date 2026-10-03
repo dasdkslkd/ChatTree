@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+﻿#Requires -Version 7.6
 <#
 .SYNOPSIS
     将仓库最新构建产物覆盖更新到本机 ChatTree 安装目录。

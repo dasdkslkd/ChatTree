@@ -2,7 +2,7 @@ import type { ToolsConfig } from '@/types/model';
 
 // 与后端 config.json 默认值保持一致；运行时以前端加载到的 config.json 值为准。
 export const DEFAULT_WAIT_AGENT_TIMEOUT_SECONDS = 900; // 15 分钟
-// 与后端 tools.code.shell_initial_wait_seconds 默认值保持一致。
+// 与后端 tools.builtin.code.shell_initial_wait_seconds 默认值保持一致。
 export const DEFAULT_SHELL_INITIAL_WAIT_SECONDS = 900; // 15 分钟
 
 export const DEFAULT_TOOLS_CONFIG: ToolsConfig = {

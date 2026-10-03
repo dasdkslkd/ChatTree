@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -39,11 +41,52 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
             run_tool = RunCommandTool(config)
 
             self.assertIn("auto-backgrounds", run_tool.description)
-            self.assertIn("active shell", run_tool.description)
-            self.assertIn("do not time out on their own", run_tool.description)
-            self.assertIn("Use `wait_command`", run_tool.description)
+            self.assertIn("syntax", run_tool.description)
+            self.assertIn("no execution timeout", run_tool.description)
+            self.assertIn("Use wait_command", run_tool.description)
+            self.assertNotIn("examples", run_tool.description)
+            self.assertNotIn("tools.code", run_tool.description)
             self.assertNotIn("timeout_seconds", run_tool.parameters_schema()["properties"])
             self.assertNotIn("start_terminal", run_tool.description)
+
+    async def test_shell_schema_and_workspace_execution_share_executor_profile(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ToolManager({
+                "tools": {
+                    "builtin": {
+                        "web_search": {"enabled": False},
+                        "code": {
+                            "workspace_roots": [tmpdir],
+                            "shell_initial_wait_seconds": 7,
+                        },
+                        "command": {"shell_initial_wait_seconds": 3},
+                    },
+                },
+            })
+            executor = CommandExecutor(RunManager())
+            manager.command_executor = executor
+            with patch("backend.core.tools.code.run_command.ShellProfileResolver.resolve", side_effect=AssertionError("shell profile was resolved again")):
+                schema = next(tool["function"] for tool in manager.get_openai_tools() if tool["function"]["name"] == "shell")
+                self.assertNotIn(executor.shell_profile.executable, schema["description"])
+                self.assertIn("after 3s", schema["description"])
+                self.assertIs(manager.get_tool("shell").shell_profile, executor.shell_profile)
+                workspace = {"cwd": tmpdir}
+                scoped_tool = manager._tool_for_execution("shell", workspace)
+                self.assertIs(scoped_tool.shell_profile, executor.shell_profile)
+                result = json.loads(await manager.execute_tool(
+                    "shell", {"command": "echo shared-shell"}, workspace=workspace,
+                    runtime_context={"conversation_id": "conv_1", "run_kind": "subagent"},
+                ))
+            await executor.close()
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["exit_code"], 0)
+            self.assertEqual(result["stdout"].strip(), "shared-shell")
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell 7")
+    def test_startup_rejects_unsupported_powershell_version(self):
+        with patch("backend.core.command_runtime.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="7.5.11\n")):
+            with self.assertRaisesRegex(RuntimeError, "7.5.11"):
+                CommandExecutor(RunManager())
 
     async def test_shell_short_managed_command_truncates_output(self):
         with tempfile.TemporaryDirectory() as tmpdir:

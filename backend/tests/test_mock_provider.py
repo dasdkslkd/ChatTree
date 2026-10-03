@@ -986,6 +986,8 @@ def test_chat_manager_tool_result_verified(tmp_path, mock_config):
         ("test_command_success", 0, "MOCK_COMMAND_OK"),
         ("test_command_nonzero", 7, "MOCK_COMMAND_NONZERO"),
         ("test_command_stream", 0, "MOCK_STREAM_3"),
+        ("test_command_quoting", 0, "MOCK_PWSH_QUOTES_OK"),
+        ("test_command_invalid_quote", 1, "UNCLOSED"),
     ],
 )
 def test_mock_provider_command_preserves_v3_result_projection(
@@ -1050,6 +1052,8 @@ def test_mock_provider_command_preserves_v3_result_projection(
             command_run["run_id"]
         )
         event_types = [event["record_type"] for event in events]
+        assert events[0]["context"]["shell_id"] == "pwsh"
+        assert events[0]["context"]["shell"] == manager.tool_manager.command_executor.shell_profile.executable
         assert event_types.index("command_started") < event_types.index(
             "command_output_committed"
         )

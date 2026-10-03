@@ -311,7 +311,7 @@ class ToolManager:
         memory_config = self._config.get("memory")
         memory_enabled = not isinstance(memory_config, dict) or memory_config.get("enabled") is not False
         for name in sorted(self._tools):
-            tool = self._tools[name]
+            tool = self._tool_for_execution(name, None)
             if (
                 name in visible
                 and self._filter.is_allowed(name)
@@ -414,6 +414,9 @@ class ToolManager:
         *,
         unrestricted: bool = False,
     ) -> Optional[BaseTool]:
+        tool = self._tools.get(name)
+        if isinstance(tool, RunCommandTool) and self.command_executor is not None:
+            tool.shell_profile = self.command_executor.shell_profile
         if workspace and name in BUILTIN_CODE_TOOL_CLASSES:
             source_config = (
                 self._command_tools_config
@@ -421,10 +424,10 @@ class ToolManager:
                 else self._code_tools_config
             )
             config = CodeToolConfig.for_workspace(source_config, workspace, unrestricted=unrestricted)
-            if name == "read":
-                return ReadFileTool(config)
+            if name == "shell":
+                return RunCommandTool(config, shell_profile=tool.shell_profile)
             return BUILTIN_CODE_TOOL_CLASSES[name](config)
-        return self._tools.get(name)
+        return tool
 
     def describe_inventory(self) -> Dict[str, Any]:
         mcp_tools = self._connection_manager.list_all_tools()

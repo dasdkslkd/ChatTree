@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -251,6 +252,38 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
         1: [
             VerifyToolResult("MOCK_COMMAND_OK"),
             Content("test_command_success 命令执行完成。"),
+            Finish("stop"),
+        ],
+    },
+    "test_command_quoting": {
+        0: [
+            _powershell_shell_call(
+                "$PSVersionTable.PSVersion.ToString()\n"
+                "@'\n"
+                "import json, sys\n"
+                "assert sys.argv[1:] == ['a\"b', \"c'd\", '$literal', 'C:\\\\目录\\\\尾\\\\', '', '空 格', '{\"key\":\"中文\"}', '弯“引号”']\n"
+                "print('MOCK_PWSH_QUOTES_OK')\n"
+                "print(json.dumps(sys.argv[1:], ensure_ascii=False))\n"
+                f"'@ | & '{sys.executable.replace(chr(39), chr(39) * 2)}' - "
+                "'a\"b' 'c''d' '$literal' 'C:\\目录\\尾\\' '' '空 格' '{\"key\":\"中文\"}' '弯“引号”'"
+            ),
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult("MOCK_PWSH_QUOTES_OK"),
+            Content("test_command_quoting 已验证引号、空参数、中文和标准输入。"),
+            Finish("stop"),
+        ],
+    },
+    "test_command_invalid_quote": {
+        0: [
+            _powershell_shell_call("Write-Output 'UNCLOSED"),
+            Finish("tool_calls"),
+        ],
+        1: [
+            VerifyToolResult("UNCLOSED"),
+            VerifyToolResult("failed"),
+            Content("test_command_invalid_quote 已收到语法错误。"),
             Finish("stop"),
         ],
     },

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.6
 <#
 .SYNOPSIS
     一键启动 ChatTree 开发版（Electron 桌面应用）。

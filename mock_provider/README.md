@@ -4,6 +4,8 @@
 
 ## 启动与配置
 
+Windows 命令执行统一使用 PowerShell 7.6 或更新版本。安装后应重新启动开发版或安装版，让后端继承更新后的环境变量搜索路径；开发脚本使用 `pwsh -File dev.ps1` 启动。后台命令运行应使用普通可执行文件安装（官方安装程序或压缩包）；本次停止回归发现，应用商店程序包不能正确约束持有输出管道的后代进程。
+
 在仓库根目录、已安装后端依赖的 Python 环境中启动服务。开发版用根目录的 `dev.ps1` 启动，以隔离正式数据；也可在已隔离开发目录的环境中使用前端的 `npm run electron:dev`。
 
 供应商地址填 `http://127.0.0.1:8099/v1`，密钥填 `mock`。刷新模型列表后选择 `mock-model`。原生推理场景改选 `kimi-k2.6`：这是本地模拟模型名，用于匹配应用内置的 Kimi 推理历史协议，**不会访问 Kimi 线上服务**。
@@ -36,6 +38,8 @@ python -m pytest backend/tests/test_mock_provider.py backend/tests/test_mock_pro
 | --- | --- | --- |
 | 最终轮自动压缩与续聊 | 应用设置上下文窗口为 `200000`，模拟服务设置 `script=test_compact_summary`；先发 `test_auto_compact`，完成后接着发 `test_after_compact` | 首轮回答后立即流式压缩，在原运行、原节点内出现一个可展开的压缩条目；续聊回复“已从实际请求中读取压缩摘要。”；再次续聊不重复压缩 |
 | 同一运行内连续压缩 | 在当前工作区创建 `compact-loop-first.txt`，内容为 `MOCK_LOOP_FILE_FIRST`；创建 `compact-loop-second.txt`，内容为 `MOCK_LOOP_FILE_SECOND`。上下文窗口为 `200000`，设置 `script=test_compact_loop`，新对话发送 `test_compact_loop` | 第一轮两个读取结果全部提交后压缩一次，第二轮再次读取后压缩一次，第三轮给出最终回答。原节点内实时显示两个独立压缩条目，分别展开可见不同摘要；只出现一个“已处理”，耗时不重复累加；收起过程时两个边界一并折叠，展开过程时边界保持在对应工具结果之后；刷新后数量和顺序不变 |
+| 引号、空参数和中文传递 | 发 `test_command_quoting` | 真实 PowerShell 调用 Python，通过标准输入传递源码；Python 逐项核对双引号、单引号、美元符号、反斜杠、空参数、空格、结构化数据及中文，成功后输出 `MOCK_PWSH_QUOTES_OK`。模型收到实际工具结果后才给出完成回复 |
+| 引号语法错误 | 发 `test_command_invalid_quote` | 命令运行以失败状态结束，保留实际语法错误；模型收到错误后结束对话，命令不会被自动改写 |
 | 截断并带用量 | 发 `test9 prompt_tokens=123 completion_tokens=17` | 先显示“test9 不完整输出。”，随后失败；刷新后不保留未完成正文，末尾只有错误状态；用量为输入 123、输出 17、合计 140 |
 | 无结束标记断流 | 发 `test10` | 先显示“test10 部分输出。”，随后失败；刷新后不保留未完成正文；上游不发送结束原因、用量或 `[DONE]` |
 | 输出后的真实超时与自动重试 | 工作区 `hello.txt` 写入 `MOCK_RETRY_FIRST_FILE`，`retry.txt` 写入 `MOCK_RETRY_SECOND_FILE`；将应用配置 `model_transport.stream_idle_timeout_seconds` 临时设为 `1`，发 `test_retry_same_run stop_window=30` | 第一轮工具结果完整提交，第二轮思考中断后在原运行重试；上游检查重试请求保留工具结果且不含中断思考与隐藏续写指令；最终出现“同一运行重试完成。”，两个工具结果各出现一次；刷新后保持一致；验收后还原超时配置 |
