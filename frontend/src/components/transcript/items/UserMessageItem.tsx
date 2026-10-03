@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronRight, Copy, FileText, Loader2, Pencil, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -45,7 +45,10 @@ export function UserMessageItem({
 
   const text = getItemText(item);
   const importFiles = (item.import_files ?? []).map((file) => file.filename).filter(Boolean);
-  const imageRefs = (item.image_refs ?? []).filter((file) => Boolean(file.filename));
+  const imageRefs = useMemo(
+    () => (item.image_refs ?? []).filter((file) => Boolean(file.filename)),
+    [item.image_refs],
+  );
   const hasAttachments = importFiles.length > 0 || imageRefs.length > 0;
 
   useEffect(() => {

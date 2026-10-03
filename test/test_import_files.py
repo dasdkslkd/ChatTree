@@ -9,6 +9,9 @@ import asyncio
 import io
 from time import time
 
+import pytest
+from PIL import Image
+
 sys.path.insert(0, ".")
 
 from starlette.datastructures import Headers, UploadFile
@@ -98,7 +101,9 @@ def test_image_references_are_injected_as_multimodal_user_content():
         prompts = PromptStorage(storage_dir=os.path.join(tmp, "prompts"))
         manager = ChatManager(_DummyModelManager(), storage, prompts)
         conv = manager.create_conversation("image references")
-        storage.save_import_file(conv.metadata["id"], "diagram.png", b"\x89PNG\r\n\x1a\n")
+        image = io.BytesIO()
+        Image.new("RGB", (1537, 1023)).save(image, format="PNG")
+        storage.save_import_file(conv.metadata["id"], "diagram.png", image.getvalue())
 
         current_node_id = asyncio.run(
             manager.create_visible_user_anchor_node(
@@ -123,8 +128,42 @@ def test_image_references_are_injected_as_multimodal_user_content():
         assert messages[-1]["content"][0] == {"type": "text", "text": "看看这张图"}
         assert messages[-1]["content"][1]["type"] == "image_url"
         assert messages[-1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        sources = manager._input_token_breakdown(messages)
+        assert sources["user_input"] == 5 + 4 + 1568
+        assert sum(sources.values()) == manager._rough_token_count_for_messages(messages)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+@pytest.mark.parametrize("format", ["PNG", "JPEG", "GIF", "WEBP"])
+@pytest.mark.parametrize("size, expected", [((32, 32), 1), ((33, 65), 6)])
+def test_image_estimate_uses_pixel_dimensions_for_supported_formats(tmp_path, format, size, expected):
+    storage = ChatStorage(storage_dir=str(tmp_path / "conversations"))
+    manager = ChatManager(_DummyModelManager(), storage, PromptStorage(str(tmp_path / "prompts")))
+    image = io.BytesIO()
+    Image.new("RGB", size).save(image, format=format)
+    storage.save_import_file("conv", "image", image.getvalue())
+    content = manager._format_user_content_with_images("conv", "看图", [{"filename": "image"}])
+    assert manager._rough_token_count_for_messages([{"content": content}]) == 2 + 4 + expected
+
+
+def test_image_estimate_is_independent_of_compression_and_counts_each_image(tmp_path):
+    storage = ChatStorage(storage_dir=str(tmp_path / "conversations"))
+    manager = ChatManager(_DummyModelManager(), storage, PromptStorage(str(tmp_path / "prompts")))
+    sizes = []
+    for level in (0, 9):
+        image = io.BytesIO()
+        Image.new("RGB", (1537, 1023)).save(image, format="PNG", compress_level=level)
+        raw = image.getvalue()
+        sizes.append(len(raw))
+        storage.save_import_file("conv", f"{level}.png", raw)
+        content = manager._format_user_content_with_images("conv", "", [{"filename": f"{level}.png"}])
+        assert manager._rough_token_count_for_messages([{"content": content}]) == 4 + 1568
+    assert sizes[0] > sizes[1] * 10
+    content = manager._format_user_content_with_images("conv", "看图", [
+        {"filename": "0.png"}, {"filename": "9.png"},
+    ])
+    assert manager._rough_token_count_for_messages([{"content": content}]) == 2 + 4 + 1568 * 2
 
 
 def test_upload_import_accepts_images_as_image_references():

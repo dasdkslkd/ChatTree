@@ -1,9 +1,11 @@
 import asyncio
+import io
 import os
 import shutil
 import sys
 import tempfile
 import pytest
+from PIL import Image
 
 sys.path.insert(0, ".")
 
@@ -257,8 +259,8 @@ class TimeoutAfterSuccessModelManager:
         return self.get_route(provider, model)["capabilities"]
 
 
-def test_failed_turn_inherits_ancestor_active_context():
-    """连接超时等未产生用量的轮次，上下文用量继承祖先而非归零。"""
+def test_failed_turn_records_estimated_input_and_inherits_active_context():
+    """连接超时记录本轮输入粗估，活动上下文仍继承最近成功轮次。"""
     tmp = tempfile.mkdtemp(prefix="chattree_usage_timeout_")
     try:
         storage = ChatStorage(storage_dir=os.path.join(tmp, "conversations"))
@@ -277,14 +279,14 @@ def test_failed_turn_inherits_ancestor_active_context():
             ))
             current = cm.get_conversation(cid)
             assert current is not None
-            await drain(stream_run(cm,
+            return [chunk async for chunk in stream_run(cm,
                 cid,
                 "second",
                 model_id="fake-model",
                 parent_node_id=current.current_node_id,
-            ))
+            )]
 
-        asyncio.run(run())
+        chunks = asyncio.run(run())
 
         reloaded = cm.get_conversation(cid)
         chain = reloaded.get_node_chain(reloaded.current_node_id)
@@ -293,8 +295,17 @@ def test_failed_turn_inherits_ancestor_active_context():
 
         first, second = non_root
         assert first["usage"]["active_context_usage"]["total_tokens"] == 7
-        assert second["usage"]["turn_usage"]["total_tokens"] == 0
-        assert second["usage"]["active_context_usage"]["total_tokens"] == 7
+        failed_usage = next(
+            record["usage"] for record in cm.run_manager.read_records(chunks[-1]["run_id"])
+            if record["record_type"] == "usage_committed"
+        )
+        live_usage = next(chunk["usage_info"] for chunk in chunks if chunk.get("event_type") == "usage_updated")
+        assert live_usage["source"] == "estimate"
+        assert failed_usage["output_tokens"] == 0
+        assert failed_usage["total_tokens"] == failed_usage["input_tokens"] == sum(failed_usage["input_breakdown"].values()) > 0
+        assert second["usage"]["turn_usage"]["total_tokens"] == failed_usage["total_tokens"]
+        assert second["usage"]["branch_usage"]["total_tokens"] == 7 + failed_usage["total_tokens"]
+        assert second["usage"]["active_context_usage"] == first["usage"]["active_context_usage"]
 
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -343,11 +354,15 @@ def test_live_usage_and_rate_follow_model_rounds(tmp_path, monkeypatch):
     manager.tool_orchestrator = Orchestrator()
     manager.run_manager = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
     conversation = manager.create_conversation("流式用量")
+    image = io.BytesIO()
+    Image.new("RGB", (33, 65)).save(image, format="PNG")
+    manager.storage.save_import_file(conversation.metadata["id"], "diagram.png", image.getvalue())
 
     async def scenario():
         try:
             chunks = [chunk async for chunk in stream_run(manager, conversation.metadata["id"], "读", model_id="fake-model",
-                                                         parent_node_id=conversation.root_node_id)]
+                                                         parent_node_id=conversation.root_node_id,
+                                                         image_refs=[{"filename": "diagram.png", "mime_type": "image/png"}])]
             assert not [chunk for chunk in chunks if chunk.get("error")]
             usage_events = [chunk for chunk in chunks if chunk.get("event_type") == "usage_updated"]
             reported = [chunk["usage_info"]["total_tokens"] for chunk in usage_events if chunk["usage_info"]["source"] == "api"]
@@ -366,7 +381,7 @@ def test_live_usage_and_rate_follow_model_rounds(tmp_path, monkeypatch):
             last_sources = usage_events[-1]["usage_info"]["input_breakdown"]
             assert first_sources["history"] == 0
             assert last_sources["history"] > 0
-            assert first_sources["user_input"] == last_sources["user_input"] == 5
+            assert first_sources["user_input"] == last_sources["user_input"] == 5 + 6
             assert first_sources["tool_schema"] == last_sources["tool_schema"] > 0
             assert usage["active_context_usage"]["input_breakdown"] == last_sources
             assert "input_breakdown" not in usage["turn_usage"]
@@ -375,7 +390,7 @@ def test_live_usage_and_rate_follow_model_rounds(tmp_path, monkeypatch):
                 if chunk.get("event_type") == "message_committed" and chunk["payload"].get("usage")
             ]
             assert [item["input_breakdown"] for item in committed_usage] == [first_sources, last_sources]
-            # 来源拆分仍是字符估算；真实用量到达后，总量按真实上下文加增量校准。
+            # 来源拆分仍是统一粗估；真实用量到达后，总量按真实上下文加增量校准。
             assert sum(first_sources.values()) == usage_events[0]["usage_info"]["input_tokens"]
             second_live = usage_events[-2]["usage_info"]
             assert second_live["total_tokens"] > 4000

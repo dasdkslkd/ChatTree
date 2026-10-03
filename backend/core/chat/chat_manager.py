@@ -7,9 +7,11 @@ import base64
 from pathlib import Path
 from copy import deepcopy
 from contextlib import ExitStack, aclosing, suppress
+from io import BytesIO
 from tempfile import SpooledTemporaryFile
 from inspect import isawaitable
 from time import perf_counter, time
+from PIL import Image
 from .conversation import Conversation
 from .node import NodeManager
 from .canonical_reader import (
@@ -75,6 +77,7 @@ from ..storage.chat_storage import ChatStorage
 from ..storage.prompt_storage import PromptStorage
 from ..model.model_manager import ModelManager
 from ..model.model_metadata import ModelRouteError
+from ..model.providers.multimodal import parse_data_image_url
 from ..model.usage import add_usage, cache_hit_rate, estimated_usage, usage_total
 from ..perf import get_profiler
 from ..runs.events import (
@@ -2774,9 +2777,20 @@ class ChatManager:
             messages = [*messages, {"content": json.dumps(tools, ensure_ascii=False)}]
         total_tokens = 0
         for message in messages:
-            content = str(message.get("content") or "")
-            cjk = sum(1 for c in content if '\u4e00' <= c <= '\u9fff' or '\u3400' <= c <= '\u4dbf' or '\uf900' <= c <= '\ufaff')
-            total_tokens += cjk + (len(content) - cjk) // 3 + 4
+            content = message.get("content") or ""
+            blocks = content if isinstance(content, list) else [{"type": "text", "text": str(content)}]
+            total_tokens += 4
+            for block in blocks:
+                if block["type"] == "image_url":
+                    _, encoded = parse_data_image_url(block["image_url"]["url"])
+                    with Image.open(BytesIO(base64.b64decode(encoded))) as image:
+                        width, height = image.size
+                    # 统一粗估：每个 32×32 像素块计一个词元，不计图片的传输编码。
+                    total_tokens += ((width + 31) // 32) * ((height + 31) // 32)
+                else:
+                    text = str(block["text"] or "")
+                    cjk = sum(1 for c in text if '\u4e00' <= c <= '\u9fff' or '\u3400' <= c <= '\u4dbf' or '\uf900' <= c <= '\ufaff')
+                    total_tokens += cjk + (len(text) - cjk) // 3
         return max(total_tokens, len(messages))
 
     def _input_token_breakdown(
