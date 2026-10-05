@@ -356,13 +356,18 @@ def test_live_usage_and_rate_follow_model_rounds(tmp_path, monkeypatch):
     conversation = manager.create_conversation("流式用量")
     image = io.BytesIO()
     Image.new("RGB", (33, 65)).save(image, format="PNG")
-    manager.storage.save_import_file(conversation.metadata["id"], "diagram.png", image.getvalue())
+    reference = manager.storage.save_import_file(conversation.metadata["id"], "diagram.png", image.getvalue(), mime_type="image/png")
+    def vision_route(provider, model):
+        route = fake_model_route(provider, model)
+        route["capabilities"]["supports_vision"] = True
+        return route
+    monkeypatch.setattr(models, "get_route", vision_route)
 
     async def scenario():
         try:
             chunks = [chunk async for chunk in stream_run(manager, conversation.metadata["id"], "读", model_id="fake-model",
                                                          parent_node_id=conversation.root_node_id,
-                                                         image_refs=[{"filename": "diagram.png", "mime_type": "image/png"}])]
+                                                         image_refs=[reference])]
             assert not [chunk for chunk in chunks if chunk.get("error")]
             usage_events = [chunk for chunk in chunks if chunk.get("event_type") == "usage_updated"]
             reported = [chunk["usage_info"]["total_tokens"] for chunk in usage_events if chunk["usage_info"]["source"] == "api"]

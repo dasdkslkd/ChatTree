@@ -603,7 +603,7 @@ def _permission_denied_content(tool_name: str, reason: str, message: str) -> str
     )
 
 
-def _tool_message(name: str, tool_call_id: str, content: str) -> Message:
+def _tool_message(name: str, tool_call_id: str, content: str | list[Dict[str, Any]]) -> Message:
     return {
         "id": str(uuid.uuid4()),
         "role": Role.TOOL,
@@ -622,7 +622,7 @@ async def _execute_manager_tool(
     *,
     workspace: Optional[Dict[str, Any]],
     runtime_context: Dict[str, Any],
-) -> str:
+) -> str | list[Dict[str, Any]]:
     return await tool_manager.execute_tool(
         name,
         arguments,

@@ -60,43 +60,121 @@ class SQLitePersistence:
             conn.close()
 
     def upgrade(self) -> Path:
-        """停服并持有用户目录锁时，将第五版存储一次性升级；保留完整数据库备份。"""
+        """停服一次性迁移第五、六版存储；原文件和日志随数据库一起备份。"""
+        from backend.core.persistence.blob_store import BlobStore
         from backend.core.runs.projector import collect_blob_references
+        from backend.core.storage.atomic import atomic_write_bytes
+        from backend.core.model.providers.multimodal import normalize_image
 
         conn = sqlite3.connect(self.db_path.as_uri() + "?mode=rw", uri=True)
+        conn.row_factory = sqlite3.Row
+        rewritten_journals: list[tuple[Path, bytes]] = []
         try:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != 5:
-                raise RuntimeError(f"存储升级只接受第五版数据库，实际为 {version}")
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version not in {5, 6}:
+                raise RuntimeError(f"存储升级只接受第五、六版数据库，实际为 {version}")
             self.backup_dir.mkdir(parents=True, exist_ok=True)
-            backup_path = self.backup_dir / f"schema-5-{time_ns()}.sqlite"
+            backup_path = self.backup_dir / f"schema-{version}-{time_ns()}.sqlite"
             backup = sqlite3.connect(backup_path)
             try:
                 conn.backup(backup)
             finally:
                 backup.close()
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.executescript(
-                "BEGIN IMMEDIATE; ALTER TABLE conversations ADD COLUMN deleted_at REAL;"
-                + SCHEMA_SQL
-            )
+            alteration = "ALTER TABLE conversations ADD COLUMN deleted_at REAL;" if version == 5 else ""
+            conn.executescript("BEGIN IMMEDIATE;" + alteration + SCHEMA_SQL)
+            blobs = BlobStore(self)
+            attachments: dict[tuple[str, str], dict] = {}
+            imports_dirs = list((self.home / "conversations").glob("*/imports"))
+            for imports_dir in imports_dirs:
+                conversation_id = imports_dir.parent.name
+                shutil.copytree(imports_dir, backup_path.with_suffix("") / conversation_id / "imports")
+                for path in imports_dir.rglob("*"):
+                    if not path.is_file():
+                        continue
+                    filename = path.relative_to(imports_dir).as_posix()
+                    data = path.read_bytes()
+                    image = path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+                    if image:
+                        data, mime_type, _, _ = normalize_image(data)
+                    else:
+                        mime_type = "text/plain; charset=utf-8"
+                    record = blobs.put_journal_bytes(data)
+                    reference = blobs.reference(
+                        record, char_count=None if image else len(data.decode("utf-8")), mime_type=mime_type,
+                    )
+                    blobs.register_in_connection(conn, reference)
+                    conn.execute(
+                        "INSERT INTO conversation_attachments VALUES (?, ?, ?) "
+                        "ON CONFLICT(conversation_id, filename) DO UPDATE SET blob_id = excluded.blob_id",
+                        (conversation_id, filename, record.blob_id),
+                    )
+                    attachments[(conversation_id, filename)] = {"filename": filename, "blob": reference}
+
+            def migrate_payload(conversation_id: str, payload: dict) -> dict:
+                for field in ("image_refs", "import_files"):
+                    if field not in payload:
+                        continue
+                    references = []
+                    for item in payload[field]:
+                        if "blob" in item:
+                            references.append(item)
+                        else:
+                            key = (conversation_id, item["filename"])
+                            if key not in attachments:
+                                raise FileNotFoundError(f"历史附件缺失：{conversation_id}/{item['filename']}")
+                            references.append(attachments[key])
+                    payload[field] = references
+                for value in payload.values():
+                    if isinstance(value, dict):
+                        migrate_payload(conversation_id, value)
+                    elif isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, dict):
+                                migrate_payload(conversation_id, item)
+                return payload
+
             references = set()
-            for run_id, payload in conn.execute("SELECT run_id, payload_json FROM run_records"):
-                references.update(
-                    (run_id, blob_id)
-                    for blob_id in collect_blob_references(json.loads(payload))
+            for row in conn.execute(
+                "SELECT rr.run_id, rr.record_index, rr.payload_json, r.conversation_id "
+                "FROM run_records rr JOIN runs r ON r.id = rr.run_id"
+            ).fetchall():
+                payload = migrate_payload(row["conversation_id"], json.loads(row["payload_json"]))
+                conn.execute(
+                    "UPDATE run_records SET payload_json = ? WHERE run_id = ? AND record_index = ?",
+                    (json.dumps(payload, ensure_ascii=False), row["run_id"], row["record_index"]),
                 )
+                references.update((row["run_id"], blob_id) for blob_id in collect_blob_references(payload))
             conn.executemany(
-                "INSERT INTO run_blob_refs (run_id, blob_id) VALUES (?, ?)", references
+                "INSERT OR IGNORE INTO run_blob_refs (run_id, blob_id) VALUES (?, ?)", references,
             )
+            for journal_path in (self.home / "conversations").glob("*/runs/*.jsonl"):
+                original = journal_path.read_bytes()
+                rows = [json.loads(line) for line in original.decode("utf-8").splitlines()]
+                for row in rows:
+                    row[2] = migrate_payload(journal_path.parent.parent.name, row[2])
+                backup_journal = backup_path.with_suffix("") / journal_path.relative_to(self.home / "conversations")
+                backup_journal.parent.mkdir(parents=True, exist_ok=True)
+                backup_journal.write_bytes(original)
+                rewritten_journals.append((journal_path, original))
+                atomic_write_bytes(
+                    str(journal_path), ("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)).encode("utf-8"),
+                    fsync=True,
+                )
             conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
             conn.commit()
-            return backup_path
         except BaseException:
             conn.rollback()
+            for journal_path, original in rewritten_journals:
+                atomic_write_bytes(str(journal_path), original, fsync=True)
             raise
         finally:
             conn.close()
+        for imports_dir in imports_dirs:
+            if imports_dir.resolve().parent.parent != (self.home / "conversations").resolve():
+                raise ValueError("附件迁移目录越界")
+            shutil.rmtree(imports_dir)
+        return backup_path
 
     def purge_deleted_conversation_batch(self, *, batch_size: int = 32768) -> bool:
         """准入锁内且无活动运行时，定向清理一批；删除标记本身是持久化待办。"""
@@ -111,8 +189,11 @@ class SQLitePersistence:
             conversation_id = str(conversation["id"])
             remaining = batch_size
             # 先移除指向运行和节点的业务引用，避免每删一条历史都更新同一批引用。
-            for table in ("plans", "task_notifications", "active_task_steps", "active_tasks"):
-                blob_column = ", detail_blob_id" if table in {"active_tasks", "active_task_steps"} else ""
+            for table in ("conversation_attachments", "plans", "task_notifications", "active_task_steps", "active_tasks"):
+                blob_column = (
+                    ", blob_id" if table == "conversation_attachments"
+                    else ", detail_blob_id" if table in {"active_tasks", "active_task_steps"} else ""
+                )
                 rows = conn.execute(
                     f"SELECT rowid{blob_column} FROM {table} WHERE conversation_id = ? LIMIT ?",
                     (conversation_id, remaining),
@@ -184,6 +265,7 @@ class SQLitePersistence:
             row = conn.execute(
                 """
                 DELETE FROM blobs WHERE id = ?
+                  AND NOT EXISTS (SELECT 1 FROM conversation_attachments WHERE blob_id = blobs.id)
                   AND NOT EXISTS (SELECT 1 FROM run_blob_refs WHERE blob_id = blobs.id)
                   AND NOT EXISTS (SELECT 1 FROM active_tasks WHERE detail_blob_id = blobs.id)
                   AND NOT EXISTS (SELECT 1 FROM active_task_steps WHERE detail_blob_id = blobs.id)
@@ -227,6 +309,8 @@ class SQLitePersistence:
                 str(row[0])
                 for row in conn.execute(
                     """
+                    SELECT blob_id FROM conversation_attachments
+                    UNION
                     SELECT blob_id FROM run_blob_refs
                     UNION
                     SELECT detail_blob_id FROM active_tasks WHERE detail_blob_id IS NOT NULL

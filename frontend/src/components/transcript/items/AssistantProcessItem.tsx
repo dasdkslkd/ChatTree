@@ -31,6 +31,7 @@ function toolBlockToRenderItem(
     argsText,
     outputText,
     toolResultId: block.tool_result_id,
+    imageRefs: block.image_refs,
     conversationId,
     status,
     summary: summarizeToolCall(block.tool_name || 'tool', argsText, outputText, status),

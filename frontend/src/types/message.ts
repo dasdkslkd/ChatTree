@@ -1,3 +1,16 @@
+export interface BlobReference {
+  blob_id: string;
+  byte_size: number;
+  char_count: number | null;
+  mime_type: string;
+  compression: 'gzip';
+}
+
+export interface AttachmentReference {
+  filename: string;
+  blob: BlobReference;
+}
+
 export type MessageRole = 'user' | 'notify' | 'assistant' | 'system' | 'tool';
 
 export interface GenerationInfo {
@@ -76,13 +89,8 @@ export interface Message {
     }>;
   } | null;
   is_visible_in_transcript_only?: boolean;
-  import_files?: Array<{
-    filename: string;
-  }>;
-  image_refs?: Array<{
-    filename: string;
-    mime_type?: string;
-  }>;
+  import_files?: AttachmentReference[];
+  image_refs?: AttachmentReference[];
   tool_permission_mode?: ToolPermissionMode | null;
   task_context_mode?: TaskContextMode | null;
 }
@@ -97,13 +105,8 @@ export interface SendMessageRequest {
   thinking_enabled?: boolean | null;
   tool_permission_mode?: ToolPermissionMode;
   task_context_mode?: TaskContextMode;
-  import_files?: Array<{
-    filename: string;
-  }>;
-  image_refs?: Array<{
-    filename: string;
-    mime_type?: string;
-  }>;
+  import_files?: Array<{ filename: string; blob?: BlobReference }>;
+  image_refs?: AttachmentReference[];
 }
 
 export type ToolPermissionMode = 'auto_approve' | 'full_allow' | 'modify_only' | 'ask_always' | 'plan';

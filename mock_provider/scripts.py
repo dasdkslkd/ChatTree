@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import json
 import sys
+import base64
+from io import BytesIO
+from PIL import Image
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -52,6 +55,12 @@ class VerifyContext:
     contains: str
     field: str = "content"
     present: bool = True
+
+
+@dataclass
+class VerifyImages:
+    count: int = 1
+    from_tools: bool = False
 
 
 @dataclass
@@ -574,6 +583,46 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
     },
 }
 
+SCENARIOS.update({
+    "test_read_image": {
+        0: [ToolCall("read", '{"path":"vision.png"}'),
+            ToolCall("read", '{"path":"hello.txt"}'), Finish("tool_calls")],
+        1: [VerifyToolResult('"kind":"image"'), VerifyToolResult("MOCK_IMAGE_TEXT"),
+            VerifyImages(from_tools=True), Content("图片与文字工具结果验收通过。"), Finish()],
+    },
+    "test_live_image": {
+        0: [ToolCall("read", '{"path":"vision.png"}'), Finish("tool_calls")],
+        1: [VerifyImages(from_tools=True), Delay(1), Content("活动图片验收通过。"), Finish()],
+    },
+    "test_image_attachment": {
+        0: [VerifyImages(), Content("附件图片验收通过。"), Finish()],
+    },
+    "test_image_replay": {
+        0: [VerifyImages(from_tools=True), Content("历史图片验收通过。"), Finish()],
+    },
+    "test_read_image_result": {
+        0: [ToolCall("read", '{"tool_result_id":"{tool_result_id}"}'), Finish("tool_calls")],
+        1: [VerifyImages(count=2, from_tools=True), Content("结果引用读图验收通过。"), Finish()],
+    },
+    "test_mcp_image": {
+        0: [ToolCall("web_search", '{"query":"图片"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("MCP_IMAGE_RESULT"), VerifyImages(from_tools=True),
+            Content("MCP 图片验收通过。"), Finish()],
+    },
+    "test_mcp_image_unsupported": {
+        0: [ToolCall("web_search", '{"query":"图片"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("vision_unsupported"), Content("MCP 图片能力判断验收通过。"), Finish()],
+    },
+    "test_read_attachment_image": {
+        0: [ToolCall("read", '{"attachment_id":"{attachment_id}"}'), Finish("tool_calls")],
+        1: [VerifyImages(from_tools=True), Content("附件对象读取验收通过。"), Finish()],
+    },
+    "test_image_unsupported": {
+        0: [ToolCall("read", '{"path":"vision.png"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("vision_unsupported"), Content("非视觉模型已明确拒绝读图。"), Finish()],
+    },
+})
+
 DEFAULT_SCENARIO = "test1"
 
 
@@ -581,7 +630,10 @@ DEFAULT_SCENARIO = "test1"
 
 def parse_command(content: Any) -> Tuple[str, Dict[str, Any]]:
     """解析用户消息为 (关键字, 参数)。格式：`关键字 k=v k=v ...`。"""
-    text = str(content or "").strip()
+    text = (
+        "\n".join(block["text"] for block in content if block.get("type") == "text")
+        if isinstance(content, list) else str(content or "")
+    ).strip()
     if not text:
         return "", {}
     if text.startswith("echo:"):
@@ -598,6 +650,11 @@ def parse_command(content: Any) -> Tuple[str, Dict[str, Any]]:
 def _last_user_message(messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     for message in reversed(messages or []):
         if isinstance(message, dict) and str(message.get("role") or "") == "user":
+            if isinstance(message.get("content"), list) and any(
+                block.get("type") == "text" and block.get("text", "").startswith("工具调用 ")
+                for block in message["content"]
+            ):
+                continue
             return message
     return None
 
@@ -610,8 +667,9 @@ def tool_round_count(messages: List[Dict[str, Any]]) -> int:
     最后一条 user 消息之后的 assistant 工具调用消息。
     """
     last_user_index = -1
+    last_user = _last_user_message(messages)
     for index, message in enumerate(messages or []):
-        if isinstance(message, dict) and str(message.get("role") or "") == "user":
+        if message is last_user:
             last_user_index = index
     return sum(
         1
@@ -648,6 +706,8 @@ def _render_tool_call(tool_call: ToolCall, params: Dict[str, Any], messages: Lis
         "{wait}": str(params.get("wait", "30")),
         "{run_id}": _last_tool_result_field(messages, "run_id") or "",
         "{command_run_id}": command_run_id,
+        "{tool_result_id}": str(params.get("tool_result_id", "")),
+        "{attachment_id}": str(params.get("attachment_id", "")),
     }
     for placeholder, value in replacements.items():
         args = args.replace(placeholder, value)
@@ -742,6 +802,41 @@ def verify_segments(
         if isinstance(message, dict) and str(message.get("role") or "") == "tool"
     ]
     for segment in segments:
+        if isinstance(segment, VerifyImages):
+            images = [
+                block for message in messages if isinstance(message.get("content"), list)
+                for block in message["content"] if block.get("type") == "image_url"
+            ]
+            if len(images) != segment.count:
+                return f"图片数量错误：{len(images)}，预期 {segment.count}"
+            try:
+                for block in images:
+                    header, data = block["image_url"]["url"].split(";base64,", 1)
+                    if not header.startswith("data:image/"):
+                        return "图片媒体类型错误"
+                    with Image.open(BytesIO(base64.b64decode(data, validate=True))) as image:
+                        image.load()
+                        if image.size != (7, 5) or image.convert("RGB").getpixel((0, 0)) != (17, 34, 51):
+                            return "图片尺寸或像素错误"
+            except (ValueError, OSError) as exc:
+                return f"无法解码模型请求中的图片：{exc}"
+            if segment.from_tools:
+                for index, message in enumerate(messages):
+                    content = message.get("content")
+                    if not isinstance(content, list) or not any(block.get("type") == "image_url" for block in content):
+                        continue
+                    tool_messages = []
+                    cursor = index - 1
+                    while cursor >= 0 and messages[cursor]["role"] == "tool":
+                        tool_messages.append(messages[cursor])
+                        cursor -= 1
+                    if not tool_messages or cursor < 0:
+                        return "图片未跟随完整的工具结果批次"
+                    calls = messages[cursor].get("tool_calls") or []
+                    if {call["id"] for call in calls} != {tool["tool_call_id"] for tool in tool_messages}:
+                        return "图片消息打断了并行工具结果"
+                    if any(not isinstance(tool["content"], str) for tool in tool_messages):
+                        return "工具消息应保留文字结果"
         if isinstance(segment, VerifyContext):
             found = any(
                 segment.contains in str(message.get(segment.field) or "")

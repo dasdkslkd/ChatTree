@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const ts = require('typescript');
 
-function loadUserMessage(fetchImportBlob) {
+function loadImages(fetchAttachmentBlob) {
   const slots = [];
   let cursor = 0;
   let pending = [];
@@ -41,16 +41,16 @@ function loadUserMessage(fetchImportBlob) {
     createObjectURL: URL.createObjectURL,
     revokeObjectURL(url) { revoked.push(url); URL.revokeObjectURL(url); },
   };
-  const source = fs.readFileSync(path.join(__dirname, '../src/components/transcript/items/UserMessageItem.tsx'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../src/components/transcript/items/ImageAttachments.tsx'), 'utf8');
   const compiled = ts.transpileModule(source, {
-    fileName: 'UserMessageItem.tsx',
+    fileName: 'ImageAttachments.tsx',
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   }).outputText;
   const module = { exports: {} };
   const requireStub = (name) => {
     if (name === 'react') return hooks;
     if (name === 'react/jsx-runtime') return require(name);
-    if (name === '../../../api/conversation') return { conversationApi: { fetchImportBlob } };
+    if (name === '../../../api/conversation') return { conversationApi: { fetchAttachmentBlob } };
     if (name === './itemText') return { getItemText: (item) => item.content };
     if (name === '@/lib/utils') return { cn: (...values) => values.filter(Boolean).join(' ') };
     if (name === '../../MarkdownContent') return { default: () => null };
@@ -65,7 +65,7 @@ function loadUserMessage(fetchImportBlob) {
     render(props) {
       cursor = 0;
       pending = [];
-      const result = module.exports.UserMessageItem(props);
+      const result = module.exports.ImageAttachments(props);
       for (const effect of pending) effect();
       return result;
     },
@@ -84,14 +84,13 @@ function images(value) {
 
 test('历史图片在状态更新和预览时保留地址，只在附件变化或卸载时释放', async () => {
   const calls = [];
-  const view = loadUserMessage(async (...args) => {
+  const view = loadImages(async (...args) => {
     calls.push(args);
     return new Blob(['图片内容'], { type: 'image/png' });
   });
   const props = {
-    item: { conversation_id: 'conv', content: '看图', import_files: [], image_refs: [{ filename: 'first.png' }] },
-    expanded: true,
-    onExpandedChange() {},
+    conversationId: 'conv',
+    images: [{ filename: 'first.png', blob: { blob_id: 'first-object' } }],
   };
   try {
     view.render(props);
@@ -101,18 +100,26 @@ test('历史图片在状态更新和预览时保留地址，只在附件变化�
     assert.deepEqual(view.revoked, [], '正在展示的图片地址不应被撤销');
     assert.equal(await (await fetch(first.props.src)).text(), '图片内容');
 
-    await first.props.onClick();
+    const tree = view.render(props);
+    const buttons = (value) => {
+      if (Array.isArray(value)) return value.flatMap(buttons);
+      if (!value || typeof value !== 'object') return [];
+      return [...(value.type === 'button' ? [value] : []), ...buttons(value.props?.children)];
+    };
+    buttons(tree)[0].props.onClick();
     const preview = images(view.render({ ...props, expanded: false }));
     assert.equal(preview.length, 2);
     assert.ok(preview.every((image) => image.props.src === first.props.src));
     assert.equal(calls.length, 1, '打开预览和折叠消息不应重新下载图片');
     assert.deepEqual(view.revoked, []);
+    view.render({ ...props, images: props.images.map(ref => ({ ...ref })) });
+    assert.equal(calls.length, 1, '对象编号相同的回放引用不应重新下载图片');
 
-    const changed = { ...props, item: { ...props.item, image_refs: [{ filename: 'second.png' }] } };
+    const changed = { ...props, images: [{ filename: 'second.png', blob: { blob_id: 'second-object' } }] };
     view.render(changed);
     await new Promise(setImmediate);
     const second = images(view.render(changed))[0];
-    assert.deepEqual(calls, [['conv', 'first.png'], ['conv', 'second.png']]);
+    assert.deepEqual(calls, [['conv', 'first-object'], ['conv', 'second-object']]);
     assert.deepEqual(view.revoked, [first.props.src]);
     assert.equal((await fetch(second.props.src)).ok, true);
     view.unmount();

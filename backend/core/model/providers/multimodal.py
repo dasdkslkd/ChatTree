@@ -1,3 +1,8 @@
+import base64
+from io import BytesIO
+
+from PIL import Image
+
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -10,6 +15,29 @@ def parse_data_image_url(url: str) -> Optional[Tuple[str, str]]:
     if not header.startswith("image/") or not data:
         return None
     return header, data
+
+
+def normalize_image(data: bytes) -> tuple[bytes, str, tuple[int, int], bool]:
+    """校验支持的栅格编码；动态图像明确使用首帧，保持原分辨率。"""
+    with Image.open(BytesIO(data)) as image:
+        if image.format not in {"PNG", "JPEG", "WEBP", "GIF"}:
+            raise ValueError(f"不支持的图片编码：{image.format}")
+        mime_type = Image.MIME[image.format]
+        size = image.size
+        animated = bool(getattr(image, "is_animated", False))
+        image.load()
+        if animated:
+            output = BytesIO()
+            image.convert("RGBA").save(output, format="PNG")
+            data, mime_type = output.getvalue(), "image/png"
+    return data, mime_type, size, animated
+
+
+def image_content(data: bytes, mime_type: str) -> Dict[str, Any]:
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"},
+    }
 
 
 def to_openai_responses_content(content: Any) -> Any:

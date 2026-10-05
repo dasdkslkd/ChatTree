@@ -1,3 +1,4 @@
+import type { AttachmentReference } from '../types/message';
 import type { TranscriptItem, TranscriptPage, TranscriptPatch, TranscriptSnapshot, UserMessageItem } from '../types/transcript';
 import { parseFileMention } from './fileMention';
 
@@ -49,13 +50,11 @@ export function getEditableUserMessageAttachmentRefs(
   item: UserMessageItem,
 ): {
   importFiles: string[];
-  imageRefs: Array<{ filename: string; mime_type?: string }>;
+  imageRefs: AttachmentReference[];
 } {
   return {
     importFiles: (item.import_files ?? []).map((file) => file.filename).filter(Boolean),
-    imageRefs: (item.image_refs ?? [])
-      .filter((file) => Boolean(file.filename))
-      .map((file) => ({ filename: file.filename, mime_type: file.mime_type ?? undefined })),
+    imageRefs: (item.image_refs ?? []).filter((file) => Boolean(file.filename)),
   };
 }
 
@@ -67,10 +66,9 @@ function getUserImportFileNames(message: UserMessageItem): string[] {
   return parseFileMention(message.content)?.fileNames ?? [];
 }
 
-function getUserImageRefs(message: UserMessageItem): Array<{ filename: string; mime_type?: string }> {
+function getUserImageRefs(message: UserMessageItem): AttachmentReference[] {
   return (message.image_refs ?? [])
-    .filter((file) => Boolean(file.filename))
-    .map((file) => ({ filename: file.filename, mime_type: file.mime_type ?? undefined }));
+    .filter((file) => Boolean(file.filename));
 }
 
 export function getUserAttachmentNames(message: UserMessageItem): string[] {

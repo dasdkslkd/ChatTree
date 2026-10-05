@@ -381,6 +381,7 @@ class TranscriptAssembler:
                     "tool_call_id": call_id,
                     "status": "error" if status == "failed" else "complete" if status == "completed" else status,
                     "output_preview": str(record["output"]),
+                    "image_refs": record.get("image_refs") or [],
                     "metadata": record.get("data") or {},
                     "created_at": record["created_at"],
                 }
@@ -922,6 +923,7 @@ class TranscriptAssembler:
                     "tool_call_id": str(call.get("id") or ""),
                     "status": "error" if status == "failed" else "complete" if status == "completed" else status,
                     "output_preview": str(result_message.get("content") or ""),
+                    "image_refs": result_message.get("image_refs") or [],
                     "metadata": result_message.get("data") or {},
                     "created_at": result_message.get("timestamp"),
                 })
@@ -1047,6 +1049,8 @@ class TranscriptAssembler:
         }
         if result:
             block["tool_result_id"] = result["id"]
+            if result.get("image_refs"):
+                block["image_refs"] = result["image_refs"]
         return block
 
     def _is_tool_approval_call(self, call: dict[str, Any], result: dict[str, Any] | None) -> bool:

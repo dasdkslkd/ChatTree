@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from backend.core.capabilities.registry import CapabilityRegistry
 from backend.core.chat.chat_manager import ChatManager
+from backend.core.chat.canonical_reader import tool_context_by_node
 from backend.core.chat.tool_result_format import apply_round_tool_result_budget
 from backend.core.config.config import cfg
 from backend.core.config.types import Message, Role, StreamController, StreamStatus
@@ -833,6 +834,7 @@ class SubagentExecutor:
                             limit=160,
                         ),
                         "file_observations": file_observations,
+                        "model_route": route,
                     },
                 )
             )
@@ -928,7 +930,7 @@ class SubagentExecutor:
                     with suppress(asyncio.CancelledError):
                         await execute_task
             model_tool_messages = apply_round_tool_result_budget(tool_messages, round_tool_calls)
-            messages.extend(model_tool_messages)
+            messages.extend(self.chat_manager._prepare_multimodal_messages(model_tool_messages, route))
         self._validate_output_schema(agent.output_schema, total_content)
 
     def _canonical_tool_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -1032,8 +1034,10 @@ class SubagentExecutor:
             if conversation_id and node_ids
             else {}
         )
+        tool_messages = tool_context_by_node(self.chat_manager.chat_repository, conversation_id, node_ids)
         lines: list[str] = []
         for node in chain or []:
+            node_id = str((node or {}).get("id") or "")
             messages = messages_by_node.get(str((node or {}).get("id") or ""), [])
             user_text = next(
                 (
@@ -1060,6 +1064,12 @@ class SubagentExecutor:
                 lines.append(f"User: {user_text}")
             if assistant_text:
                 lines.append(f"Assistant: {assistant_text}")
+            for message in messages:
+                for ref in message.get("image_refs") or []:
+                    lines.append(f"用户图片：{ref['filename']}，可用 read(attachment_id={ref['blob']['blob_id']}) 查看。")
+            for result in tool_messages.get(node_id, []):
+                if result.get("image_refs"):
+                    lines.append(f"工具图片结果：{result['tool_result_id']}，可用 read(tool_result_id=此编号) 查看。")
         if not lines:
             return ""
         joined = "\n".join(lines[-24:])

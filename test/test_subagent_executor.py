@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.core.agents import SubagentExecutor
+from backend.core.chat.chat_manager import ChatManager
 from backend.core.agents.subagent_executor import DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_MAX_TURNS
 from backend.core.capabilities.registry import CapabilityRegistry
 from backend.core.capabilities.types import (
@@ -76,6 +77,9 @@ class FakeChatManager:
             current_provider="fake-provider",
             current_model="fake-model",
         )
+
+    def _prepare_multimodal_messages(self, messages, model_route):
+        return ChatManager._prepare_multimodal_messages(self, messages, model_route)
 
     def get_conversation(self, conversation_id):
         return self.conversation

@@ -47,8 +47,14 @@ def summarize_tool_arguments(tool_name: str, arguments: Mapping[str, Any] | None
 
 
 def summarize_tool_result(content: Any) -> Dict[str, Any]:
+    images = 0
+    if isinstance(content, list):
+        images = sum(block["type"] == "image_url" for block in content)
+        content = "\n".join(block["text"] for block in content if block["type"] == "text")
     text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
     attrs: Dict[str, Any] = {"result_chars": len(text)}
+    if images:
+        attrs["result_image_count"] = images
     try:
         payload = json.loads(text)
     except (TypeError, json.JSONDecodeError):

@@ -1,6 +1,8 @@
 # tools/mcp_client.py - MCP client (JSON-RPC 2.0 over Streamable HTTP or stdio)
 import asyncio
 import json
+import base64
+from ..model.providers.multimodal import normalize_image, image_content
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -277,8 +279,8 @@ class MCPClient:
         logger.info(f"MCP server returned {len(tools)} tools")
         return tools
 
-    async def call_tool(self, name: str, arguments: Dict[str, Any]) -> str:
-        """Call an MCP tool and return concatenated text result."""
+    async def call_tool(self, name: str, arguments: Dict[str, Any]) -> str | list[Dict[str, Any]]:
+        """调用工具并保留真实图片内容块，纯文字结果保持字符串。"""
         result = await self._send_request(
             "tools/call", {"name": name, "arguments": arguments}
         )
@@ -294,14 +296,21 @@ class MCPClient:
                 {"error": "MCP tool returned no content"}, ensure_ascii=False
             )
 
-        parts = []
+        blocks = []
         for item in contents:
-            if item.get("type") == "text":
-                parts.append(item.get("text", ""))
+            if item.get("type") == "image":
+                data, mime_type, _, animated = normalize_image(base64.b64decode(item["data"], validate=True))
+                if animated:
+                    blocks.append({"type": "text", "text": "动态图像已取首帧。"})
+                blocks.append(image_content(data, mime_type))
             else:
-                parts.append(f"[{item.get('type', 'unknown')} content]")
-
-        return "\n".join(parts)
+                blocks.append({
+                    "type": "text",
+                    "text": item.get("text", "") if item.get("type") == "text" else f"[{item.get('type', 'unknown')} content]",
+                })
+        if result.get("isError"):
+            return json.dumps({"error": "\n".join(block["text"] for block in blocks if block["type"] == "text")}, ensure_ascii=False)
+        return blocks if any(block["type"] == "image_url" for block in blocks) else "\n".join(block["text"] for block in blocks)
 
     async def health_check(self) -> bool:
         """Check if MCP server is reachable."""

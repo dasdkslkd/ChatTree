@@ -301,7 +301,7 @@ class McpServerManager:
             )
         return base
 
-    async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
+    async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str | list[Dict[str, Any]]:
         if self.auto_reconnect and not await self._is_healthy():
             await self._reconnect()
         if not self._client:

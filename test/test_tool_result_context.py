@@ -386,7 +386,7 @@ def test_round_result_budget_shortens_longest_model_visible_result(monkeypatch):
         ),
     ]
 
-    budgeted = apply_round_tool_result_budget(messages)
+    budgeted = apply_round_tool_result_budget(messages, [])
 
     assert budgeted[0]["content"] == "short result"
     assert len(budgeted[1]["content"]) < 120

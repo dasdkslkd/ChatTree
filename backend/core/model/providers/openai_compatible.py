@@ -1172,7 +1172,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 response_input.append({
                     "type": "function_call_output",
                     "call_id": msg.get("tool_call_id") or msg.get("name") or "tool",
-                    "output": content,
+                    "output": responses_content,
                 })
                 continue
             if role not in {"user", "assistant", "developer"}:
@@ -1280,7 +1280,12 @@ class OpenAICompatibleProvider(BaseProvider):
         history_policy: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         converted: List[Dict[str, Any]] = []
+        tool_images: List[Dict[str, Any]] = []
         for msg in messages:
+            role = msg["role"].value if hasattr(msg["role"], "value") else str(msg["role"])
+            if role != "tool" and tool_images:
+                converted.append({"role": "user", "content": tool_images})
+                tool_images = []
             profile = self.route.get("reasoning_profile") or {}
             effective_history_policy = (
                 history_policy
@@ -1294,6 +1299,13 @@ class OpenAICompatibleProvider(BaseProvider):
                 "tool_calls": msg.get("tool_calls"),
                 "tool_call_id": msg.get("tool_call_id"),
             }
+            if role == "tool" and isinstance(item["content"], list):
+                blocks = item["content"]
+                item["content"] = "\n".join(block["text"] for block in blocks if block["type"] == "text")
+                images = [block for block in blocks if block["type"] == "image_url"]
+                if images:
+                    tool_images.append({"type": "text", "text": f"工具调用 {item['tool_call_id']} 返回的图片，按顺序对应结果中的图片编号："})
+                    tool_images.extend(images)
             if item["role"] == "assistant":
                 route_match = (
                     not msg.get("model_route_id")
@@ -1315,6 +1327,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 ):
                     item["reasoning_content"] = msg["reasoning"]
             converted.append(self._clean_payload(item))
+        if tool_images:
+            converted.append({"role": "user", "content": tool_images})
         return converted
 
     def _clean_payload(self, value: Any) -> Any:

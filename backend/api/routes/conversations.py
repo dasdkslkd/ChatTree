@@ -1,11 +1,13 @@
 # backend/api/routes/conversations.py
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File, Response
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 import asyncio
 import logging
 import json
 from pathlib import Path
+from PIL import UnidentifiedImageError
+from backend.core.model.providers.multimodal import normalize_image
 
 from backend.api.dependencies import get_chat_manager, get_config_manager, get_run_manager, get_transcript_assembler
 from backend.api.errors import ApiError, ErrorEnvelope
@@ -825,17 +827,27 @@ async def upload_import_file(
     if not is_image_type and not is_text_type and ext not in allowed_exts:
         raise HTTPException(status_code=400, detail=f"Unsupported file type: {content_type or ext}")
     raw = await file.read()
-    if not is_image_type:
+    if is_image_type:
+        try:
+            raw, image_mime_type, _size, animated = normalize_image(raw)
+        except (OSError, ValueError, UnidentifiedImageError) as exc:
+            raise HTTPException(status_code=400, detail=f"无效图片：{exc}") from exc
+    else:
         try:
             raw.decode("utf-8")
         except UnicodeDecodeError:
             raise HTTPException(status_code=400, detail="File is not valid UTF-8 text.")
-    chat_manager.storage.save_import_file(conversation_id, file.filename or "unnamed", raw)
+    reference = chat_manager.storage.save_import_file(
+        conversation_id, file.filename or "unnamed", raw,
+        mime_type=image_mime_type if is_image_type else "text/plain; charset=utf-8",
+    )
     return {
         "filename": file.filename,
         "size": len(raw),
         "kind": "image" if is_image_type else "file",
         "mime_type": image_mime_type if is_image_type else None,
+        "blob": reference["blob"],
+        **({"note": "动态图像已取首帧"} if is_image_type and animated else {}),
     }
 
 
@@ -845,26 +857,26 @@ async def read_import_file(
     filename: str,
     chat_manager: ChatManager = Depends(get_chat_manager)
 ):
-    import os as _os
-    from fastapi import Response
-    from fastapi.responses import PlainTextResponse
-    image_exts = {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".gif": "image/gif",
-        ".webp": "image/webp",
-    }
-    media_type = image_exts.get(_os.path.splitext(filename or "")[1].lower())
-    if media_type:
-        raw = chat_manager.storage.read_import_file_bytes(conversation_id, filename)
-        if raw is None:
-            raise HTTPException(status_code=404, detail="File not found")
-        return Response(content=raw, media_type=media_type)
-    data = chat_manager.storage.read_import_file(conversation_id, filename)
-    if data is None:
+    reference = chat_manager.storage.get_import_file_reference(conversation_id, filename)
+    if reference is None:
         raise HTTPException(status_code=404, detail="File not found")
-    return PlainTextResponse(data)
+    return Response(
+        content=chat_manager.storage.blobs.get_bytes_by_id(reference["blob"]["blob_id"]),
+        media_type=reference["blob"]["mime_type"],
+    )
+
+
+@router.get("/conversations/{conversation_id}/attachments/{blob_id}")
+async def read_attachment(
+    conversation_id: str,
+    blob_id: str,
+    chat_manager: ChatManager = Depends(get_chat_manager),
+):
+    try:
+        data, mime_type = chat_manager.storage.read_attachment(conversation_id, blob_id)
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="附件不存在") from exc
+    return Response(content=data, media_type=mime_type)
 
 
 @router.get("/conversations/{conversation_id}/imports")

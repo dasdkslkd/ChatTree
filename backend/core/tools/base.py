@@ -24,8 +24,8 @@ class BaseTool(ABC):
         pass
 
     @abstractmethod
-    async def execute(self, **kwargs) -> str:
-        """执行工具，返回文本结果"""
+    async def execute(self, **kwargs) -> str | list[Dict[str, Any]]:
+        """执行工具，返回文字或文字和图片组成的内容列表"""
         pass
 
     def to_openai_tool(self) -> Dict[str, Any]:

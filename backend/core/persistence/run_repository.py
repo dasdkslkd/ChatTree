@@ -410,6 +410,8 @@ class SQLiteRunRepository:
             "total_chars": len(content),
             "next_offset": end if end < len(content) else None,
         }
+        if record.get("image_refs"):
+            result["image_refs"] = record["image_refs"]
         data = record.get("data") or {}
         artifact_index = data.get("diff_artifact_index")
         artifacts = record.get("artifacts") or []

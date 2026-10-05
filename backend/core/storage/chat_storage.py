@@ -2,28 +2,31 @@
 import os
 from typing import List, Dict, Any, Optional
 from backend.core.home import resolve_chattree_home
-from .atomic import atomic_write_bytes
+from pathlib import Path
+from ..persistence.blob_store import BlobStore
+from ..persistence.database import SQLitePersistence
+from ..runs.journal import RunJournal
+from ..runs.projector import collect_blob_references
 from ..utils.logger import setup_logger
 
 logger = setup_logger('ChatStorage')
 
 class ChatStorage:
-    """对话导入文件存储；conversation history 只在 canonical SQLite。"""
+    """会话附件的名称关联；字节统一存于内容寻址对象，历史由规范记录持有。"""
 
     def __init__(self, storage_dir: str | None = None):
         self.storage_dir = str(storage_dir or resolve_chattree_home() / "conversations")
         os.makedirs(self.storage_dir, exist_ok=True)
+        self.persistence = SQLitePersistence(Path(self.storage_dir).parent)
+        self.persistence.initialize()
+        self.blobs = BlobStore(self.persistence)
         logger.info(f"Chat存储初始化完成，目录: {self.storage_dir}")
 
     def _get_conversation_dir(self, conversation_id: str) -> str:
         """获取对话目录路径"""
         return os.path.join(self.storage_dir, conversation_id)
 
-    # ── 导入文件管理 ──
-    # 文件存放于 ChatTree home 的 conversations/{id}/imports/。路由使用 {filename:path}，
-    # filename 可能含 "/" 或 ".."，因此所有访问都先经 _safe_import_path 做
-    # realpath 边界校验，阻断路径穿越（../../etc/passwd、绝对路径等）。
-
+    # 保留既有逻辑文件名边界校验；附件字节不再使用该路径读写。
     def _get_imports_dir(self, conversation_id: str) -> str:
         """获取导入文件目录"""
         return os.path.join(self._get_conversation_dir(conversation_id), "imports")
@@ -42,50 +45,86 @@ class ChatStorage:
             return None
         return target
 
-    def save_import_file(self, conversation_id: str, filename: str, data: bytes) -> None:
-        """保存导入文件（原子写）"""
-        target = self._safe_import_path(conversation_id, filename)
-        if target is None:
+    def save_import_file(
+        self, conversation_id: str, filename: str, data: bytes,
+        mime_type: str = "text/plain; charset=utf-8",
+    ) -> Dict[str, Any]:
+        if self._safe_import_path(conversation_id, filename) is None:
             raise ValueError(f"非法文件名: {filename}")
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        atomic_write_bytes(target, data)
-        logger.debug(f"导入文件已保存: {conversation_id}/{filename}")
+        record = self.blobs.put_journal_bytes(data)
+        reference = self.blobs.reference(
+            record, char_count=None if mime_type.startswith("image/") else len(data.decode("utf-8")),
+            mime_type=mime_type,
+        )
+        with self.persistence.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self.blobs.register_in_connection(conn, reference)
+            conn.execute(
+                "INSERT INTO conversation_attachments (conversation_id, filename, blob_id) VALUES (?, ?, ?) "
+                "ON CONFLICT(conversation_id, filename) DO UPDATE SET blob_id = excluded.blob_id",
+                (conversation_id, filename, record.blob_id),
+            )
+        return {"filename": filename, "blob": reference}
+
+    def get_import_file_reference(self, conversation_id: str, filename: str) -> Optional[Dict[str, Any]]:
+        if self._safe_import_path(conversation_id, filename) is None:
+            return None
+        with self.persistence.connect() as conn:
+            row = conn.execute(
+                "SELECT blob_id FROM conversation_attachments WHERE conversation_id = ? AND filename = ?",
+                (conversation_id, filename),
+            ).fetchone()
+        return {"filename": filename, "blob": self.blobs.get_reference(row["blob_id"])} if row else None
 
     def read_import_file(self, conversation_id: str, filename: str) -> Optional[str]:
-        """读取导入文件为 UTF-8 文本；不存在或越界返回 None。"""
-        target = self._safe_import_path(conversation_id, filename)
-        if target is None or not os.path.isfile(target):
-            return None
-        with open(target, 'r', encoding='utf-8') as f:
-            return f.read()
+        data = self.read_import_file_bytes(conversation_id, filename)
+        return data.decode("utf-8") if data is not None else None
 
     def read_import_file_bytes(self, conversation_id: str, filename: str) -> Optional[bytes]:
-        """读取导入文件原始字节；不存在或越界返回 None。"""
-        target = self._safe_import_path(conversation_id, filename)
-        if target is None or not os.path.isfile(target):
-            return None
-        with open(target, 'rb') as f:
-            return f.read()
+        reference = self.get_import_file_reference(conversation_id, filename)
+        return self.blobs.get_bytes_by_id(reference["blob"]["blob_id"]) if reference else None
 
     def list_import_files(self, conversation_id: str) -> List[Dict[str, Any]]:
-        """列出对话的所有导入文件 [{filename, size}]。"""
-        imports_dir = self._get_imports_dir(conversation_id)
-        if not os.path.isdir(imports_dir):
-            return []
-        result: List[Dict[str, Any]] = []
-        for name in os.listdir(imports_dir):
-            path = os.path.join(imports_dir, name)
-            if os.path.isfile(path):
-                result.append({"filename": name, "size": os.path.getsize(path)})
-        return result
+        with self.persistence.connect() as conn:
+            rows = conn.execute(
+                "SELECT filename, blob_id FROM conversation_attachments WHERE conversation_id = ? ORDER BY filename",
+                (conversation_id,),
+            ).fetchall()
+        references = [{"filename": row["filename"], "blob": self.blobs.get_reference(row["blob_id"])} for row in rows]
+        return [{**reference, "size": reference["blob"]["byte_size"]} for reference in references]
 
     def delete_import_file(self, conversation_id: str, filename: str) -> bool:
-        """删除导入文件；成功返回 True，文件不存在/越界返回 False。"""
-        target = self._safe_import_path(conversation_id, filename)
-        if target is None or not os.path.isfile(target):
+        if self._safe_import_path(conversation_id, filename) is None:
             return False
-        try:
-            os.remove(target)
-            return True
-        except OSError:
-            return False
+        with self.persistence.connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM conversation_attachments WHERE conversation_id = ? AND filename = ?",
+                (conversation_id, filename),
+            )
+        return bool(cursor.rowcount)
+
+    def read_attachment(self, conversation_id: str, blob_id: str) -> tuple[bytes, str]:
+        """按会话内的附件或运行引用读取对象，包括尚未封存的工具结果。"""
+        with self.persistence.connect() as conn:
+            associated = conn.execute(
+                "SELECT blob_id FROM conversation_attachments WHERE conversation_id = ? AND blob_id = ? "
+                "UNION SELECT rb.blob_id FROM run_blob_refs rb JOIN runs r ON r.id = rb.run_id "
+                "WHERE r.conversation_id = ? AND rb.blob_id = ?",
+                (conversation_id, blob_id, conversation_id, blob_id),
+            ).fetchone()
+            active_runs = conn.execute(
+                "SELECT id FROM runs WHERE conversation_id = ? AND committed_at IS NULL",
+                (conversation_id,),
+            ).fetchall()
+        if associated:
+            reference = self.blobs.get_reference(blob_id)
+        else:
+            reference = None
+            journal = RunJournal(self.persistence.home / "conversations")
+            for row in active_runs:
+                reference = collect_blob_references(journal.read_records(conversation_id, row["id"])).get(blob_id)
+                if reference:
+                    break
+        if reference is None:
+            raise KeyError(blob_id)
+        return self.blobs.get_bytes_by_id(blob_id), reference["mime_type"]

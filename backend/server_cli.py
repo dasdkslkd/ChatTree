@@ -66,7 +66,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_server_options(start, allow_auto_port=True)
 
-    upgrade = subparsers.add_parser("upgrade-storage", help="停服备份并升级第五版存储")
+    upgrade = subparsers.add_parser("upgrade-storage", help="停服备份并升级第五、六版附件存储")
     upgrade.add_argument("--home", required=True, help="需要升级的用户数据目录")
 
     perf_report = subparsers.add_parser(

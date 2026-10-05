@@ -1,3 +1,4 @@
+import type { AttachmentReference, BlobReference } from '../types/message';
 import {
   useEffect,
   useState,
@@ -240,7 +241,8 @@ export default function ChatPage() {
     composerValueRef.current = value;
   }, []);
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
-  const [attachedImageRefs, setAttachedImageRefs] = useState<Array<{ filename: string; mime_type?: string }>>([]);
+  const [attachedImageRefs, setAttachedImageRefs] = useState<Array<{ filename: string; mime_type?: string; blob?: BlobReference }>>([]);
+  const attachedFileRefs = useRef<Record<string, AttachmentReference>>({});
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
   const [hiddenSideRunIdsByConversation, setHiddenSideRunIdsByConversation] = useState<Record<string, string[]>>({});
   const [taskNotifications, setTaskNotifications] = useState<TaskNotificationRecord[]>([]);
@@ -276,7 +278,7 @@ export default function ChatPage() {
   const importAssetPreviewCacheRef = useRef<ImportAssetPreviewCache | null>(null);
   if (!importAssetPreviewCacheRef.current) {
     importAssetPreviewCacheRef.current = new ImportAssetPreviewCache(
-      conversationApi.fetchImportBlob,
+      conversationApi.fetchAttachmentBlob,
     );
   }
   const importAssetPreviewCache = importAssetPreviewCacheRef.current;
@@ -555,8 +557,8 @@ export default function ChatPage() {
   useEffect(() => {
     const conversationId = currentConversation?.id;
     if (!conversationId) return;
-    for (const { filename } of attachedImageRefs) {
-      void importAssetPreviewCache.load(conversationId, filename).catch(() => {});
+    for (const { blob } of attachedImageRefs) {
+      if (blob) void importAssetPreviewCache.load(conversationId, blob.blob_id).catch(() => {});
     }
   }, [attachedImageRefs, currentConversation?.id, importAssetPreviewCache]);
 
@@ -1774,6 +1776,7 @@ export default function ChatPage() {
     setEditToolPermissionMode(inheritedToolPermissionMode);
     setEditReturnNodeId(selectedBranchTipId);
     setAttachedFiles(attachmentRefs.importFiles);
+    attachedFileRefs.current = Object.fromEntries(item.import_files.map(ref => [ref.filename, ref]));
     setAttachedImageRefs(attachmentRefs.imageRefs);
     try {
       await switchNode(parentNodeId);
@@ -1795,6 +1798,7 @@ export default function ChatPage() {
     if (conversationId) removeComposerDraft(conversationId);
     resetEditState();
     setAttachedFiles([]);
+    attachedFileRefs.current = {};
     setAttachedImageRefs([]);
     if (conversationId && returnNodeId) {
       try {
@@ -2263,7 +2267,9 @@ export default function ChatPage() {
 
   const handleRemoveFile = (filename: string) => {
     const conversationId = currentConversation?.id;
-    if (conversationId) importAssetPreviewCache.remove(conversationId, filename);
+    const blobId = attachedImageRefs.find(ref => ref.filename === filename)?.blob?.blob_id;
+    if (conversationId && blobId) importAssetPreviewCache.remove(conversationId, blobId);
+    delete attachedFileRefs.current[filename];
     const pendingUrl = pendingImageUrlsRef.current.get(filename);
     if (pendingUrl) {
       URL.revokeObjectURL(pendingUrl);
@@ -2278,13 +2284,15 @@ export default function ChatPage() {
     const pendingUrl = pendingImageUrlsRef.current.get(filename);
     if (pendingUrl) return pendingUrl;
     if (!conversationId) return '';
-    return importAssetPreviewCache.peek(conversationId, filename) ?? '';
+    const blobId = attachedImageRefs.find(ref => ref.filename === filename)?.blob?.blob_id;
+    return blobId ? importAssetPreviewCache.peek(conversationId, blobId) ?? '' : '';
   };
 
   const handlePreviewImage = async (filename: string) => {
     const conversationId = currentConversation?.id;
+    const blobId = attachedImageRefs.find(ref => ref.filename === filename)?.blob?.blob_id;
     const url = getImportAssetPreviewUrl(filename, conversationId)
-      || (conversationId ? await importAssetPreviewCache.load(conversationId, filename) : '');
+      || (conversationId && blobId ? await importAssetPreviewCache.load(conversationId, blobId) : '');
     if (!url) return;
     if (useConversationStore.getState().currentConversation?.id !== conversationId) return;
     setPreviewImage({ name: filename, url });
@@ -2305,8 +2313,8 @@ export default function ChatPage() {
 
     let conversationId = currentConversation?.id;
     const composerDraftKey = currentConversation?.id ?? NEW_COMPOSER_DRAFT_KEY;
-    const importFiles = attachedFiles.map(filename => ({ filename }));
-    const imageRefs = attachedImageRefs.map(({ filename, mime_type }) => ({ filename, mime_type }));
+    const importFiles = attachedFiles.map(filename => ({ filename, blob: attachedFileRefs.current[filename]?.blob }));
+    const imageRefs = attachedImageRefs.map(ref => ({ ...ref }));
     const hasPendingAttachments = pendingImportFilesRef.current.size > 0;
     const clearAttachments = () => {
       if (hasPendingAttachments) {
@@ -2315,6 +2323,7 @@ export default function ChatPage() {
         pendingImportFilesRef.current.clear();
       }
       if (importFiles.length > 0) setAttachedFiles([]);
+      attachedFileRefs.current = {};
       if (imageRefs.length > 0) setAttachedImageRefs([]);
     };
     const { currentReasoningEffort, currentThinkingEnabled } = useModelStore.getState();
@@ -2329,7 +2338,7 @@ export default function ChatPage() {
       tool_permission_mode: toolPermissionMode ?? (editTargetNodeId ? editToolPermissionMode ?? undefined : undefined),
       task_context_mode: taskContextMode,
       import_files: importFiles.length > 0 ? importFiles : undefined,
-      image_refs: imageRefs.length > 0 ? imageRefs : undefined,
+      image_refs: imageRefs.length > 0 ? imageRefs.map(ref => ({ filename: ref.filename, blob: ref.blob! })) : undefined,
     });
     // 新对话与附件副本都推迟到发送时才创建/上传：不导入文件就不会产生空对话。
     let createdConversationId: string | null = null;
@@ -2349,7 +2358,9 @@ export default function ChatPage() {
     if (hasPendingAttachments) {
       try {
         for (const file of pendingImportFilesRef.current.values()) {
-          await conversationApi.uploadImport(conversationId, file);
+          const uploaded = await conversationApi.uploadImport(conversationId, file);
+          const reference = [...imageRefs, ...importFiles].find(ref => ref.filename === file.name)!;
+          reference.blob = uploaded.blob;
         }
       } catch (error) {
         // 上传失败回退到发送前状态：若本次新建了对话则删除，附件暂存保留以便重试。

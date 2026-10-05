@@ -1,4 +1,4 @@
-import type { GenerationRate, UsageInfo } from './message';
+import type { AttachmentReference, GenerationRate, UsageInfo } from './message';
 
 export type TranscriptItemType =
   | 'user_message'
@@ -26,8 +26,8 @@ export interface UserMessageItem extends TranscriptItemBase {
   parent_node_id: string | null;
   message_id: string;
   content: string;
-  import_files: Array<{ filename: string }>;
-  image_refs: Array<{ filename: string; mime_type?: string | null }>;
+  import_files: AttachmentReference[];
+  image_refs: AttachmentReference[];
   tool_permission_mode?: 'auto_approve' | 'modify_only' | 'ask_always' | 'plan' | null;
   task_context_mode?: 'attached' | 'detached' | null;
   created_at: number;
@@ -44,6 +44,7 @@ export type AssistantProcessBlock =
       args_preview: string;
       result_preview: string | null;
       tool_result_id?: string;
+      image_refs?: AttachmentReference[];
       status: 'running' | 'complete' | 'error';
     };
 

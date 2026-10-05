@@ -13,11 +13,8 @@ import type {
   TranscriptUserMessageDeleteHandler,
 } from '../../../types/transcript';
 import { getItemText } from './itemText';
-
-type PreviewTarget = {
-  filename: string;
-  isImage: boolean;
-};
+import { ImageAttachments } from './ImageAttachments';
+import type { AttachmentReference } from '../../../types/message';
 
 export function UserMessageItem({
   item,
@@ -35,44 +32,18 @@ export function UserMessageItem({
   onDelete?: TranscriptUserMessageDeleteHandler;
 }) {
   const [copied, setCopied] = useState(false);
-  const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
-  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
-  const [preview, setPreview] = useState<PreviewTarget | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [preview, setPreview] = useState<AttachmentReference | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const textRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
 
   const text = getItemText(item);
-  const importFiles = (item.import_files ?? []).map((file) => file.filename).filter(Boolean);
+  const importFiles = (item.import_files ?? []).filter(file => Boolean(file.filename));
   const imageRefs = useMemo(
     () => (item.image_refs ?? []).filter((file) => Boolean(file.filename)),
     [item.image_refs],
   );
   const hasAttachments = importFiles.length > 0 || imageRefs.length > 0;
-
-  useEffect(() => {
-    if (!imageRefs.length) return;
-    const objectUrls: string[] = [];
-    let cancelled = false;
-    for (const ref of imageRefs) {
-      conversationApi
-        .fetchImportBlob(item.conversation_id, ref.filename)
-        .then((blob) => {
-          if (cancelled) return;
-          const url = URL.createObjectURL(blob);
-          objectUrls.push(url);
-          setImageUrls((prev) => ({ ...prev, [ref.filename]: url }));
-        })
-        .catch(() => {
-          setFailedImages((prev) => ({ ...prev, [ref.filename]: true }));
-        });
-    }
-    return () => {
-      cancelled = true;
-      for (const url of objectUrls) URL.revokeObjectURL(url);
-    };
-  }, [item.conversation_id, imageRefs]);
 
   // 长消息折叠：内容超过 5 行时展示展开/收起按钮，并随懒加载内容尺寸变化重新判定
   useEffect(() => {
@@ -88,20 +59,14 @@ export function UserMessageItem({
     return () => observer.disconnect();
   }, [text]);
 
-  const openPreview = async (target: PreviewTarget) => {
+  const openPreview = async (target: AttachmentReference) => {
     setPreview(target);
-    setPreviewUrl(target.isImage ? imageUrls[target.filename] ?? null : null);
     setPreviewText(null);
-    if (target.isImage && imageUrls[target.filename]) return;
     try {
-      const blob = await conversationApi.fetchImportBlob(item.conversation_id, target.filename);
-      if (target.isImage) {
-        setPreviewUrl(URL.createObjectURL(blob));
-      } else {
-        setPreviewText(await blob.text());
-      }
+      const blob = await conversationApi.fetchAttachmentBlob(item.conversation_id, target.blob.blob_id);
+      setPreviewText(await blob.text());
     } catch {
-      setPreviewText(target.isImage ? '图片加载失败' : '附件内容加载失败');
+      setPreviewText('附件内容加载失败');
     }
   };
 
@@ -132,11 +97,11 @@ export function UserMessageItem({
       <div className="flex flex-col max-w-full min-w-0 items-end">
         {hasAttachments && (
           <div className="flex flex-wrap items-center justify-end gap-1.5 mb-1">
-            {importFiles.map((filename) => (
-              <TextTooltip key={filename} content={filename}>
+            {importFiles.map((ref) => (
+              <TextTooltip key={ref.filename} content={ref.filename}>
                 <button
                   type="button"
-                  onClick={() => openPreview({ filename, isImage: false })}
+                  onClick={() => openPreview(ref)}
                   className="flex max-w-[240px] items-center gap-1 rounded-md px-2 py-1 text-xs cursor-pointer hover:opacity-80 transition-opacity"
                   style={{
                     border: '0.5px solid color-mix(in srgb, var(--icon-accent) 28%, transparent)',
@@ -145,41 +110,11 @@ export function UserMessageItem({
                   }}
                 >
                   <FileText className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">{filename}</span>
+                  <span className="truncate">{ref.filename}</span>
                 </button>
               </TextTooltip>
             ))}
-            {imageRefs.map((ref) => {
-              const url = imageUrls[ref.filename];
-              return url ? (
-                <img
-                  key={ref.filename}
-                  src={url}
-                  alt={ref.filename}
-                  onClick={() => openPreview({ filename: ref.filename, isImage: true })}
-                  className="h-20 max-w-[160px] object-cover rounded-md cursor-pointer hover:opacity-80 transition-opacity"
-                  style={{ border: '0.5px solid color-mix(in srgb, var(--icon-accent) 28%, transparent)' }}
-                />
-              ) : failedImages[ref.filename] ? (
-                <button
-                  type="button"
-                  key={ref.filename}
-                  onClick={() => openPreview({ filename: ref.filename, isImage: true })}
-                  className="h-20 w-20 flex items-center justify-center rounded-md text-[10px] leading-tight cursor-pointer hover:opacity-80 transition-opacity"
-                  style={{ border: '0.5px solid color-mix(in srgb, var(--icon-accent) 28%, transparent)', color: 'var(--destructive)' }}
-                >
-                  图片加载失败
-                </button>
-              ) : (
-                <div
-                  key={ref.filename}
-                  className="h-20 w-20 flex items-center justify-center rounded-md"
-                  style={{ border: '0.5px solid color-mix(in srgb, var(--icon-accent) 28%, transparent)' }}
-                >
-                  <Loader2 className="h-4 w-4 animate-spin" style={{ color: 'var(--fg-tertiary)' }} />
-                </div>
-              );
-            })}
+            {imageRefs.length > 0 && <ImageAttachments conversationId={item.conversation_id} images={imageRefs} />}
           </div>
         )}
         {text ? (
@@ -271,17 +206,7 @@ export function UserMessageItem({
             <DialogTitle className="truncate">{preview?.filename}</DialogTitle>
           </DialogHeader>
           <div className="overflow-auto min-h-0 min-w-0 break-words [overflow-wrap:anywhere] [&_pre]:overflow-x-auto [&_pre]:[overflow-wrap:normal]">
-            {preview?.isImage ? (
-              previewUrl ? (
-                <img src={previewUrl} alt={preview.filename} className="max-w-full" />
-              ) : previewText !== null ? (
-                <div className="flex justify-center py-8 text-sm" style={{ color: 'var(--destructive)' }}>{previewText}</div>
-              ) : (
-                <div className="flex justify-center py-8">
-                  <Loader2 className="h-5 w-5 animate-spin" style={{ color: 'var(--fg-tertiary)' }} />
-                </div>
-              )
-            ) : previewText !== null ? (
+            {previewText !== null ? (
               <MarkdownContent>{previewText}</MarkdownContent>
             ) : (
               <div className="flex justify-center py-8">

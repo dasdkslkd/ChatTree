@@ -839,9 +839,10 @@ def _validate_message_committed(data: Mapping[str, Any]) -> None:
             _json_value(state["payload"], "model state payload")
     if "usage" in data:
         _validate_usage(_mapping(data["usage"], "usage"))
-    for field_name in ("import_files", "image_refs"):
-        if field_name in data and not isinstance(data[field_name], list):
-            raise ValueError(f"{field_name} must be an array")
+    if "import_files" in data:
+        _validate_attachment_refs(data["import_files"], images=False)
+    if "image_refs" in data:
+        _validate_attachment_refs(data["image_refs"], images=True)
     if "active_skill_names" in data:
         _string_list(data["active_skill_names"], "active_skill_names")
     if "slash_command" in data:
@@ -922,7 +923,7 @@ def _validate_tool_result(data: Mapping[str, Any]) -> None:
     _exact_fields(
         data,
         {"ref", "result_id", "status", "output", "created_at"},
-        {"raw_ref", "error", "data", "artifacts"},
+        {"raw_ref", "error", "data", "artifacts", "image_refs"},
         "tool_result_committed",
     )
     _non_negative_integer(data["ref"], "ref")
@@ -930,6 +931,8 @@ def _validate_tool_result(data: Mapping[str, Any]) -> None:
     status = _enum(data["status"], {"completed", "failed", "cancelled"}, "status")
     _string(data["output"], "output", allow_empty=True)
     _number(data["created_at"], "created_at", minimum=0)
+    if "image_refs" in data:
+        _validate_attachment_refs(data["image_refs"], images=True)
     if "raw_ref" in data:
         _validate_blob_ref(data["raw_ref"], "raw_ref")
     if "error" in data:
@@ -1047,7 +1050,7 @@ def _validate_stored_text(value: Any, label: str) -> None:
     _string(data["preview"], f"{label}.preview", allow_empty=True)
 
 
-def _validate_blob_ref(value: Any, label: str) -> None:
+def _validate_blob_ref(value: Any, label: str, *, text: bool = True) -> None:
     data = _mapping(value, label)
     _exact_fields(
         data,
@@ -1057,9 +1060,22 @@ def _validate_blob_ref(value: Any, label: str) -> None:
     )
     _string(data["blob_id"], f"{label}.blob_id")
     _non_negative_integer(data["byte_size"], f"{label}.byte_size")
-    _non_negative_integer(data["char_count"], f"{label}.char_count")
+    if text:
+        _non_negative_integer(data["char_count"], f"{label}.char_count")
+    elif data["char_count"] is not None or not str(data["mime_type"]).startswith("image/"):
+        raise ValueError(f"{label} must reference image bytes with no character count")
     _string(data["mime_type"], f"{label}.mime_type")
     _enum(data["compression"], {"gzip"}, f"{label}.compression")
+
+
+def _validate_attachment_refs(value: Any, *, images: bool) -> None:
+    if not isinstance(value, list):
+        raise ValueError("attachment references must be an array")
+    for item in value:
+        reference = _mapping(item, "attachment reference")
+        _exact_fields(reference, {"filename", "blob"}, set(), "attachment reference")
+        _string(reference["filename"], "attachment filename")
+        _validate_blob_ref(reference["blob"], "attachment blob", text=not images)
 
 
 def _validate_usage(data: Mapping[str, Any]) -> None:

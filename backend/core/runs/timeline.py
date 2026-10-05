@@ -430,6 +430,7 @@ class RunTimelineReducer:
             "id": str(payload["result_id"]),
             "tool_call_id": call_id,
             "output_preview": tool_result_preview(str(payload.get("output") or payload.get("error") or "")),
+            "image_refs": payload.get("image_refs") or [],
             "status": call["status"],
             "metadata": {},
         }

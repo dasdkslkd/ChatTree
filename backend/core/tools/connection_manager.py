@@ -80,7 +80,7 @@ class ConnectionManager:
                 break
         return items
 
-    async def call_tool(self, callable_name: str, arguments: Dict[str, Any]) -> str:
+    async def call_tool(self, callable_name: str, arguments: Dict[str, Any]) -> str | list[Dict[str, Any]]:
         route = self._routes.get(callable_name)
         if not route:
             return json.dumps({"error": f"MCP tool route '{callable_name}' not found"}, ensure_ascii=False)

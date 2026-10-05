@@ -192,6 +192,8 @@ def _message_section(label: str, message: Optional[Dict[str, Any]], max_chars: i
         lines.append(f"subtype: {message.get('subtype')}")
     if content.strip():
         lines.append(content)
+    for ref in message.get("image_refs") or []:
+        lines.append(f"图片：{ref['filename']}；read 的 attachment_id：{ref['blob']['blob_id']}")
     return lines, truncated
 
 
@@ -218,6 +220,8 @@ def _tool_message_sections(messages: List[Dict[str, Any]]) -> tuple[List[str], b
             lines.append(f"name: {message.get('name')}")
         if message.get("tool_call_id"):
             lines.append(f"tool_call_id: {message.get('tool_call_id')}")
+        if message.get("image_refs"):
+            lines.append(f"图片可通过 read 的 tool_result_id 参数重读：{message['tool_result_id']}")
         if content.strip():
             lines.append(content)
     return lines, truncated

@@ -31,6 +31,7 @@ from backend.tests.run_journal_support import commit_records, message_record
 
 def _route(protocol: str) -> ModelRoute:
     endpoints = {
+        "openai_chat_completions": "/chat/completions",
         "openai_responses": "/responses",
         "anthropic_messages": "/v1/messages",
         "gemini_generate_content": "/models/{model}:generateContent",
@@ -60,7 +61,8 @@ def main():
     tmp = tempfile.mkdtemp(prefix="chattree_imp_")
     try:
         storage = ChatStorage(storage_dir=os.path.join(tmp, "conversations"))
-        cid = "conv-1"
+        manager = ChatManager(_DummyModelManager(), storage, PromptStorage(os.path.join(tmp, "prompts")))
+        cid = manager.create_conversation("附件存储").metadata["id"]
 
         # save + read
         storage.save_import_file(cid, "notes.txt", b"hello world")
@@ -103,7 +105,7 @@ def test_image_references_are_injected_as_multimodal_user_content():
         conv = manager.create_conversation("image references")
         image = io.BytesIO()
         Image.new("RGB", (1537, 1023)).save(image, format="PNG")
-        storage.save_import_file(conv.metadata["id"], "diagram.png", image.getvalue())
+        reference = storage.save_import_file(conv.metadata["id"], "diagram.png", image.getvalue(), mime_type="image/png")
 
         current_node_id = asyncio.run(
             manager.create_visible_user_anchor_node(
@@ -117,7 +119,7 @@ def test_image_references_are_injected_as_multimodal_user_content():
         asyncio.run(commit_records(
             manager.chat_repository, conv.metadata["id"], current_node_id,
             [message_record("user", "看看这张图", image_refs=[
-                {"filename": "diagram.png", "mime_type": "image/png"},
+                reference,
             ])],
             status=RunStatus.CANCELLED,
         ))
@@ -142,8 +144,9 @@ def test_image_estimate_uses_pixel_dimensions_for_supported_formats(tmp_path, fo
     manager = ChatManager(_DummyModelManager(), storage, PromptStorage(str(tmp_path / "prompts")))
     image = io.BytesIO()
     Image.new("RGB", size).save(image, format=format)
-    storage.save_import_file("conv", "image", image.getvalue())
-    content = manager._format_user_content_with_images("conv", "看图", [{"filename": "image"}])
+    conv = manager.create_conversation("图片词元")
+    reference = storage.save_import_file(conv.metadata["id"], "image", image.getvalue(), mime_type=Image.MIME[format])
+    content = manager._prepare_multimodal_messages([{"content": "看图", "image_refs": [reference]}])[0]["content"]
     assert manager._rough_token_count_for_messages([{"content": content}]) == 2 + 4 + expected
 
 
@@ -151,18 +154,19 @@ def test_image_estimate_is_independent_of_compression_and_counts_each_image(tmp_
     storage = ChatStorage(storage_dir=str(tmp_path / "conversations"))
     manager = ChatManager(_DummyModelManager(), storage, PromptStorage(str(tmp_path / "prompts")))
     sizes = []
+    conv = manager.create_conversation("图片词元")
+    references = []
     for level in (0, 9):
         image = io.BytesIO()
         Image.new("RGB", (1537, 1023)).save(image, format="PNG", compress_level=level)
         raw = image.getvalue()
         sizes.append(len(raw))
-        storage.save_import_file("conv", f"{level}.png", raw)
-        content = manager._format_user_content_with_images("conv", "", [{"filename": f"{level}.png"}])
+        reference = storage.save_import_file(conv.metadata["id"], f"{level}.png", raw, mime_type="image/png")
+        references.append(reference)
+        content = manager._prepare_multimodal_messages([{"content": "", "image_refs": [reference]}])[0]["content"]
         assert manager._rough_token_count_for_messages([{"content": content}]) == 4 + 1568
     assert sizes[0] > sizes[1] * 10
-    content = manager._format_user_content_with_images("conv", "看图", [
-        {"filename": "0.png"}, {"filename": "9.png"},
-    ])
+    content = manager._prepare_multimodal_messages([{"content": "看图", "image_refs": references}])[0]["content"]
     assert manager._rough_token_count_for_messages([{"content": content}]) == 2 + 4 + 1568 * 2
 
 
@@ -173,9 +177,11 @@ def test_upload_import_accepts_images_as_image_references():
         prompts = PromptStorage(storage_dir=os.path.join(tmp, "prompts"))
         manager = ChatManager(_DummyModelManager(), storage, prompts)
         conv = manager.create_conversation("image upload")
+        image = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(image, format="PNG")
         upload = UploadFile(
             filename="diagram.png",
-            file=io.BytesIO(b"\x89PNG\r\n\x1a\n"),
+            file=io.BytesIO(image.getvalue()),
             headers=Headers({"content-type": "image/png"}),
         )
 
@@ -195,12 +201,14 @@ def test_read_import_returns_binary_image_response():
         prompts = PromptStorage(storage_dir=os.path.join(tmp, "prompts"))
         manager = ChatManager(_DummyModelManager(), storage, prompts)
         conv = manager.create_conversation("image read")
-        storage.save_import_file(conv.metadata["id"], "diagram.png", b"\x89PNG\r\n\x1a\n")
+        image = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(image, format="PNG")
+        storage.save_import_file(conv.metadata["id"], "diagram.png", image.getvalue(), mime_type="image/png")
 
         response = asyncio.run(read_import_file(conv.metadata["id"], "diagram.png", manager))
 
         assert response.media_type == "image/png"
-        assert response.body == b"\x89PNG\r\n\x1a\n"
+        assert response.body == image.getvalue()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -237,6 +245,43 @@ def test_multimodal_image_blocks_convert_for_provider_formats():
         {"text": "看看这张图"},
         {"inline_data": {"mime_type": "image/png", "data": "aGVsbG8="}},
     ]
+
+
+def test_tool_images_use_each_provider_protocol_and_preserve_parallel_batch():
+    url = "data:image/png;base64,aGVsbG8="
+    content = [{"type": "text", "text": '{"kind":"image"}'}, {"type": "image_url", "image_url": {"url": url}}]
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "image-call", "function": {"name": "read", "arguments": "{}"}},
+            {"id": "text-call", "function": {"name": "read", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "name": "read", "tool_call_id": "image-call", "content": content},
+        {"role": "tool", "name": "read", "tool_call_id": "text-call", "content": '{"content":"文字"}'},
+    ]
+    responses = OpenAICompatibleProvider({"api_key": "test"}, _route("openai_responses"))
+    _, inputs = responses._convert_messages_to_responses_input(messages)
+    assert inputs[2]["output"] == [
+        {"type": "input_text", "text": '{"kind":"image"}'},
+        {"type": "input_image", "image_url": url},
+    ]
+    chat = OpenAICompatibleProvider({"api_key": "test"}, _route("openai_chat_completions"))
+    converted = chat._convert_messages(messages)
+    assert [item["role"] for item in converted] == ["assistant", "tool", "tool", "user"]
+    assert converted[1]["content"] == '{"kind":"image"}'
+    assert converted[3]["content"][1] == content[1]
+    assert "image-call" in converted[3]["content"][0]["text"]
+    anthropic = AnthropicProvider({"api_key": "test"}, _route("anthropic_messages"))
+    _, converted = anthropic._convert_messages(messages)
+    results = converted[1]["content"]
+    assert [block["type"] for block in results] == ["tool_result", "tool_result"]
+    assert results[0]["content"][1] == {
+        "type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="},
+    }
+    gemini = GeminiProvider({"api_key": "test"}, _route("gemini_generate_content"))
+    _, converted = gemini._convert_messages(messages)
+    assert converted[1]["parts"][0]["functionResponse"]["response"] == {"kind": "image"}
+    assert converted[1]["parts"][1] == {"inline_data": {"mime_type": "image/png", "data": "aGVsbG8="}}
+    assert "functionResponse" in converted[1]["parts"][2]
 
 
 if __name__ == "__main__":

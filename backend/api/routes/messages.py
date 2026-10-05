@@ -631,6 +631,29 @@ async def start_message_run(
                 conversation_id,
                 anchor_node_id=body.parent_node_id,
             )
+            for field in ("import_files", "image_refs"):
+                attachments = getattr(body, field) or []
+                frozen = []
+                for attachment in attachments:
+                    filename = attachment["filename"]
+                    if "blob" in attachment:
+                        blob_id = attachment["blob"]["blob_id"]
+                        try:
+                            _data, mime_type = chat_manager.storage.read_attachment(conversation_id, blob_id)
+                        except (KeyError, ValueError) as exc:
+                            raise RunStartValidationError(f"附件不存在：{filename}") from exc
+                        reference = {"filename": filename, "blob": chat_manager.storage.blobs.get_reference(blob_id)}
+                    elif field == "import_files":
+                        reference = chat_manager.storage.get_import_file_reference(conversation_id, filename)
+                        if reference is None:
+                            raise RunStartValidationError(f"附件不存在：{filename}")
+                        mime_type = reference["blob"]["mime_type"]
+                    else:
+                        raise RunStartValidationError(f"图片缺少对象引用：{filename}")
+                    if (field == "image_refs") != mime_type.startswith("image/"):
+                        raise RunStartValidationError(f"附件类型与引用字段不一致：{filename}")
+                    frozen.append(reference)
+                setattr(body, field, frozen or None)
             slash_result = SlashCommandDispatcher().dispatch(body.content)
             if slash_result.kind == SlashDispatchKind.ERROR:
                 raise RunStartValidationError(

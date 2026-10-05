@@ -344,7 +344,7 @@ class ToolManager:
         workspace: Optional[Dict[str, Any]] = None,
         runtime_context: Optional[Dict[str, Any]] = None,
         event_sink: Optional[Any] = None,
-    ) -> str:
+    ) -> str | list[Dict[str, Any]]:
         """Execute a tool by exposed name."""
         if not self._filter.is_allowed(name):
             return json.dumps({"error": f"Tool '{name}' is disabled"}, ensure_ascii=False)
@@ -400,7 +400,7 @@ class ToolManager:
                     enriched_context.setdefault("tool_event_sink", event_sink)
                 execute_arguments["_runtime_context"] = enriched_context
             result = await tool.execute(**execute_arguments)
-            logger.info(f"Tool {name} returned {len(result)} chars")
+            logger.info("Tool %s returned %d %s", name, len(result), "chars" if isinstance(result, str) else "content blocks")
             return result
         except Exception as e:
             error = _tool_exception_error(name, e)

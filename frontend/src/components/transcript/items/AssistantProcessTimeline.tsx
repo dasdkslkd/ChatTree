@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ChevronRight, Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { TranscriptItem } from '../../../types/transcript';
+import type { AttachmentReference } from '../../../types/message';
 import MarkdownContent from '../../MarkdownContent';
 import { useUiPreferencesStore } from '../../../store/uiPreferencesStore';
 import { ToolCallCard } from './ToolCallRenderer';
@@ -13,6 +14,7 @@ export type ToolRenderItem = {
   argsText: string;
   outputText: string;
   toolResultId?: string;
+  imageRefs?: AttachmentReference[];
   conversationId: string;
   status: 'done' | 'error' | 'running';
 };

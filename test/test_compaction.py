@@ -306,12 +306,12 @@ def test_import_file_references_are_injected_as_model_context_without_mutating_u
     try:
         manager = _manager(tmp)
         conv = manager.create_conversation("file references")
-        manager.storage.save_import_file(conv.metadata["id"], "notes with space.txt", "important file facts".encode("utf-8"))
+        reference = manager.storage.save_import_file(conv.metadata["id"], "notes with space.txt", "important file facts".encode("utf-8"))
         _add_turn(
             manager,
             conv,
             "请根据这个文件回答",
-            import_files=[{"filename": "notes with space.txt"}],
+            import_files=[reference],
         )
 
         messages = manager._prepare_messages_for_api_with_conversation(conv)
@@ -320,7 +320,7 @@ def test_import_file_references_are_injected_as_model_context_without_mutating_u
         assert messages[-2]["content"] == "请根据这个文件回答"
         assert "import_files" not in messages[-2]
         assert messages[-1]["role"] == "system"
-        assert "User attached file `notes with space.txt`" in messages[-1]["content"]
+        assert "用户附件 `notes with space.txt`" in messages[-1]["content"]
         assert "important file facts" in messages[-1]["content"]
         sources = manager._input_token_breakdown(messages)
         assert sources["user_input"] == manager._rough_token_count_for_messages(messages)
@@ -336,13 +336,13 @@ def test_compact_restores_structured_import_file_references_after_summary():
         conv = manager.create_conversation("structured file restore")
         conv.metadata["provider_id"] = "fake"
         conv.metadata["model_id"] = "fake-model"
-        manager.storage.save_import_file(conv.metadata["id"], "notes with space.txt", "important file facts".encode("utf-8"))
+        reference = manager.storage.save_import_file(conv.metadata["id"], "notes with space.txt", "important file facts".encode("utf-8"))
         _add_turn(
             manager,
             conv,
             "use this file",
             "read it",
-            import_files=[{"filename": "notes with space.txt"}],
+            import_files=[reference],
         )
 
         asyncio.run(manager.compact_conversation(conv.metadata["id"], messages_to_keep=0))

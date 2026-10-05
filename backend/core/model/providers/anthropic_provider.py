@@ -148,7 +148,7 @@ class AnthropicProvider(BaseProvider):
                     "content": [{
                         "type": "tool_result",
                         "tool_use_id": msg.get("tool_call_id") or msg.get("name") or "tool",
-                        "content": content,
+                        "content": to_anthropic_content(content),
                     }],
                 })
             else:

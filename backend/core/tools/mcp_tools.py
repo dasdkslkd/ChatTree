@@ -80,7 +80,7 @@ class MCPSearchTool(BaseTool):
             self._schema = schema
             logger.info(f"Updated schema for {self.name} from MCP server")
 
-    async def execute(self, **kwargs) -> str:
+    async def execute(self, **kwargs) -> str | list[Dict[str, Any]]:
         query = kwargs.get("query", "")
         if not query:
             return json.dumps({"error": "query is required"}, ensure_ascii=False)
@@ -160,7 +160,7 @@ class MCPUrlReadTool(BaseTool):
             self._schema = schema
             logger.info(f"Updated schema for {self.name} from MCP server")
 
-    async def execute(self, **kwargs) -> str:
+    async def execute(self, **kwargs) -> str | list[Dict[str, Any]]:
         url = kwargs.get("url", "")
         if not url:
             return json.dumps({"error": "url is required"}, ensure_ascii=False)

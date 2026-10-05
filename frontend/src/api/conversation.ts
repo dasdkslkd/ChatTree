@@ -1,3 +1,4 @@
+import type { BlobReference } from '../types/message';
 import { apiClient } from './client';
 import { leaseGuardedFetch } from './leaseFetch';
 import { requireSuccessfulResponse } from './errors';
@@ -106,7 +107,7 @@ export const conversationApi = {
   uploadImport: async (
     conversationId: string,
     file: File,
-  ): Promise<{ filename: string; size: number; kind?: 'file' | 'image'; mime_type?: string | null }> => {
+  ): Promise<{ filename: string; size: number; kind: 'file' | 'image'; mime_type: string | null; blob: BlobReference }> => {
     const formData = new FormData();
     formData.append('file', file);
     const response = await apiClient.post(`/conversations/${conversationId}/imports`, formData, {
@@ -123,6 +124,18 @@ export const conversationApi = {
     const response = await leaseGuardedFetch(
       `/conversations/${conversationId}/imports/${encodeURIComponent(filename)}`,
       { signal },
+    );
+    await requireSuccessfulResponse(response);
+    return response.blob();
+  },
+
+  fetchAttachmentBlob: async (
+    conversationId: string,
+    blobId: string,
+    signal?: AbortSignal,
+  ): Promise<Blob> => {
+    const response = await leaseGuardedFetch(
+      `/conversations/${conversationId}/attachments/${blobId}`, { signal },
     );
     await requireSuccessfulResponse(response);
     return response.blob();

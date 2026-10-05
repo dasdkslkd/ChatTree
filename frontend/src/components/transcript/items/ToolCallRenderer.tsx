@@ -1,3 +1,4 @@
+import { ImageAttachments } from './ImageAttachments';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Bot,
@@ -715,6 +716,9 @@ export function ToolCallCard({ item, expanded: controlledExpanded, onExpandedCha
       {expanded && (
         <div className="tc-body">
           <div className="tc-body-inner">
+            {item.imageRefs && item.imageRefs.length > 0 && (
+              <ImageAttachments conversationId={item.conversationId} images={item.imageRefs} />
+            )}
             {rawLoading && <EmptyState text="加载完整结果中..." />}
             {!rawLoading && rawLoadError && <EmptyState text="加载工具结果失败" />}
             {!rawLoading && !rawLoadError && hasRawResult && rawOutput !== null && !result

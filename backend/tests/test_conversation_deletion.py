@@ -414,7 +414,7 @@ def test_explicit_upgrade_preserves_history_and_backfills_references(tmp_path):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         assert conn.execute("SELECT COUNT(*) FROM run_records").fetchone()[0] == 4
     with persistence.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
         assert [tuple(row) for row in conn.execute("SELECT * FROM run_blob_refs")] == expected
         assert conn.execute("SELECT deleted_at FROM conversations WHERE id = ?", (conversation_id,)).fetchone()[0] is None
     assert manager.repository.get_run(run_id)["status"] == "completed"

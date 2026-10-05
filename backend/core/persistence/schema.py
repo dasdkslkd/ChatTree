@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 
 
 SCHEMA_SQL = """
@@ -43,6 +43,15 @@ CREATE TABLE IF NOT EXISTS conversations (
 
 CREATE INDEX IF NOT EXISTS idx_conversations_deleted
   ON conversations(deleted_at, id) WHERE deleted_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS conversation_attachments (
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL,
+  blob_id TEXT NOT NULL REFERENCES blobs(id),
+  PRIMARY KEY (conversation_id, filename)
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_attachments_blob
+  ON conversation_attachments(blob_id);
 
 CREATE TABLE IF NOT EXISTS nodes (
   id TEXT PRIMARY KEY,

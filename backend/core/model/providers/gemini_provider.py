@@ -157,13 +157,18 @@ class GeminiProvider(BaseProvider):
                 continue
             if role == "tool":
                 tool_name = msg.get("name") or msg.get("tool_call_id") or "tool"
+                parts = to_gemini_parts(content)
+                text = "\n".join(part["text"] for part in parts if "text" in part)
                 try:
-                    response = json.loads(content)
+                    response = json.loads(text)
                 except json.JSONDecodeError:
-                    response = {"result": content}
+                    response = {"result": text}
                 gemini_messages.append({
                     "role": "user",
-                    "parts": [{"functionResponse": {"name": tool_name, "response": response}}],
+                    "parts": [
+                        {"functionResponse": {"name": tool_name, "response": response}},
+                        *[part for part in parts if "inline_data" in part],
+                    ],
                 })
                 continue
             gemini_messages.append({

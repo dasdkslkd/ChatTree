@@ -41,8 +41,10 @@ class BlobStore:
         mime_type: str = "text/plain; charset=utf-8",
     ) -> BlobRecord:
         """文件先耐久落位；活动 journal 不依赖 SQL blob 行。"""
-        value = text or ""
-        data = value.encode("utf-8")
+        return self.put_journal_bytes((text or "").encode("utf-8"))
+
+    def put_journal_bytes(self, data: bytes) -> BlobRecord:
+        """以原始字节寻址；文件先耐久落位，再由附件或运行登记引用。"""
         blob_id = hashlib.sha256(data).hexdigest()
         final_path = self.persistence.blobs_dir / blob_id[:2] / f"{blob_id}.gz"
         compressed = gzip.compress(data)
@@ -78,13 +80,13 @@ class BlobStore:
     def reference(
         record: BlobRecord,
         *,
-        char_count: int,
+        char_count: int | None,
         mime_type: str = "text/plain; charset=utf-8",
     ) -> dict[str, object]:
         return {
             "blob_id": record.blob_id,
             "byte_size": record.byte_size,
-            "char_count": int(char_count),
+            "char_count": char_count,
             "mime_type": mime_type,
             "compression": record.compression,
         }
@@ -97,13 +99,14 @@ class BlobStore:
         compressed = final_path.read_bytes()
         try:
             data = gzip.decompress(compressed)
-            text = data.decode("utf-8")
+            char_count = reference["char_count"]
+            text = data.decode("utf-8") if char_count is not None else None
         except (OSError, EOFError, UnicodeDecodeError) as exc:
             raise ValueError(f"blob content is corrupt: {blob_id}") from exc
         if (
             hashlib.sha256(data).hexdigest() != blob_id
             or len(data) != int(reference["byte_size"])
-            or len(text) != int(reference["char_count"])
+            or (text is not None and len(text) != int(char_count))
         ):
             raise ValueError(f"blob reference does not match content: {blob_id}")
         conn.execute(
@@ -123,7 +126,7 @@ class BlobStore:
                 str(reference["compression"]),
                 int(reference["byte_size"]),
                 len(compressed),
-                int(reference["char_count"]),
+                reference["char_count"],
             ),
         )
 
@@ -132,12 +135,25 @@ class BlobStore:
             return self.get_text_in_connection(conn, blob_id)
 
     def get_text_by_id(self, blob_id: str) -> str:
+        return self.get_bytes_by_id(blob_id).decode("utf-8")
+
+    def get_reference(self, blob_id: str) -> dict[str, object]:
+        with self.persistence.connect() as conn:
+            row = conn.execute(
+                "SELECT id AS blob_id, byte_size, char_count, mime_type, compression FROM blobs WHERE id = ?",
+                (blob_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(blob_id)
+        return dict(row)
+
+    def get_bytes_by_id(self, blob_id: str) -> bytes:
         if not isinstance(blob_id, str) or len(blob_id) != 64:
             raise KeyError(blob_id)
         path = self.persistence.blobs_dir / blob_id[:2] / f"{blob_id}.gz"
         if not path.exists():
             raise KeyError(blob_id)
-        return gzip.decompress(path.read_bytes()).decode("utf-8")
+        return gzip.decompress(path.read_bytes())
 
     def get_text_in_connection(self, conn, blob_id: str) -> str:
         row = conn.execute(

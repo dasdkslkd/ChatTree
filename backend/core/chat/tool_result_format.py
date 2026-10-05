@@ -81,7 +81,7 @@ def read_tool_result_hint(tool_result_id: str, offset: int = 0) -> str:
 
 
 def read_has_explicit_length(arguments: Dict[str, Any]) -> bool:
-    if arguments.get("tool_result_id"):
+    if arguments.get("tool_result_id") or arguments.get("attachment_id"):
         return "limit" in arguments or "max_chars_per_file" in arguments
     targets = arguments.get("targets")
     if targets:

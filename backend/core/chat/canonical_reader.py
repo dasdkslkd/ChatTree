@@ -307,6 +307,7 @@ def tool_history_by_node(
                         "timestamp": int(float(result["created_at"])),
                         "status": str(result["status"]),
                         "data": result.get("data") or {},
+                        **({"image_refs": result["image_refs"]} if result.get("image_refs") else {}),
                     }),
                 ))
         if pairs:

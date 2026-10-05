@@ -77,7 +77,7 @@ from ..storage.chat_storage import ChatStorage
 from ..storage.prompt_storage import PromptStorage
 from ..model.model_manager import ModelManager
 from ..model.model_metadata import ModelRouteError
-from ..model.providers.multimodal import parse_data_image_url
+from ..model.providers.multimodal import image_content, parse_data_image_url
 from ..model.usage import add_usage, cache_hit_rate, estimated_usage, usage_total
 from ..perf import get_profiler
 from ..runs.events import (
@@ -1422,6 +1422,7 @@ class ChatManager:
             "task_revision": task_turn_context.revision,
             "workspace": workspace_context,
             "file_observations": {},
+            "model_route": model_route,
         }
         chat_repository = getattr(self, "chat_repository", None)
         if chat_repository is not None:
@@ -2311,7 +2312,7 @@ class ChatManager:
                 if round_status != "completed":
                     break
                 model_tool_messages = apply_round_tool_result_budget(tool_messages, round_tool_calls)
-                messages.extend(model_tool_messages)
+                messages.extend(self._prepare_multimodal_messages(model_tool_messages, model_route))
                 if has_blocking_plan_participation_result(tool_messages):
                     yield self._assistant_record_stream_chunk(
                         message_id=assistant_message_id,
@@ -2825,8 +2826,16 @@ class ChatManager:
         messages: List[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
         restored = []
+        references = {
+            ref["filename"]: ref
+            for message in messages for ref in message.get("import_files") or []
+        }
         for filename in extract_mentioned_import_filenames(messages):
-            content = self.storage.read_import_file(conversation_id, filename)
+            reference = references.get(filename)
+            content = (
+                self.storage.blobs.get_text_by_id(reference["blob"]["blob_id"])
+                if reference else self.storage.read_import_file(conversation_id, filename)
+            )
             if content is None:
                 continue
             truncated = len(content) > POST_COMPACT_MAX_CHARS_PER_FILE
@@ -2837,34 +2846,26 @@ class ChatManager:
             })
         return restored
 
-    def _format_user_content_with_images(
-        self,
-        conversation_id: str,
-        content: Any,
-        image_refs: List[Dict[str, Any]],
-    ) -> Any:
-        if not image_refs:
-            return content
-        blocks: List[Dict[str, Any]] = []
-        if isinstance(content, list):
-            blocks.extend(content)
-        elif str(content):
-            blocks.append({"type": "text", "text": str(content)})
-        for image_ref in image_refs:
-            filename = image_ref.get("filename")
-            mime_type = image_ref.get("mime_type") or "image/png"
-            if not isinstance(filename, str):
-                continue
-            raw = self.storage.read_import_file_bytes(conversation_id, filename)
-            if raw is None:
-                blocks.append({"type": "text", "text": f"[Attached image `{filename}` is no longer available.]"})
-                continue
-            encoded = base64.b64encode(raw).decode("ascii")
-            blocks.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:{mime_type};base64,{encoded}"},
-            })
-        return blocks or content
+    def _prepare_multimodal_messages(
+        self, messages: List[Message], model_route: Optional[ModelRoute] = None,
+    ) -> List[Message]:
+        """仅在请求副本中展开图片；预算和规范记录始终处理文字与对象引用。"""
+        prepared = []
+        for message in messages:
+            out = Message(dict(message))
+            image_refs = out.pop("image_refs", [])
+            if image_refs and out.get("status") != "failed":
+                if model_route is not None and not model_route["capabilities"]["supports_vision"]:
+                    raise ModelRouteError("当前模型不支持图片输入，无法读取包含图片的上下文。")
+                content = out.get("content") or ""
+                blocks = list(content) if isinstance(content, list) else [{"type": "text", "text": str(content)}]
+                blocks.extend(
+                    image_content(self.storage.blobs.get_bytes_by_id(ref["blob"]["blob_id"]), ref["blob"]["mime_type"])
+                    for ref in image_refs
+                )
+                out["content"] = blocks
+            prepared.append(out)
+        return prepared
 
     def _import_reference_scan_messages(
         self,
@@ -2899,25 +2900,20 @@ class ChatManager:
     ) -> Optional[Message]:
         parts = [
             "<system-reminder>",
-            "The user attached the following files. Each file's content is inlined below and its absolute on-disk path is given; read the path yourself if you need the raw file.",
+            "用户附件的文字内容如下。附件通过不可变对象引用保存。",
         ]
         added = 0
         for file_ref in import_files:
             filename = file_ref.get("filename") if isinstance(file_ref, dict) else None
             if not isinstance(filename, str) or not filename:
                 continue
-            content = self.storage.read_import_file(conversation_id, filename)
-            if content is None:
-                parts.append(f"\nUser attached file `{filename}`, but it is no longer available.")
-                added += 1
-                continue
-            file_path = self.storage._safe_import_path(conversation_id, filename)
-            location = f" (absolute path: {file_path})" if file_path else ""
+            content = self.storage.blobs.get_text_by_id(file_ref["blob"]["blob_id"])
             truncated = len(content) > POST_COMPACT_MAX_CHARS_PER_FILE
             visible_content = content[:POST_COMPACT_MAX_CHARS_PER_FILE]
+            parts.append(f"附件对象编号：{file_ref['blob']['blob_id']}；可用 read 的 attachment_id 参数读取全文。")
             suffix = " (truncated)" if truncated else ""
             parts.append(
-                f"\nUser attached file `{filename}`{location}{suffix}:\n"
+                f"\n用户附件 `{filename}`{suffix}:\n"
                 f"<file name=\"{filename}\">\n{visible_content}\n</file>"
             )
             if truncated:
@@ -3653,12 +3649,6 @@ class ChatManager:
                         metadata["input_source"] = "dynamic_prompt"
             if role == "tool" and msg.get("model_visible_content") is not None:
                 content = str(msg.get("model_visible_content") or "")
-            if role == "user" and msg.get("image_refs"):
-                content = self._format_user_content_with_images(
-                    conversation.metadata["id"],
-                    content,
-                    msg.get("image_refs") or [],
-                )
             out: Dict[str, Any] = {
                 "role": role,
                 "content": content,
@@ -3676,6 +3666,10 @@ class ChatManager:
                 out["model_route_id"] = msg["model_route_id"]
             if msg.get("model_state_items"):
                 out["model_state_items"] = msg["model_state_items"]
+            if msg.get("image_refs"):
+                out["image_refs"] = msg["image_refs"]
+            if msg.get("status"):
+                out["status"] = msg["status"]
             msg_dict.append(out)
 
         node_chain = self._model_node_chain(
@@ -3778,7 +3772,7 @@ class ChatManager:
                 elif role == Role.SYSTEM.value:
                     append_message(message)
 
-        return microcompact_messages(msg_dict)
+        return self._prepare_multimodal_messages(microcompact_messages(msg_dict), model_route)
 
     def _run_event_stream_chunk(
         self,
@@ -3896,7 +3890,24 @@ class ChatManager:
         run_context: Optional[Dict[str, Any]] = None,
         arguments: Optional[Dict[str, Any]] = None,
     ) -> Message:
-        result = str(message.get("content") or "")
+        content = message.get("content") or ""
+        image_refs = []
+        if isinstance(content, list):
+            result = "\n".join(block["text"] for block in content if block["type"] == "text")
+            for block in content:
+                if block["type"] != "image_url":
+                    continue
+                mime_type, encoded = parse_data_image_url(block["image_url"]["url"])
+                record = self.storage.blobs.put_journal_bytes(base64.b64decode(encoded, validate=True))
+                image_refs.append({
+                    "filename": f"{name}-{len(image_refs) + 1}.{mime_type.split('/')[-1]}",
+                    "blob": self.storage.blobs.reference(record, char_count=None, mime_type=mime_type),
+                })
+            route = (run_context or {}).get("model_route")
+            if image_refs and not (route and route["capabilities"]["supports_vision"]):
+                result = json.dumps({"error": {"type": "vision_unsupported", "message": "当前模型不支持图片输入。"}}, ensure_ascii=False)
+        else:
+            result = str(content)
         raw_result = _strip_diff_snapshot(result) if name in {"edit", "write", "patch"} else result
         tool_result_id = str(uuid.uuid4())
         result = format_persisted_tool_result(
@@ -3905,6 +3916,10 @@ class ChatManager:
             preserve_full_result=name == "read" and read_has_explicit_length(arguments or {}),
         )
         out = Message(dict(message))
+        if image_refs:
+            out["image_refs"] = image_refs
+            if not (route and route["capabilities"]["supports_vision"]):
+                out["status"] = "failed"
         out["content"] = result
         out["raw_content"] = raw_result
         out["model_visible_content"] = result
@@ -4028,6 +4043,8 @@ class ChatManager:
         tool_orchestrator = getattr(self, "tool_orchestrator", None)
         call_run_context = dict(run_context or {})
         call_run_context["tool_call_id"] = tool_call.get("id")
+        if name == "read" and arguments.get("attachment_id"):
+            call_run_context["storage"] = self.storage
         chat_repository = getattr(self, "chat_repository", None)
         if chat_repository is not None:
             call_run_context["chat_repository"] = chat_repository
@@ -4133,7 +4150,7 @@ class ChatManager:
                     run_context=call_run_context,
                     tool_ref=tool_ref,
                 )
-                raw_result = str(message.get("content") or "")
+                raw_result = message.get("content") or ""
                 model_message = self._model_visible_tool_message(
                     message,
                     name=name,
@@ -4235,6 +4252,8 @@ class ChatManager:
                 "output": output,
                 "created_at": time(),
             }
+            if model_message.get("image_refs"):
+                result_payload["image_refs"] = model_message["image_refs"]
             if raw_output != output:
                 result_payload["raw_output"] = raw_output
             diff_before = _extract_diff_snapshot(raw_result) if name in {"edit", "write", "patch"} else None

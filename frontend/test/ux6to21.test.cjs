@@ -9,6 +9,7 @@ function read(relativePath) {
 const mainPage = read('src/pages/MainPage.tsx');
 const treeView = read('src/pages/TreeView.tsx');
 const userMsg = read('src/components/transcript/items/UserMessageItem.tsx');
+const imageAttachments = read('src/components/transcript/items/ImageAttachments.tsx');
 const assistant = read('src/components/transcript/items/AssistantAnswerItem.tsx');
 const store = read('src/store/conversationStore.ts');
 const renderer = read('src/components/transcript/TranscriptItemRenderer.tsx');
@@ -47,9 +48,9 @@ function testUx11EditDraftSavedOnSwitch() {
 
 function testUx13ImageFailurePlaceholder() {
   // UX13：图片加载失败显示占位而不是无限 spinner
-  assert.match(userMsg, /failedImages/, '应有图片失败记录');
-  assert.match(userMsg, /图片加载失败/, '失败缩略图与预览应显示占位文案');
-  assert.match(userMsg, /setPreviewText\(target\.isImage \? '图片加载失败' : '附件内容加载失败'\)/, '预览失败应内联提示');
+  assert.match(imageAttachments, /setErrors/, '应有图片失败记录');
+  assert.match(imageAttachments, /图片加载失败/, '失败缩略图与预览应显示占位文案');
+  assert.match(userMsg, /setPreviewText\('附件内容加载失败'\)/, '文字预览失败应内联提示');
 }
 
 function testUx14CopyFailureNoFalseSuccess() {
