@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -56,7 +55,8 @@ def test_chat_manager_persists_workspace_and_lists_summary(tmp_path):
     assert len(listed) == 1
     assert listed[0]["id"] == conversation.metadata["id"]
     assert listed[0]["title"] == "工作区对话"
-    assert listed[0]["updated_at"] == conversation.metadata["updated_at"]
+    assert listed[0]["updated_at"] == loaded.metadata["updated_at"]
+    assert loaded.metadata["updated_at"] >= conversation.metadata["updated_at"]
     assert listed[0]["node_count"] == "1"
     assert listed[0]["model_id"] == ""
     assert listed[0]["provider_id"] == ""
@@ -188,35 +188,3 @@ def test_project_api_rejects_missing_existing_folder(tmp_path):
     )
 
     assert response.status_code == 400
-
-
-def test_deleting_last_conversation_keeps_empty_project_visible(tmp_path):
-    project = tmp_path / "retained-project"
-    project.mkdir()
-    manager = make_chat_manager(tmp_path)
-    conversation = manager.create_conversation(
-        "Only conversation",
-        workspace={"cwd": str(project), "label": "Retained Project"},
-    )
-
-    from backend.api.dependencies import get_chat_manager
-
-    async def override_manager():
-        return manager
-
-    from fastapi import FastAPI
-
-    app = FastAPI()
-    app.state.config_manager = Config(str(tmp_path / "config.json"))
-    app.include_router(router)
-    app.dependency_overrides[get_chat_manager] = override_manager
-    client = TestClient(app)
-
-    response = client.delete(f"/conversations/{conversation.metadata['id']}")
-
-    assert response.status_code == 200
-    assert manager.list_conversations() == []
-    projects = client.get("/projects").json()["projects"]
-    assert len(projects) == 1
-    assert projects[0]["path"] == str(project.resolve())
-    assert projects[0]["conversation_count"] == 0

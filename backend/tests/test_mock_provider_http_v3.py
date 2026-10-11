@@ -503,6 +503,9 @@ def _open_http_v3_runtime(tmp_path: Path, mock_server):
     app.state.command_executor = command_executor
     app.state.subagent_executor = subagent_executor
     app.state.workflow_manager = workflow_manager
+    app.state.mutation_admission = MutationAdmission()
+    app.state.conversation_cleanup_task = None
+    run_manager.add_finish_listener(lambda _run: schedule_conversation_cleanup(app))
 
     with TestClient(app) as client:
         client.portal.call(tool_manager.init)
@@ -1817,8 +1820,6 @@ def test_p0_16_stop_while_approval_pending_cancels_without_execution(
 
 def test_http_delete_pending_approval_commits_cancellation_before_cleanup(http_v3_runtime):
     runtime = http_v3_runtime
-    runtime.app.state.mutation_admission = MutationAdmission()
-    runtime.app.state.conversation_cleanup_task = None
     captured = []
 
     def capture_terminal(finished):
@@ -1826,7 +1827,6 @@ def test_http_delete_pending_approval_commits_cancellation_before_cleanup(http_v
         captured.extend(_records(runtime, finished["run_id"]))
 
     runtime.run_manager.add_finish_listener(capture_terminal)
-    runtime.run_manager.add_finish_listener(lambda _: schedule_conversation_cleanup(runtime.app))
     conversation = _create_conversation(runtime)
     run = _start_run(runtime, conversation, "test_approval_side_effect", "delete-pending-approval")
     pending = _wait_value(lambda: runtime.approval_manager.list_pending(conversation["id"]))[0]
@@ -2625,8 +2625,8 @@ def test_http_auto_compact_uses_reported_usage_and_reparents_reserved_node(http_
     assert _wait_finished(runtime, third["run_id"])["status"] == "completed"
     requests = runtime.mock_state.snapshot()["requests"]
     assert all(request["stream"] for request in requests)
-    assert sum("Extract a durable memory record" in str(request["messages"][-1].get("content"))
-               for request in requests) == 1
+    assert [run["run_id"] for run in runtime.run_manager.list_runs(conversation["id"])
+            if run["kind"] == RunKind.DIRECT_RESPONSE.value] == [child["child_run_id"]]
     assert "MOCK_COMPACT_MEMORY" in json.dumps(requests[-1]["messages"], ensure_ascii=False)
     assert "仅用于生成摘要的草稿" not in json.dumps(requests[-1]["messages"], ensure_ascii=False)
 

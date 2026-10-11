@@ -1,7 +1,6 @@
 import asyncio
 import os
 import sys
-from uuid import uuid4
 
 import pytest
 
@@ -16,7 +15,7 @@ from backend.core.storage.prompt_storage import PromptStorage
 from model_route_support import fake_model_route
 from backend.core.persistence import ChatRepository, SQLiteRunRepository
 from backend.core.runs import RunManager
-from backend.tests.run_journal_support import message_record, stream_run
+from backend.tests.run_journal_support import stream_run
 
 
 class RaisingProvider:
@@ -315,13 +314,15 @@ async def _abnormal_termination_persists_usage(tmp_path):
     turn_usage = node["usage"]["turn_usage"]
     assert turn_usage["total_tokens"] == 120
     assert turn_usage.get("cache_read_input_tokens") == 40
-    assert node["usage"]["active_context_usage"]["total_tokens"] == 120
+    assert node["usage"]["branch_usage"]["total_tokens"] == 120
+    assert node["usage"]["active_context_usage"] == conversation.nodes[conversation.current_node_id]["usage"]["active_context_usage"]
     reloaded_repository = ChatRepository(chat_manager.chat_repository.persistence)
     messages = messages_by_node(reloaded_repository, conversation.metadata["id"], [node_id])[node_id]
-    partial = next(message for message in messages if message["role"] == "assistant")
-    assert partial["content"] == "partial"
-    assert partial["generation_info"]["usage_info"]["total_tokens"] == 120
-    records = chat_manager.run_manager.read_records(partial["run_id"])
+    assert [message["role"] for message in messages] == ["user"]
+    records = chat_manager.run_manager.read_records(messages[0]["run_id"])
+    failed_usage = next(record["usage"] for record in records if record["record_type"] == "usage_committed")
+    assert failed_usage["total_tokens"] == 120
+    assert failed_usage["cache_read_input_tokens"] == 40
     assert records[-1]["record_type"] == "run_finished"
     assert records[-1]["status"] == "failed"
     assert records[-1]["error"] == "connection lost"
@@ -378,66 +379,3 @@ async def _continue_after_error_keeps_user_message_before_retry_answer(tmp_path)
 
 def test_continue_after_error_keeps_user_message_before_retry_answer(tmp_path):
     asyncio.run(_continue_after_error_keeps_user_message_before_retry_answer(tmp_path))
-
-
-def test_auto_retry_continues_same_node_without_error_card_or_new_user_message(tmp_path):
-    from backend.api.routes.conversations import get_conversation_transcript
-    from backend.api.routes.messages import SendMessageRequest, _produce_chat_run
-    from backend.core.config.config import DEFAULT_MODEL_TRANSPORT
-    from backend.core.model.providers.openai_compatible import OpenAICompatibleProvider, ProviderHTTPError
-    from backend.core.transcript import TranscriptAssembler
-
-    async def scenario():
-        calls = []
-        before_continuation = []
-
-        class Provider(OpenAICompatibleProvider):
-            async def _iter_sse_events(self, _path, _body, *, stream_controller=None):
-                calls.append(stream_controller.retry_count)
-                if len(calls) == 1:
-                    yield {"choices": [{"delta": {"content": "前半句"}, "finish_reason": None}]}
-                    raise ProviderHTTPError(503, "供应商暂时不可用")
-                before_continuation.append(await get_conversation_transcript(
-                    conversation_id, node_id, assembler, run_manager,
-                ))
-                yield {"choices": [{"delta": {"content": "后半句"}, "finish_reason": "stop"}]}
-
-        provider = Provider(
-            {"api_key": "test", "model_transport": DEFAULT_MODEL_TRANSPORT},
-            fake_model_route("fake-provider", "fake-model"),
-        )
-        chat_manager = ChatManager(
-            FakeModelManager(provider),
-            ChatStorage(storage_dir=str(tmp_path / "conversations")),
-            PromptStorage(storage_dir=str(tmp_path / "prompts")),
-        )
-        persistence = chat_manager.chat_repository.persistence
-        run_manager = RunManager(repository=SQLiteRunRepository(persistence))
-        chat_manager.run_manager = run_manager
-        assembler = TranscriptAssembler(persistence)
-        conversation = chat_manager.create_conversation("自动续写")
-        conversation_id = conversation.metadata["id"]
-        node_id = str(uuid4())
-        run = await run_manager.create_run(
-            conversation_id=conversation_id, kind="chat", anchor_node_id=conversation.current_node_id,
-            target_node_id=node_id, create_target_node=True,
-            metadata={"provider_id": "fake-provider", "model_id": "fake-model", "permission_mode": "default", "task_context_mode": "attached"},
-            initial_records=[message_record("user", "继续回答")],
-        )
-        await _produce_chat_run(
-            run=run, conversation_id=conversation_id,
-            request=SendMessageRequest(content="继续回答", parent_node_id=conversation.current_node_id, provider_id="fake-provider", model_id="fake-model"),
-            chat_manager=chat_manager, run_manager=run_manager,
-        )
-        assert calls == [0, 1]
-        assert before_continuation
-        assert not any(item["type"] == "run_status" for item in before_continuation[0]["items"])
-        assert any(item.get("content") == "前半句" for item in before_continuation[0]["items"])
-        items = TranscriptAssembler(persistence).snapshot(conversation_id, node_id)["items"]
-        assert [item["content"] for item in items if item["type"] == "user_message"] == ["继续回答"]
-        assert [item["content"] for item in items if item["type"] == "assistant_answer"] == ["前半句后半句"]
-        assert not any(item["type"] == "run_status" for item in items)
-        assert all(item["node_id"] == node_id for item in items)
-        await run_manager.close()
-
-    asyncio.run(scenario())

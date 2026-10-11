@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import partial
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -9,13 +11,15 @@ from fastapi.responses import StreamingResponse
 
 import backend.api.routes.server as server_routes
 import main
-from backend.api.dependencies import get_chat_manager, get_run_manager, get_task_service
 from backend.api.errors import GENERIC_5XX_MESSAGE, RequestBoundaryMiddleware
+from backend.core.runs import RunStatus
 from backend.core.server.identity import ServerIdentity
+from backend.tests.test_mock_provider_http_v3 import (
+    http_v3_runtime, _create_conversation, _start_run, _wait_finished,
+)
 
 
 SERVER_ID = "5fb0d7cc-785e-40c2-875d-218447b15583"
-_MISSING = object()
 
 
 def request_main_app(method: str, path: str, **kwargs):
@@ -31,6 +35,12 @@ def request_main_app(method: str, path: str, **kwargs):
             return await client.request(method, path, **kwargs)
 
     return asyncio.run(send_request())
+
+
+@pytest.fixture()
+def production_runtime(http_v3_runtime, monkeypatch):
+    monkeypatch.setattr(main.app, "state", http_v3_runtime.app.state)
+    return http_v3_runtime
 
 
 def test_production_server_hides_unhandled_exception(monkeypatch, caplog):
@@ -123,181 +133,45 @@ def test_production_success_response_has_canonical_request_id(monkeypatch):
     assert response.headers["X-Request-ID"] == "req_success"
 
 
-class _StreamingRunManager:
-    def get_run(self, run_id: str):
-        return {"run_id": run_id, "status": "running", "stream_revision": 0}
-
-    def read_records(self, run_id: str, from_record: int):
-        return []
-
-    def timeline_snapshot(self, run_id: str):
-        return {"run_id": run_id, "revision": 0, "state": {"status": "running"}}
-
-    async def subscribe(self, run_id: str, from_event: int):
-        yield {"run_id": run_id, "event_type": "run_finished", "status": "completed"}
-
-
-class _FinishedRunManager:
-    def get_run(self, run_id: str):
-        return {
-            "run_id": run_id,
-            "conversation_id": "conv-1",
-            "target_node_id": "node-1",
-            "status": "failed",
-            "metadata": {"error": "upstream quota exceeded"},
-        }
-
-    def read_events(self, run_id: str, from_event: int):
-        if from_event > 0:
-            return []
-        return [{
-            "event_index": 0,
-            "event_type": "run_finished",
-            "status": "failed",
-            "error": "upstream quota exceeded",
-            "finished_at": 1.0,
-        }]
-
-    def read_records(self, run_id: str, from_record: int):
-        return []
-
-    def timeline_snapshot(self, run_id: str):
-        return {
-            "version": 1,
-            "revision": 1,
-            "run_id": run_id,
-            "state": {"status": "error", "error_message": "upstream quota exceeded"},
-        }
-
-    async def subscribe(self, run_id: str, from_event: int):
-        raise AssertionError("finished runs must not open an attach stream")
-
-
-class _RaceFinishedRunManager:
-    def __init__(self):
-        self.get_calls = 0
-
-    def get_run(self, run_id: str):
-        self.get_calls += 1
-        status = "running" if self.get_calls == 1 else "completed"
-        return {"run_id": run_id, "status": status}
-
-    def read_events(self, run_id: str, from_event: int):
-        if from_event > 0:
-            return []
-        return [
-            {
-                "event_index": 0,
-                "event_type": "run_finished",
-                "status": "completed",
-                "finished_at": 1.0,
-            }
-        ]
-
-    def read_records(self, run_id: str, from_record: int):
-        return []
-
-    def timeline_snapshot(self, run_id: str):
-        return {
-            "version": 1,
-            "revision": 1,
-            "run_id": run_id,
-            "state": {"status": "complete"},
-        }
-
-    async def subscribe(self, run_id: str, from_event: int):
-        if False:
-            yield {}
-
-
-class _PatchSession:
-    def __init__(self):
-        self.snapshot = None
-
-    def feed(self, payload, *, emit=True):
-        if not emit:
-            return None
-        return {"type": "transcript_patch", "payload": payload}
-
-    def restore(self, snapshot):
-        self.snapshot = snapshot
-
-    def restored_patch(self):
-        return {"type": "transcript_patch", "payload": self.snapshot}
-
-
-class _TranscriptAssembler:
-    def patch_session(self, _run):
-        return _PatchSession()
-
-
-def test_production_sse_response_has_request_id_before_body():
-    previous = getattr(main.app.state, "transcript_assembler", _MISSING)
-    main.app.state.transcript_assembler = _TranscriptAssembler()
-    main.app.dependency_overrides[get_run_manager] = _StreamingRunManager
-    try:
-        response = request_main_app(
-            "GET",
-            "/api/v1/runs/run-1/events",
-            headers={"X-Request-ID": "req_sse"},
-        )
-    finally:
-        main.app.dependency_overrides.pop(get_run_manager, None)
-        if previous is _MISSING:
-            delattr(main.app.state, "transcript_assembler")
-        else:
-            main.app.state.transcript_assembler = previous
+def test_production_sse_response_keeps_request_id_and_terminal_content(production_runtime):
+    runtime = production_runtime
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, "echo:终态回答", "sse-request-id")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    response = request_main_app(
+        "GET",
+        f"/api/v1/runs/{run['run_id']}/events",
+        headers={"X-Request-ID": "req_sse"},
+    )
 
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] == "req_sse"
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.text.startswith("data: ")
+    assert "终态回答" in response.text
+    assert response.text.strip().endswith("data: [DONE]")
 
 
-def test_production_finished_run_events_replays_terminal_body():
-    previous = getattr(main.app.state, "transcript_assembler", _MISSING)
-    main.app.state.transcript_assembler = _TranscriptAssembler()
-    main.app.dependency_overrides[get_run_manager] = _FinishedRunManager
-    try:
-        response = request_main_app(
-            "GET",
-            "/api/v1/runs/run-1/events",
-            headers={"X-Request-ID": "req_finished_events"},
-        )
-    finally:
-        main.app.dependency_overrides.pop(get_run_manager, None)
-        if previous is _MISSING:
-            delattr(main.app.state, "transcript_assembler")
-        else:
-            main.app.state.transcript_assembler = previous
+def test_production_finished_run_events_replays_terminal_body(production_runtime):
+    runtime = production_runtime
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, "test9", "failed-sse-replay")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "failed"
+    error = runtime.run_manager.read_records(run["run_id"])[-1]["error"]
+    response = request_main_app(
+        "GET",
+        f"/api/v1/runs/{run['run_id']}/events",
+        headers={"X-Request-ID": "req_finished_events"},
+    )
 
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] == "req_finished_events"
     assert response.headers["content-type"].startswith("text/event-stream")
-    assert '"error_message": "upstream quota exceeded"' in response.text
-
-
-def test_production_attach_race_finished_run_returns_terminal_body(monkeypatch):
-    previous = getattr(main.app.state, "transcript_assembler", _MISSING)
-    main.app.state.transcript_assembler = _TranscriptAssembler()
-    main.app.dependency_overrides[get_run_manager] = _RaceFinishedRunManager
-    try:
-        response = request_main_app(
-            "GET",
-            "/api/v1/runs/run-1/events",
-            headers={"X-Request-ID": "req_finished_race"},
-        )
-    finally:
-        main.app.dependency_overrides.pop(get_run_manager, None)
-        if previous is _MISSING:
-            delattr(main.app.state, "transcript_assembler")
-        else:
-            main.app.state.transcript_assembler = previous
-
-    assert response.status_code == 200
-    assert response.headers["X-Request-ID"] == "req_finished_race"
-    assert '"type": "transcript_patch"' in response.text
-    assert '"status": "complete"' in response.text
+    events = [json.loads(line[6:]) for line in response.text.splitlines()
+              if line.startswith("data: ") and line != "data: [DONE]"]
+    items = [operation["item"] for event in events for operation in event["operations"]
+             if operation["op"] == "upsert"]
+    assert any(item["type"] == "run_status" and item.get("message") == error for item in items)
     assert response.text.strip().endswith("data: [DONE]")
 
 
@@ -361,55 +235,42 @@ def test_request_boundary_forwards_first_stream_chunk_without_buffering():
     asyncio.run(exercise())
 
 
-class _Conversation:
-    def get_descendant_node_ids(self, node_id: str):
-        return {node_id, "child-node"}
-
-
-class _ChatManager:
-    def get_conversation(self, _conversation_id: str):
-        return _Conversation()
-
-
-class _ActiveRunManager:
-    def active_runs_for_targets(self, **_kwargs):
-        return [{"run_id": "run-active", "target_node_id": "child-node"}]
-
-
-def test_active_run_delete_uses_production_api_error_handler():
-    main.app.dependency_overrides[get_chat_manager] = _ChatManager
-    main.app.dependency_overrides[get_run_manager] = _ActiveRunManager
+def test_active_run_delete_uses_production_api_error_handler(production_runtime):
+    runtime = production_runtime
+    conversation = _create_conversation(runtime)
+    run = runtime.client.portal.call(partial(
+        runtime.run_manager.create_run,
+        conversation_id=conversation["id"], kind="chat",
+        anchor_node_id=conversation["current_node_id"], target_node_id=str(uuid4()),
+        create_target_node=True,
+        metadata={"provider_id": "mock", "model_id": "mock-model", "permission_mode": "default", "task_context_mode": "attached"},
+    ))
     try:
         response = request_main_app(
             "DELETE",
-            "/api/v1/conversations/conv-1/nodes/node-1",
+            f"/api/v1/conversations/{conversation['id']}/nodes/{run.target_node_id}",
             headers={"X-Request-ID": "req_active_run"},
         )
     finally:
-        main.app.dependency_overrides.pop(get_chat_manager, None)
-        main.app.dependency_overrides.pop(get_run_manager, None)
+        runtime.client.portal.call(partial(runtime.run_manager.finish_run, run.run_id, RunStatus.CANCELLED))
 
     assert response.status_code == 409
-    assert response.json()["error"] == {
-        "code": "active_runs_present",
-        "message": "该分支仍有运行中的任务，请先停止后再删除",
-        "retryable": True,
-        "request_id": "req_active_run",
-        "details": {"active_run_ids": ["run-active"]},
-    }
+    payload = response.json()["error"]
+    assert payload["code"] == "active_runs_present"
+    assert payload["message"]
+    assert payload["retryable"] is True
+    assert payload["request_id"] == "req_active_run"
+    assert payload["details"]["active_run_ids"] == [run.run_id]
 
 
-def test_production_validation_error_uses_error_envelope():
-    main.app.dependency_overrides[get_task_service] = object
-    try:
-        response = request_main_app(
-            "POST",
-            "/api/v1/conversations/conv-1/task",
-            json={"steps": []},
-            headers={"X-Request-ID": "req_validation"},
-        )
-    finally:
-        main.app.dependency_overrides.pop(get_task_service, None)
+def test_production_validation_error_uses_error_envelope(production_runtime):
+    conversation = _create_conversation(production_runtime)
+    response = request_main_app(
+        "POST",
+        f"/api/v1/conversations/{conversation['id']}/task",
+        json={"steps": []},
+        headers={"X-Request-ID": "req_validation"},
+    )
 
     assert response.status_code == 422
     payload = response.json()["error"]

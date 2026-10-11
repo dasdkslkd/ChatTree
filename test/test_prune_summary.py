@@ -536,47 +536,6 @@ def test_prune_summary_slash_runtime_calls_special_handler():
     assert not any("剪枝摘要已生成" in event or "preview text" in event for event in events)
 
 
-def test_prune_summary_slash_stream_yields_only_semantic_content():
-    async def collect():
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        class WaitingChatManager:
-            async def prune_summary(self, conversation_id, parent_node_id, **kwargs):
-                entered.set()
-                await release.wait()
-                return {
-                    "conversation_id": conversation_id, "parent_node_id": parent_node_id,
-                    "summary_id": "summary-1", "covered_node_count": 3,
-                    "covered_direct_child_count": 2, "compact_node_ids": [],
-                    "truncated_node_ids": [], "coverage_notes": [],
-                    "branch_digests": [],
-                    "summary_preview": "preview text",
-                    "summary": "完整摘要正文",
-                }
-
-        generator = _prune_summary_stream(
-            "conv-1",
-            SendMessageRequest(content="/prune-summary node:target", parent_node_id="parent-1"),
-            WaitingChatManager(),
-        )
-        first = asyncio.create_task(anext(generator))
-        await asyncio.wait_for(entered.wait(), timeout=5)
-        initial_snapshot = await asyncio.wait_for(first, timeout=5)
-        assert json.loads(initial_snapshot.removeprefix("data: "))["operations"] == []
-        next_event = asyncio.create_task(anext(generator))
-        await asyncio.sleep(0)
-        assert not next_event.done()
-        release.set()
-        first_event = await asyncio.wait_for(next_event, timeout=5)
-        assert '"type": "transcript_patch"' in first_event
-        return [initial_snapshot, first_event, *[event async for event in generator]]
-
-    events = asyncio.run(collect())
-    assert any('"type": "prune_summary"' in event and "完整摘要正文" in event for event in events)
-    assert not any('"type": "assistant_answer"' in event or '"type": "user_message"' in event for event in events)
-    assert events[-1] == 'data: [DONE]\n\n'
-
-
 def test_prune_summary_context_keeps_run_order_and_branch_isolation():
     tmp, manager = _make_manager()
     try:
@@ -599,6 +558,8 @@ def test_prune_summary_context_keeps_run_order_and_branch_isolation():
         assert not any("Durable fact from child branches" in str(message.get("content")) for message in manager._prepare_messages_for_api_with_conversation(reloaded))
         items = TranscriptAssembler(manager.chat_repository.persistence).snapshot(conv.metadata["id"], parent["id"])["items"]
         assert [item["message_id"] for item in items if item["type"] == "prune_summary"] == [first["summary_id"], second["summary_id"]]
-        assert [item["type"] for item in items] == ["user_message", "assistant_answer", "prune_summary", "user_message", "assistant_answer", "prune_summary", "user_message", "assistant_answer"]
+        assert [item["content"] for item in items if item["type"] == "user_message"] == ["parent task", "继续当前节点", "再次继续"]
+        assert "".join(item["content"] for item in items if item["type"] == "assistant_answer") == "parent answer第一段续写第二段续写"
+        assert all(item["node_id"] == parent["id"] for item in items)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

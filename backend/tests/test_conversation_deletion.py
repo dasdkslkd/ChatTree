@@ -24,6 +24,7 @@ from backend.core.runs import ProducerRegistry, RunJournal, RunManager, RunStatu
 from backend.core.runs.idempotency import RunReferenceNotFoundError
 from backend.core.server.admission import MutationAdmission
 from backend.core.transcript import TranscriptAssembler
+from backend.tests.test_mock_provider_http_v3 import http_v3_runtime
 
 
 CONTEXT = {
@@ -131,6 +132,25 @@ def test_delete_does_not_load_or_delete_history(tmp_path, monkeypatch, record_co
         chat.create_node(conversation_id, node_id)
     with pytest.raises(KeyError):
         TranscriptAssembler(persistence).snapshot(conversation_id)
+
+
+def test_deleting_last_conversation_keeps_empty_project_visible(http_v3_runtime):
+    runtime = http_v3_runtime
+    project = runtime.home / "retained-project"
+    project.mkdir()
+    response = runtime.client.post(
+        "/api/v1/conversations",
+        json={"title": "Only conversation", "workspace": {"cwd": str(project), "label": "Retained Project"}},
+    )
+    assert response.status_code == 200
+    conversation = response.json()
+    response = runtime.client.delete(f"/api/v1/conversations/{conversation['id']}")
+    assert response.status_code == 200
+    assert runtime.chat_manager.list_conversations() == []
+    projects = runtime.client.get("/api/v1/projects").json()["projects"]
+    assert len(projects) == 1
+    assert projects[0]["path"] == str(project.resolve())
+    assert projects[0]["conversation_count"] == 0
 
 
 def test_deleted_history_is_inaccessible_through_all_public_entries(tmp_path):

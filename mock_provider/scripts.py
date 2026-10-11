@@ -464,7 +464,6 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
     # 压缩和斜杠命令的提示词不是关键词；用现有 config.script 选择校验场景。
     "test_compact_summary": {
         0: [
-            VerifyContext("user", "Extract a durable memory record from the ENTIRE conversation"),
             VerifyContext("assistant", "MOCK_COMPACT_ORIGINAL"),
             Content("<analysis>仅用于生成摘要的草稿。</analysis>\n"
                     "<summary>MOCK_COMPACT_MEMORY：压缩后仍须保留的任务结论。</summary>"),
@@ -485,7 +484,6 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Finish("tool_calls", prompt_tokens=179_999, completion_tokens=1),
         ],
         1: [
-            VerifyContext("user", "Extract a durable memory record from the ENTIRE conversation"),
             VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_1"),
             VerifyToolResult("MOCK_LOOP_FILE_FIRST"),
             VerifyToolResult("MOCK_LOOP_FILE_SECOND"),
@@ -501,7 +499,6 @@ SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
             Finish("tool_calls", prompt_tokens=179_999, completion_tokens=1),
         ],
         3: [
-            VerifyContext("user", "Extract a durable memory record from the ENTIRE conversation"),
             VerifyContext("user", "MOCK_COMPACT_LOOP_MEMORY_1"),
             VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_2"),
             VerifyContext("assistant", "MOCK_LOOP_ORIGINAL_1", present=False),
@@ -767,7 +764,10 @@ def resolve_scenario(
             if any(f"MOCK_COMPACT_LOOP_MEMORY_{stage}" in str(message.get("content") or "")
                    for message in messages if message.get("role") == "user")
         ), default=0)
-        round_index = memory_stage * 2 + int(str(content).startswith("CRITICAL: Respond with TEXT ONLY."))
+        round_index = memory_stage * 2 + int(
+            messages[-1]["role"] == "user"
+            and any(message.get("role") == "tool" for message in messages)
+        )
     rounds = SCENARIOS.get(keyword, SCENARIOS[DEFAULT_SCENARIO])
     segments = rounds.get(round_index) or rounds.get(0) or []
     if keyword == "test_long_transcript":

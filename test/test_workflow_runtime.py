@@ -346,18 +346,20 @@ def test_workflow_js_runner_processes_parallel_host_calls_concurrently():
     class Bridge:
         def __init__(self):
             self.calls = []
+            self.all_started = asyncio.Event()
 
         async def handle_call(self, method, params):
-            self.calls.append((method, params, time.perf_counter()))
+            self.calls.append((method, params))
             if method == "agent":
-                await asyncio.sleep(0.35)
+                if len(self.calls) == 2:
+                    self.all_started.set()
+                await self.all_started.wait()
                 return {"name": params["name"]}
             raise RuntimeError(method)
 
     async def run():
         bridge = Bridge()
-        started = time.perf_counter()
-        result = await WorkflowJsRunner().run(
+        result = await asyncio.wait_for(WorkflowJsRunner().run(
             script="""
 export default async function workflow(ctx) {
   const result = await ctx.parallel([
@@ -370,12 +372,9 @@ export default async function workflow(ctx) {
             args={},
             budget={"max_host_calls": 10, "max_seconds": 5},
             bridge=bridge,
-        )
-        elapsed = time.perf_counter() - started
-        call_offsets = [call[2] - started for call in bridge.calls]
+        ), timeout=5)
         assert result == "a,b"
-        assert elapsed < 0.6
-        assert max(call_offsets) - min(call_offsets) < 0.2
+        assert [params["name"] for method, params in bridge.calls] == ["a", "b"]
 
     asyncio.run(run())
 
