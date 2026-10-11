@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import locale
 import os
+import re
+import stat
 import threading
 import time
 from contextlib import ExitStack
@@ -131,13 +133,28 @@ def _decode_output_bytes(value: bytes) -> str:
 
 
 def _detect_output_encoding(value: bytes) -> Optional[str]:
-    try:
-        import chardet  # type: ignore[import-not-found]
-    except ImportError:
-        return None
+    import chardet
     result = chardet.detect(value) or {}
     encoding = result.get("encoding")
     return str(encoding) if encoding else None
+
+
+def _decode_search_text(value: bytes) -> tuple[str, str]:
+    try:
+        text = value.decode("utf-8-sig")
+        if "\x00" not in text:
+            return "utf-8", text
+    except UnicodeDecodeError:
+        pass
+    # 单字节兼容编码的 ASCII 前缀不提供编码依据；含零字节时保留原始字节对齐。
+    sample = value if b"\x00" in value else value.lstrip(bytes(range(128)))
+    encoding = _detect_output_encoding(sample)
+    if encoding is None:
+        raise UnicodeError("Text encoding could not be identified")
+    text = value.decode(encoding)
+    if "\x00" in text:
+        raise UnicodeError("Binary content is not searchable text")
+    return encoding, text
 
 
 def _shell_env() -> Dict[str, str]:
@@ -267,7 +284,20 @@ class _CodeTool(BaseTool):
 
 
 def _normalize_glob_patterns(patterns: List[str]) -> List[str]:
-    return [_normalize_glob_pattern(pattern) for pattern in patterns if str(pattern).strip()]
+    expanded: List[str] = []
+    for pattern in patterns:
+        if not str(pattern).strip():
+            continue
+        normalized = _normalize_glob_pattern(pattern)
+        alternatives = re.search(r"\{([^{}]+)\}", normalized)
+        if alternatives is not None and "," in alternatives[1]:
+            expanded.extend(_normalize_glob_patterns([
+                normalized[:alternatives.start()] + item + normalized[alternatives.end():]
+                for item in alternatives[1].split(",")
+            ]))
+        else:
+            expanded.append(normalized)
+    return expanded
 
 
 def _normalize_glob_pattern(pattern: str) -> str:
@@ -285,17 +315,22 @@ def _glob_has_path_separator(pattern: str) -> bool:
     return "/" in _normalize_glob_pattern(pattern)
 
 
-def _glob_for_search_root(workspace: Optional[CodeWorkspace], root: Path, pattern: str) -> str:
+def _glob_for_search_root(
+    workspace: Optional[CodeWorkspace], root: Path, pattern: str, *, recursive_basename: bool = False,
+) -> str:
     normalized = _normalize_glob_pattern(pattern)
-    if workspace is None or root.is_file() or _is_match_all_glob(normalized):
-        return normalized
-    root_relative = workspace.relative(root).replace("\\", "/")
-    if root_relative and root_relative != ".":
-        prefix = root_relative.rstrip("/") + "/"
-        if normalized == root_relative:
-            return "*"
-        if normalized.startswith(prefix):
-            return normalized[len(prefix):] or "*"
+    if workspace is not None and not root.is_file() and not _is_match_all_glob(normalized):
+        root_relative = workspace.relative(root).replace("\\", "/")
+        if root_relative and root_relative != ".":
+            prefix = root_relative.rstrip("/") + "/"
+            if normalized == root_relative:
+                normalized = "*"
+            elif normalized.startswith(prefix):
+                normalized = normalized[len(prefix):] or "*"
+                if recursive_basename and "/" not in normalized:
+                    return "/" + normalized
+    if recursive_basename and "/" not in normalized:
+        normalized = "**/" + normalized
     return normalized
 
 
@@ -363,8 +398,13 @@ def _matches_glob(
     root: Optional[Path] = None,
     recursive_basename: bool = False,
 ) -> bool:
+    expanded = _normalize_glob_patterns([pattern])
+    if expanded != [_normalize_glob_pattern(pattern)]:
+        return any(_matches_glob(
+            path, item, workspace=workspace, root=root, recursive_basename=recursive_basename,
+        ) for item in expanded)
     normalized = (
-        _glob_for_search_root(workspace, root, pattern)
+        _glob_for_search_root(workspace, root, pattern, recursive_basename=recursive_basename)
         if workspace is not None and root is not None
         else _normalize_glob_pattern(pattern)
     )
@@ -451,11 +491,18 @@ def _should_skip_python_path(
 
 
 def _is_hidden_under(path: Path, root: Path) -> bool:
+    if path == root and path.is_file():
+        root = root.parent
     try:
         relative = path.relative_to(root)
     except ValueError:
         relative = Path(path.name)
-    return any(part.startswith(".") for part in relative.parts if part not in {"", "."})
+    if any(part.startswith(".") for part in relative.parts if part not in {"", "."}):
+        return True
+    return os.name == "nt" and any(
+        candidate.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN
+        for candidate in (path, *path.parents)[:len(relative.parts)]
+    )
 
 
 class _GitIgnoreMatcher:

@@ -3,6 +3,7 @@ import asyncio
 import json
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -108,6 +109,9 @@ from backend.core.persistence.database import SQLitePersistence
 from backend.core.persistence.plan_repository import SQLitePlanRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.tasks import ActiveTaskService, TaskContextMode, TaskOutcome, TaskTurnContext
+from backend.core.tools.agent_tools import AgentTool
+from backend.core.tools.code import CodeToolConfig
+from backend.core.tools.code.run_command import WaitCommandTool
 from backend.core.workflows.workflow_manager import WorkflowManager
 from backend.core.slash.dispatcher import SlashCommandDispatcher
 from backend.core.slash.registry import SlashCommandRegistry
@@ -263,29 +267,36 @@ class PromptCatalogTests(unittest.TestCase):
         self.assertIn("ChatTree", text)
         self.assertNotIn("Claude Code", text)
         self.assertNotIn("Codex", text)
-        self.assertGreaterEqual(len(text), 3000)
 
-    def test_core_prompt_defines_command_tool_boundaries(self):
+    def test_core_prompt_defers_tool_details_to_tool_descriptions(self):
         text = load_prompt_template("core")
-        self.assertIn("shell", text)
-        self.assertIn("Use `shell` for command execution that should start foreground", text)
-        self.assertIn("auto-background", text)
-        self.assertIn("active shell declared by the command tool description", text)
+        for name in ["glob", "grep", "read", "edit", "shell"]:
+            self.assertIn(f"`{name}`", text)
+        self.assertIn("Follow each tool's description and parameter schema", text)
         self.assertNotIn("start_background_command", text)
-        self.assertIn("wait_command", text)
         self.assertNotIn("run_command", text)
-        self.assertIn("its timeout applies only to that wait call", text)
-        self.assertIn("`wait_agent`", text)
         self.assertIn("Plan the complete tool wave before emitting it", text)
         self.assertIn("use one batched `read` without a preceding `glob`", text)
         self.assertIn("run one consolidated validation", text)
         self.assertNotIn("file versions", text)
         self.assertNotIn("expected_version", text)
+        wait_description = WaitCommandTool(CodeToolConfig(workspace_roots=[Path.cwd()], protected_paths=[])).description
+        self.assertIn("Do not short-poll", wait_description)
+        self.assertIn("without stopping the command", wait_description)
 
-    def test_core_prompt_distinguishes_fresh_subagents_from_forks(self):
-        text = load_prompt_template("core")
-        self.assertIn("Fresh subagents start without the current conversation context", text)
-        self.assertIn("A fork inherits the current conversation context", text)
+    def test_agent_schema_owns_context_modes_and_workflow_script_contract(self):
+        tool = AgentTool(agent_runtime=SimpleNamespace(default_wait_timeout_seconds=900))
+        properties = tool.parameters_schema()["properties"]
+        self.assertEqual(properties["context_mode"]["enum"], ["fresh", "fork"])
+        self.assertIn("fresh starts from the role prompt and task", properties["context_mode"]["description"])
+        self.assertIn("fork inherits the current conversation context", properties["context_mode"]["description"])
+        script_description = properties["script"]["description"]
+        self.assertIn("export default async function workflow(ctx)", script_description)
+        self.assertIn("ctx.agent(prompt, { agentType })", script_description)
+        self.assertIn("ctx.parallel takes an array of functions", script_description)
+        self.assertIn("ctx.pipeline", script_description)
+        self.assertIn("await ctx.phase(name, async () => {...})", script_description)
+        self.assertIn(".content", script_description)
 
     def test_side_prompt_is_not_registered(self):
         self.assertNotIn("side", PROMPT_SOURCES)
@@ -300,23 +311,12 @@ class PromptCatalogTests(unittest.TestCase):
         with patch.dict(PROMPT_SOURCES, {"core": ("reference/does-not-exist.md",)}, clear=False):
             validate_prompt_catalog(require_source_files=False)
 
-    def test_templates_are_not_short_summaries(self):
-        minimums = {
-            "core": 3000,
-            "fork": 1200,
-            "workflow": 9000,
-            "review": 3000,
-            "init": 8000,
-            "agent:explorer": 600,
-            "agent:planner": 600,
-            "agent:implementer": 600,
-            "agent:reviewer": 600,
-            "agent:verifier": 600,
-            "agent:workflow-worker": 600,
-        }
-        for name, minimum in minimums.items():
-            with self.subTest(name=name):
-                self.assertGreaterEqual(len(load_prompt_template(name)), minimum)
+    def test_core_prompt_uses_runtime_delegation_policy_and_dynamic_role_catalog(self):
+        text = load_prompt_template("core")
+        self.assertIn("Follow the current runtime delegation policy", text)
+        self.assertIn("own the user-facing final answer", text)
+        self.assertNotIn("- `explorer`:", text)
+        self.assertNotIn("You may proactively delegate", text)
 
     def test_no_legacy_side_conversation_prompt_text_remains(self):
         forbidden = ["side conversation"]
@@ -550,7 +550,7 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
         messages = manager._build_prompt_messages(conversation, [])
 
         self.assertIn("# ChatTree Core Prompt", messages[0]["content"])
-        self.assertIn("do not stop at a proposal or defer action", messages[0]["content"])
+        self.assertIn("instead of stopping at a proposal", messages[0]["content"])
         runtime_prompt = _system_text(messages)
         self.assertIn("Runtime mode: main chat", runtime_prompt)
         self.assertNotIn("start_subagent", runtime_prompt)
@@ -2076,17 +2076,16 @@ class AgentRolePromptTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, agents)
                 self.assertIn("ChatTree", agents[name].system_prompt)
-                self.assertGreaterEqual(len(agents[name].system_prompt), 600)
                 self.assertEqual(agents[name].source, CapabilitySource.SYSTEM)
                 self.assertEqual(agents[name].tools, ["*"])
                 self.assertEqual(agents[name].max_turns, 500)
                 self.assertEqual(agents[name].timeout_seconds, 86400)
 
-    def test_workflow_worker_returns_data_not_user_facing_message(self):
+    def test_workflow_worker_defines_raw_output_contract(self):
         agents = self._load_template_agents()
         prompt = agents["workflow-worker"].system_prompt.lower()
-        self.assertIn("return value", prompt)
-        self.assertIn("workflow", prompt)
+        self.assertIn("compact raw data", prompt)
+        self.assertIn("only raw json", prompt)
         self.assertEqual(agents["workflow-worker"].metadata["runtime"], "workflow")
 
     def test_packaged_agent_prompts_only_name_current_code_tools(self):
@@ -2108,6 +2107,7 @@ class AgentRolePromptTests(unittest.TestCase):
 
 class DummyChatManager:
     tool_manager = None
+    chat_repository = None
 
     def canonical_messages_by_node(self, conversation_id, node_ids):
         return {
@@ -2191,6 +2191,11 @@ class RuntimePolicyTests(unittest.TestCase):
         )
 
         self.assertEqual(system_text.count("# ChatTree Workflow Worker Agent Prompt"), 1)
+        self.assertEqual(system_text.count("returned verbatim"), 1)
+        self.assertIn("Return only the result required by your role and delegated task", system_text)
+        self.assertNotIn("Parent-Agent Rules", system_text)
+        self.assertNotIn("Open with one short line", system_text)
+        self.assertNotIn("## Output Contract", system_text)
 
     def test_subagent_build_messages_include_subagent_runtime_context(self):
         registry = CapabilityRegistry()

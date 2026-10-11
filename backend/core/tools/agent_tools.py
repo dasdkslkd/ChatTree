@@ -114,7 +114,17 @@ class AgentTool(AgentRuntimeTool):
                 **ListAgentsTool(agent_runtime=self._agent_runtime).parameters_schema()["properties"],
                 **SendMessageTool(agent_runtime=self._agent_runtime).parameters_schema()["properties"],
                 **SendInputTool(agent_runtime=self._agent_runtime).parameters_schema()["properties"],
-                "script": {"type": "string", "description": "Required for workflow: JavaScript workflow source."},
+                "script": {
+                    "type": "string",
+                    "description": (
+                        "Required for workflow: JavaScript source with exactly the entrypoint "
+                        "`export default async function workflow(ctx) { ... }`. "
+                        "Use only ctx.agent, ctx.parallel, ctx.pipeline, ctx.phase, ctx.log, ctx.args, and ctx.budget. "
+                        "Call ctx.agent(prompt, { agentType }) and read worker output from .content. "
+                        "ctx.parallel takes an array of functions; await ctx.phase(name, async () => {...}). "
+                        "Return the workflow result from the exported function; do not call workflow() or wf() at top level."
+                    ),
+                },
                 "args": {"type": "object", "description": "Optional input arguments for workflow."},
             },
             "required": ["action"],

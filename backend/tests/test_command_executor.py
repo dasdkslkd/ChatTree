@@ -69,6 +69,8 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
                 schema = next(tool["function"] for tool in manager.get_openai_tools() if tool["function"]["name"] == "shell")
                 self.assertNotIn(executor.shell_profile.executable, schema["description"])
                 self.assertIn("after 3s", schema["description"])
+                self.assertEqual(schema["parameters"]["properties"]["background"]["type"], "boolean")
+                self.assertNotIn("background", schema["parameters"]["required"])
                 self.assertIs(manager.get_tool("shell").shell_profile, executor.shell_profile)
                 workspace = {"cwd": tmpdir}
                 scoped_tool = manager._tool_for_execution("shell", workspace)
@@ -148,6 +150,56 @@ class CommandExecutorTests(unittest.IsolatedAsyncioTestCase):
 
             await command_executor.wait(command_run_id, timeout=5)
             self.assertEqual(run_manager.get_run(command_run_id)["status"], RunStatus.COMPLETED.value)
+
+    async def test_shell_explicit_background_returns_without_waiting_and_can_run_other_commands(self):
+        for run_kind in ("chat", "subagent"):
+            with self.subTest(run_kind=run_kind), tempfile.TemporaryDirectory() as tmpdir:
+                run_manager = RunManager(journal=RunJournal(tmpdir))
+                executor = CommandExecutor(run_manager)
+                parent = await run_manager.create_run(
+                    conversation_id="conv_1",
+                    kind=RunKind.CHAT,
+                    metadata=CHAT_METADATA,
+                )
+                config = CodeToolConfig.from_dict({"workspace_roots": [tmpdir]})
+                tool = RunCommandTool(config, shell_profile=executor.shell_profile)
+                context = {
+                    "conversation_id": "conv_1",
+                    "run_id": parent.run_id,
+                    "run_kind": run_kind,
+                    "command_executor": executor,
+                }
+                try:
+                    with patch.object(executor, "wait", side_effect=AssertionError("background command waited")):
+                        started = json.loads(await tool.execute(
+                            command=f"{sys.executable} -c \"from pathlib import Path; import time; p=Path('release'); exec('while not p.exists(): time.sleep(0.01)'); print('background-done')\"",
+                            background=True,
+                            _runtime_context=context,
+                        ))
+                    command_run_id = started["command_run_id"]
+                    self.assertEqual(started, {"command_run_id": command_run_id})
+                    child = run_manager.get_run(command_run_id)
+                    self.assertEqual(child["created_by_run_id"], parent.run_id)
+                    self.assertIsNone(child["cancellation_parent_run_id"])
+                    self.assertTrue(child["metadata"]["shell_auto_backgrounded"])
+
+                    foreground = json.loads(await tool.execute(command="echo foreground-done", _runtime_context=context))
+                    self.assertEqual(foreground["stdout"].strip(), "foreground-done")
+                    self.assertEqual(run_manager.get_run(command_run_id)["status"], RunStatus.RUNNING.value)
+                    stopped = await stop_run_tree(parent.run_id, run_manager=run_manager, command_executor=executor)
+                    self.assertNotIn(command_run_id, stopped)
+
+                    Path(tmpdir, "release").touch()
+                    completed = json.loads(await WaitCommandTool(config).execute(
+                        command_run_id=command_run_id,
+                        timeout_seconds=5,
+                        _runtime_context=context,
+                    ))
+                    self.assertEqual(completed["status"], RunStatus.COMPLETED.value)
+                    self.assertEqual(completed["stdout"].strip(), "background-done")
+                    self.assertIsNotNone(run_manager.get_run(command_run_id)["metadata"].get("result_observed_at"))
+                finally:
+                    await executor.close()
 
     async def test_wait_command_timeout_does_not_stop_command_and_terminal_wait_consumes_result(self):
         with tempfile.TemporaryDirectory() as tmpdir:

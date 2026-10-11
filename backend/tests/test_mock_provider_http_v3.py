@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 import time
@@ -57,6 +58,186 @@ from backend.core.workflows import WorkflowManager
 
 
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
+
+
+def test_mock_provider_shell_explicit_background_allows_other_tools_before_completion(http_v3_runtime, monkeypatch):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall, VerifyToolResult
+
+    runtime = http_v3_runtime
+    runtime.tool_manager._command_tools_config["shell_initial_wait_seconds"] = 900
+    (runtime.home / "marker.txt").write_text("marker", encoding="utf-8")
+    command = (
+        f'{"& " if os.name == "nt" else ""}"{sys.executable}" -c '
+        '"from pathlib import Path; import time; p=Path(\'release\'); '
+        'exec(\'while not p.exists(): time.sleep(0.01)\'); print(\'background-done\')"'
+    )
+    scenario = "test_shell_explicit_background_mock"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("shell", json.dumps({"command": command, "background": True})), Finish("tool_calls")],
+        1: [VerifyToolResult("command_run_id"), ToolCall("glob", '{"pattern":"marker.txt"}'), Finish("tool_calls")],
+        2: [VerifyToolResult("marker.txt"), ToolCall("edit", '{"operation":"create","path":"release","content":"go"}'), Finish("tool_calls")],
+        3: [ToolCall("wait_command", '{"command_run_id":"{command_run_id}","timeout_seconds":5}'), Finish("tool_calls")],
+        4: [VerifyToolResult("background-done"), Content("直接后台启动验收完成。"), Finish("stop")],
+    })
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, scenario, scenario, permission_mode="full_allow")
+    assert _wait_finished(runtime, run["run_id"], timeout=12)["status"] == "completed"
+    records = _records(runtime, run["run_id"])
+    calls = [call for record in records if record["record_type"] == "message_committed" for call in record.get("tool_calls", [])]
+    assert [record["name"] for record in calls] == ["shell", "glob", "edit", "wait_command"]
+    assert [record["ref"] for record in records if record["record_type"] == "tool_execution_started"] == [call["ref"] for call in calls]
+    results = [json.loads(record["output"]) for record in records if record["record_type"] == "tool_result_committed"]
+    command_run_id = results[0]["command_run_id"]
+    assert results[0] == {"command_run_id": command_run_id}
+    assert results[1]["files"] == ["marker.txt"]
+    assert results[-1]["stdout"].strip() == "background-done"
+    child = _wait_finished(runtime, command_run_id)
+    assert child["created_by_run_id"] == run["run_id"]
+    assert child["cancellation_parent_run_id"] is None
+    assert child["metadata"]["shell_auto_backgrounded"] is True
+    assert child["metadata"]["result_observed_at"] is not None
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 5
+    schema = next(tool["function"] for tool in requests[0]["tools"] if tool["function"]["name"] == "shell")
+    background = schema["parameters"]["properties"]["background"]
+    assert background["type"] == "boolean"
+    assert "background" not in schema["parameters"]["required"]
+    assert "perform other tasks while waiting" in background["description"]
+    assert runtime.mock_state.errors == 0
+
+
+def test_mock_provider_glob_scans_only_requested_prefix_and_preserves_visibility_flags(http_v3_runtime, monkeypatch):
+    from backend.core.tools.code import ripgrep
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall, VerifyToolResult
+
+    runtime = http_v3_runtime
+    target = runtime.home / "artist-sync"
+    target.mkdir()
+    (target / "config.pixiv-following.json").write_text("{}", encoding="utf-8")
+    (target / "download.py").write_text("needle", encoding="utf-8")
+    (target / ".hidden.json").write_text("{}", encoding="utf-8")
+    (target / "ignored.json").write_text("{}", encoding="utf-8")
+    (runtime.home / ".gitignore").write_text("artist-sync/ignored.json\n", encoding="utf-8")
+    unrelated = runtime.home / "unrelated"
+    unrelated.mkdir()
+    for index in range(50):
+        (unrelated / f"config.noise-{index}.json").write_text("{}", encoding="utf-8")
+    original_popen = ripgrep.subprocess.Popen
+    scans = []
+
+    def popen(argv, **kwargs):
+        if "--files" in argv or "--files-with-matches" in argv:
+            scans.append((argv, kwargs["cwd"]))
+        return original_popen(argv, **kwargs)
+
+    monkeypatch.setattr(ripgrep.subprocess, "Popen", popen)
+    arguments = {"patterns": ["artist-sync/*.json", "artist-sync/*.py"], "sort": "path"}
+    scenario = "test_glob_scan_prefix_mock"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("glob", json.dumps(arguments)), Finish("tool_calls")],
+        1: [VerifyToolResult("config.pixiv-following.json"), ToolCall("glob", json.dumps({**arguments, "include_hidden": True, "respect_gitignore": False})), Finish("tool_calls")],
+        2: [VerifyToolResult("ignored.json"), ToolCall("grep", '{"pattern":"needle","glob":"artist-sync/*.py","output":"files"}'), Finish("tool_calls")],
+        3: [Content("限定范围查找验收完成。"), Finish("stop")],
+    })
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, scenario, scenario)
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    results = [json.loads(record["output"]) for record in _records(runtime, run["run_id"]) if record["record_type"] == "tool_result_committed"]
+    assert results[0]["files"] == ["artist-sync/config.pixiv-following.json", "artist-sync/download.py"]
+    assert results[0]["scanned_entries"] == 3
+    assert results[1]["files"] == ["artist-sync/.hidden.json", "artist-sync/config.pixiv-following.json", "artist-sync/download.py", "artist-sync/ignored.json"]
+    assert results[1]["scanned_entries"] == 4
+    assert results[2]["files"] == ["artist-sync/download.py"]
+    assert len(scans) == 3
+    assert all(argv[-1] == "artist-sync" and cwd == str(runtime.home) for argv, cwd in scans)
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 4
+    for name in ("glob", "grep"):
+        schema = next(tool["function"] for tool in requests[0]["tools"] if tool["function"]["name"] == name)
+        properties = schema["parameters"]["properties"]
+        assert properties["include_hidden"]["description"] == "Disabled by default; excludes hidden files and directories."
+        assert properties["respect_gitignore"]["description"] == "Enabled by default; excludes paths specified by version control ignore files."
+    assert runtime.mock_state.errors == 0
+
+
+@pytest.mark.parametrize("include_hidden,respect_gitignore", [(False, True), (True, True), (False, False), (True, False)])
+@pytest.mark.parametrize("git_repository", [False, True])
+@pytest.mark.parametrize("pattern", ["**/*.txt", "scope/**/*.txt"])
+def test_mock_provider_file_visibility_flag_matrix(http_v3_runtime, monkeypatch, include_hidden, respect_gitignore, git_repository, pattern):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall, VerifyToolResult
+
+    runtime = http_v3_runtime
+    files = {
+        "scope/a.txt": (False, False),
+        "scope/n/a.txt": (False, False),
+        "scope/.h.txt": (True, False),
+        "scope/.d/h.txt": (True, False),
+        "scope/i.txt": (False, True),
+        "scope/drop/x.txt": (False, True),
+        "scope/.d/i.txt": (True, True),
+        "scope/n/x.txt": (False, True),
+    }
+    for name in files:
+        target = runtime.home / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("needle", encoding="utf-8")
+    (runtime.home / ".gitignore").write_text("scope/i.txt\nscope/drop/\nscope/.d/i.txt\n", encoding="utf-8")
+    (runtime.home / "scope/n/.gitignore").write_text("x.txt\n", encoding="utf-8")
+    if git_repository:
+        (runtime.home / ".git").mkdir()
+    expected = sorted(name for name, (hidden, ignored) in files.items() if (include_hidden or not hidden) and (not respect_gitignore or not ignored))
+    flags = {"include_hidden": include_hidden, "respect_gitignore": respect_gitignore}
+    scenario = "test_file_visibility_matrix_mock"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("glob", json.dumps({"pattern": pattern, "sort": "path", **flags})), ToolCall("grep", json.dumps({"pattern": "needle", "glob": pattern, "output": "files", **flags})), Finish("tool_calls")],
+        1: [VerifyToolResult("scope/a.txt"), Content("文件可见性检查完成。"), Finish("stop")],
+    })
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, scenario, scenario)
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    results = sorted((record for record in _records(runtime, run["run_id"]) if record["record_type"] == "tool_result_committed"), key=lambda record: record["ref"])
+    observed = {name: sorted(json.loads(record["output"])["files"]) for name, record in zip(("glob", "grep"), results)}
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 2
+    assert len([message for message in requests[1]["messages"] if message["role"] == "tool"]) == 2
+    assert runtime.mock_state.errors == 0
+    print(json.dumps({"pattern": pattern, "git_repository": git_repository, **flags, "expected": expected, "observed": observed}, ensure_ascii=False))
+    assert observed == {"glob": expected, "grep": expected}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows hidden attributes")
+@pytest.mark.parametrize("include_hidden", [False, True])
+@pytest.mark.parametrize("output", ["files", "content", "count"])
+def test_mock_provider_windows_hidden_attributes(http_v3_runtime, monkeypatch, include_hidden, output):
+    import ctypes
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall, VerifyToolResult
+
+    runtime = http_v3_runtime
+    files = ["visible.txt", "secret.txt", "secret-dir/child.txt"]
+    for name in files:
+        target = runtime.home / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("needle", encoding="utf-8")
+    for name in ("secret.txt", "secret-dir"):
+        target = runtime.home / name
+        assert ctypes.windll.kernel32.SetFileAttributesW(str(target), 2)
+        assert target.stat().st_file_attributes & 2
+    expected = sorted(files if include_hidden else ["visible.txt"])
+    scenario = "test_windows_hidden_attributes_mock"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("glob", json.dumps({"pattern": "**/*.txt", "sort": "path", "include_hidden": include_hidden})), ToolCall("grep", json.dumps({"pattern": "needle", "glob": "**/*.txt", "include_hidden": include_hidden, "output": output})), Finish("tool_calls")],
+        1: [VerifyToolResult("visible.txt"), Content("系统隐藏属性检查完成。"), Finish("stop")],
+    })
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, scenario, scenario)
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    results = sorted((record for record in _records(runtime, run["run_id"]) if record["record_type"] == "tool_result_committed"), key=lambda record: record["ref"])
+    payloads = {name: json.loads(record["output"]) for name, record in zip(("glob", "grep"), results)}
+    grep_files = payloads["grep"]["files"] if output == "files" else [item["path"] for item in payloads["grep"]["matches" if output == "content" else "counts"]]
+    observed = {"glob": sorted(payloads["glob"]["files"]), "grep": sorted(grep_files)}
+    print(json.dumps({"include_hidden": include_hidden, "expected": expected, "observed": observed}, ensure_ascii=False))
+    assert runtime.mock_state.errors == 0
+    assert observed == {"glob": expected, "grep": expected}
 
 
 def test_binding_notification_starts_model_only_reply_once(http_v3_runtime):

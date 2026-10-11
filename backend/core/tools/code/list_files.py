@@ -41,8 +41,8 @@ class ListFilesTool(common._CodeTool):
                 },
                 "path_regex": {"type": "string"},
                 "files_only": {"type": "boolean"},
-                "include_hidden": {"type": "boolean"},
-                "respect_gitignore": {"type": "boolean"},
+                "include_hidden": {"type": "boolean", "description": "Disabled by default; excludes hidden files and directories."},
+                "respect_gitignore": {"type": "boolean", "description": "Enabled by default; excludes paths specified by version control ignore files."},
                 "exclude": {
                     "type": "array",
                     "items": {"type": "string"},

@@ -1087,10 +1087,7 @@ class SubagentExecutor:
                     "## Runtime Context",
                     "",
                     "Runtime mode: workflow worker",
-                    "- You are running inside a workflow as a worker subagent.",
-                    "- Return the data or result the workflow requested; your final text is returned verbatim to the workflow runtime.",
-                    "- Do not write report/output files unless the delegated task explicitly asks for a file artifact.",
-                    "- Do not assume your response is a user-facing final answer.",
+                    "- Your final text is returned verbatim as a return value to the calling workflow script.",
                 ]),
                 metadata={"runtime_mode": "workflow_worker", "agent_name": agent.name},
             )
@@ -1100,10 +1097,7 @@ class SubagentExecutor:
                 "## Runtime Context",
                 "",
                 "Runtime mode: subagent worker",
-                "- You are running as a background worker subagent.",
-                "- Complete the delegated task and return a concise result to the main ChatTree run.",
-                "- Do not write report/output files unless the delegated task explicitly asks for a file artifact.",
-                "- Do not assume your response is a user-facing final answer.",
+                "- Your final text is returned to the parent ChatTree run.",
             ]),
             metadata={"runtime_mode": "subagent_worker", "agent_name": agent.name},
         )

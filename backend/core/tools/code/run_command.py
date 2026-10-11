@@ -25,8 +25,8 @@ class RunCommandTool(common._CodeTool):
     def description(self) -> str:
         return (
             "Run development commands in the workspace. Use glob, read, and grep for file listing, reading, and search. "
-            f"A managed command starts in foreground and auto-backgrounds after {self.config.shell_initial_wait_seconds:g}s with command_run_id. "
-            "Subagents wait for completion. Commands have no execution timeout. "
+            f"A managed command starts in foreground by default and auto-backgrounds after {self.config.shell_initial_wait_seconds:g}s with command_run_id. "
+            "Set background to true to return command_run_id immediately. Subagents wait for foreground commands to complete. Commands have no execution timeout. "
             "Use wait_command to get background results; its timeout only ends the wait.\n\n"
             f"{render_command_tool_guidance(self.shell_profile)}"
         )
@@ -38,6 +38,10 @@ class RunCommandTool(common._CodeTool):
             "properties": {
                 "command": {"type": "string"},
                 "cwd": {"type": "string"},
+                "background": {
+                    "type": "boolean",
+                    "description": "Disabled by default. Start in the background for long-running terminal commands when you need to perform other tasks while waiting.",
+                },
                 "step": task_step_parameter_schema(),
             },
             "required": ["command"],
@@ -57,10 +61,11 @@ class RunCommandTool(common._CodeTool):
                 command=command,
                 cwd=cwd,
                 runtime_context=runtime_context,
+                background=kwargs.get("background", False),
                 step=kwargs.get("step"),
             )
-        if kwargs.get("step") is not None:
-            return common._error("missing_runtime_context", "step binding requires ChatTree runtime context")
+        if kwargs.get("background", False) or kwargs.get("step") is not None:
+            return common._error("missing_runtime_context", "background execution and step binding require ChatTree runtime context")
         try:
             proc = await asyncio.to_thread(
                 subprocess.run,
@@ -92,6 +97,7 @@ class RunCommandTool(common._CodeTool):
         command: str,
         cwd: Path,
         runtime_context: Dict[str, Any],
+        background: bool = False,
         step: Any = None,
     ) -> str:
         command_executor = runtime_context.get("command_executor")
@@ -103,7 +109,7 @@ class RunCommandTool(common._CodeTool):
             cwd=str(cwd),
             anchor_node_id=str(runtime_context.get("anchor_node_id") or runtime_context.get("node_id") or "") or None,
             created_by_run_id=str(runtime_context.get("run_id") or "") or None,
-            cancellation_parent_run_id=str(runtime_context.get("run_id") or "") or None,
+            cancellation_parent_run_id=None if background else str(runtime_context.get("run_id") or "") or None,
             summary=command[:80],
             step=step,
             task_context_mode=str(runtime_context.get("task_context_mode") or "attached"),
@@ -125,6 +131,9 @@ class RunCommandTool(common._CodeTool):
             },
         )
         run_id = str(run["run_id"])
+        if background:
+            await command_executor.run_manager.update_metadata(run_id, {"shell_auto_backgrounded": True})
+            return common._json({"command_run_id": run_id})
 
         initial_wait = max(0.0, float(self.config.shell_initial_wait_seconds))
         try:
@@ -168,7 +177,9 @@ class WaitCommandTool(common._CodeTool):
     @property
     def description(self) -> str:
         return (
-            "Wait for a managed command's result. The timeout ends only this wait without stopping the command."
+            "Wait for a managed command's result when the current answer needs it; otherwise finish the turn. "
+            "Do not short-poll, start another shell command to poll a run, or use agent to wait for command runs. "
+            "The timeout ends only this wait without stopping the command."
         )
 
     def parameters_schema(self) -> Dict[str, Any]:

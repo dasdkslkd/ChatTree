@@ -477,6 +477,11 @@ def test_glob_real_ripgrep_matches_python_ignore_and_hidden_rules(tmp_path, monk
         "nested/keep.py",
         "visible.py",
     ]
+    search = SearchFilesTool(make_config(tmp_path))
+    for output in ("files", "content", "count"):
+        found = load(run(search.execute(pattern=".+", glob="**/*.py", output=output, limit=20)))
+        paths = found["files"] if output == "files" else [item["path"] for item in found["matches" if output == "content" else "counts"]]
+        assert sorted(paths) == rg_result["files"]
 
 
 def test_glob_does_not_resolve_ripgrep_results(tmp_path, monkeypatch):
@@ -814,12 +819,12 @@ def test_read_file_rejects_non_utf8(tmp_path):
     assert result["error"]["type"] == "not_utf8"
 
 
-def test_grep_returns_matching_lines_and_skips_non_utf8(tmp_path, monkeypatch):
+def test_grep_returns_matching_lines_and_skips_binary_content(tmp_path, monkeypatch):
     monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("alpha\nneedle here\n", encoding="utf-8")
     (tmp_path / "src" / "other.txt").write_text("no match\n", encoding="utf-8")
-    (tmp_path / "src" / "bad.py").write_bytes(b"\xff\xfe")
+    (tmp_path / "src" / "bad.py").write_bytes(b"needle\x00\n")
     tool = SearchFilesTool(make_config(tmp_path))
 
     result = load(run(tool.execute(pattern="needle", path="src", glob="*.py", regex=False, output="content", limit=10)))
@@ -830,7 +835,7 @@ def test_grep_returns_matching_lines_and_skips_non_utf8(tmp_path, monkeypatch):
         "text": "needle here",
         "type": "match",
     }]
-    assert result["skipped_non_utf8"] == ["src/bad.py"]
+    assert result["skipped_files"] == ["src/bad.py"]
     assert result["truncated"] is False
 
 
@@ -874,7 +879,7 @@ def test_grep_uses_ripgrep_and_translates_options(tmp_path, monkeypatch):
     assert "--ignore-case" in args
     assert "--no-ignore" in args
     assert "--hidden" in args
-    assert args[args.index("--glob") + 1] == "*.py"
+    assert args[args.index("--glob") + 1] == "**/*.py"
     assert args[-3:] == ["--", "needle", "."]
     assert calls[0][1]["cwd"] == str(tmp_path / "src")
     assert result["engine"] == "rg"
@@ -1469,6 +1474,17 @@ def test_run_command_runs_in_workspace_and_returns_output(tmp_path):
     assert result["stdout"].strip() == "hello"
     assert result["status"] == "completed"
     assert "timed_out" not in result
+
+
+def test_run_command_background_requires_managed_runtime(tmp_path, monkeypatch):
+    tool = RunCommandTool(make_config(tmp_path))
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append(kwargs))
+
+    result = load(run(tool.execute(command="echo background", background=True)))
+
+    assert result["error"]["type"] == "missing_runtime_context"
+    assert calls == []
 
 
 def test_run_command_passes_utf8_python_env_without_overwriting_existing_values(tmp_path, monkeypatch):

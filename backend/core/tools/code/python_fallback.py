@@ -42,11 +42,11 @@ def _iter_glob_candidates(
     ignore_matcher: "common._GitIgnoreMatcher",
     deadline: float,
 ) -> Iterable[Path]:
-    patterns = [common._glob_for_search_root(workspace, root, pattern) for pattern in patterns]
-    exclude_globs = [
+    patterns = common._normalize_glob_patterns([common._glob_for_search_root(workspace, root, pattern) for pattern in patterns])
+    exclude_globs = common._normalize_glob_patterns([
         common._glob_for_search_root(workspace, root, pattern)
         for pattern in exclude_globs
-    ]
+    ])
     max_depth = (
         None
         if any("**" in pattern for pattern in patterns)
@@ -129,7 +129,7 @@ def _grep_files_python(
     deadline: float,
     event_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
-    flags = (re.IGNORECASE if ignore_case else 0) | (re.DOTALL if multiline else 0)
+    flags = re.IGNORECASE if ignore_case else 0
     try:
         compiled = re.compile(re.escape(pattern) if fixed_strings else pattern, flags)
     except re.error as exc:
@@ -168,11 +168,8 @@ def _grep_files_python(
         )
 
     emit_progress(force=True)
-    search_glob = common._glob_for_search_root(workspace, root, glob)
-    if "/" not in search_glob:
-        search_glob = "**/" + search_glob
-    search_excludes = [common._glob_for_search_root(workspace, root, item) for item in exclude_globs]
-    search_excludes = [item if "/" in item else "**/" + item for item in search_excludes]
+    search_glob = common._glob_for_search_root(workspace, root, glob, recursive_basename=True)
+    search_excludes = [common._glob_for_search_root(workspace, root, item, recursive_basename=True) for item in exclude_globs]
     candidates = [root] if root.is_file() else _iter_glob_candidates(
         root, [search_glob], workspace, exclude_globs=search_excludes,
         include_hidden=hidden, respect_gitignore=not no_ignore,
@@ -193,23 +190,25 @@ def _grep_files_python(
         searched_files += 1
         emit_progress()
         try:
-            text = resolved.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
+            _, text = common._decode_search_text(resolved.read_bytes())
+        except UnicodeError:
             skipped_files.append(relative)
             continue
         lines = text.splitlines()
         file_match_count = 0
         if multiline:
-            matching_indexes = (
-                text.count("\n", 0, match.start())
-                for match in compiled.finditer(text)
-            )
+            matching_ranges = []
+            for match in compiled.finditer(text):
+                start = text.count("\n", 0, match.start())
+                end = text.count("\n", 0, max(match.start(), match.end() - 1))
+                if matching_ranges and start <= matching_ranges[-1][1]:
+                    matching_ranges[-1] = (matching_ranges[-1][0], max(end, matching_ranges[-1][1]))
+                else:
+                    matching_ranges.append((start, end))
         else:
-            matching_indexes = range(len(lines))
-        for index in matching_indexes:
+            matching_ranges = ((index, index) for index, line in enumerate(lines) if compiled.search(line) is not None)
+        for index, end_index in matching_ranges:
             common._check_search_deadline(deadline)
-            if not multiline and compiled.search(lines[index]) is None:
-                continue
             file_match_count += 1
             matched_files.add(relative)
             if output == "files":
@@ -221,13 +220,15 @@ def _grep_files_python(
             if output != "content":
                 continue
             start = max(0, index - before_context)
-            stop = min(len(lines), index + after_context + 1)
+            stop = min(len(lines), end_index + after_context + 1)
             for context_index in range(start, stop):
+                if index < context_index <= end_index:
+                    continue
                 key = (relative, context_index + 1)
                 entry = {
                     "path": relative,
                     "line": context_index + 1,
-                    "text": lines[context_index],
+                    "text": "\n".join(lines[index:end_index + 1]) if context_index == index else lines[context_index],
                     "type": "match" if context_index == index else "context",
                 }
                 existing_index = match_index_by_line.get(key)
@@ -267,7 +268,7 @@ def _grep_files_python(
         result_key: page,
         "count": len(page),
         "searched_files": searched_files,
-        "skipped_non_utf8": skipped_files,
+        "skipped_files": skipped_files,
         "truncated": truncated,
         "next_offset": offset + len(page) if truncated else None,
         "engine": "python",

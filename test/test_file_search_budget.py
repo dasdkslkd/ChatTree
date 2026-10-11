@@ -55,7 +55,7 @@ def test_fixed_prefix_avoids_python_resolution_of_unrelated_subtrees(tmp_path, m
 
     def popen(argv, **kwargs):
         assert kwargs["cwd"] == str(tmp_path)
-        assert argv[-1] == ("." if argv[1] == "--files" else "tmp/target")
+        assert argv[-1] == "tmp/target"
         return original_popen(argv, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve)
@@ -65,9 +65,10 @@ def test_fixed_prefix_avoids_python_resolution_of_unrelated_subtrees(tmp_path, m
     assert result["files"] == ["tmp/target/a.txt", "tmp/target/nested/b.txt"]
     assert result["root"] == "."
     assert result["engine"] == engine
+    assert result["scanned_entries"] == 2
     found = execute(SearchFilesTool(config(tmp_path)), pattern="needle", glob="tmp/target/**/*.txt", output="files")
     assert set(found["files"]) == set(result["files"])
-    assert visited == []
+    assert visited == [tmp_path / "tmp/target"]
 
 
 def test_multiple_prefixes_keep_sort_pagination_and_directory_results(tmp_path, engine):
@@ -94,12 +95,59 @@ def test_narrowed_prefix_preserves_ancestor_filters(tmp_path, engine, blocked):
     assert found["files"] == []
 
 
-def test_fixed_prefix_keeps_direct_pattern_depth(tmp_path, engine):
+def test_fixed_prefix_keeps_direct_pattern_depth(tmp_path, monkeypatch, engine):
     (tmp_path / "src/nested").mkdir(parents=True)
     (tmp_path / "src/top.py").write_text("x", encoding="utf-8")
     (tmp_path / "src/nested/deep.py").write_text("x", encoding="utf-8")
-    assert execute(ListFilesTool(config(tmp_path)), pattern="src/*.py")["files"] == ["src/top.py"]
+    original_popen = ripgrep.subprocess.Popen
+    calls = []
+
+    def popen(argv, **kwargs):
+        calls.append(argv)
+        return original_popen(argv, **kwargs)
+
+    monkeypatch.setattr(ripgrep.subprocess, "Popen", popen)
+    result = execute(ListFilesTool(config(tmp_path)), pattern="src/*.py")
+    assert result["files"] == ["src/top.py"]
+    assert result["scanned_entries"] == 1
+    assert calls[0][-1] == "src"
+    assert calls[0][calls[0].index("--max-depth") + 1] == "1"
     assert execute(ListFilesTool(config(tmp_path)), pattern="absent/nested/**/*")["files"] == []
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("path,pattern", [(".", "src/branch/*.py"), ("src", "branch/*.py"), ("src/branch", "*.py")])
+def test_narrowed_prefix_preserves_parent_file_ignore_rules(tmp_path, engine, path, pattern):
+    branch = tmp_path / "src/branch"
+    branch.mkdir(parents=True)
+    (tmp_path / ".gitignore").write_text("src/branch/root-secret.py\n", encoding="utf-8")
+    (tmp_path / "src/.gitignore").write_text("branch/parent-secret.py\n", encoding="utf-8")
+    (branch / ".gitignore").write_text("inside-secret.py\n", encoding="utf-8")
+    for name in ["keep.py", "root-secret.py", "parent-secret.py", "inside-secret.py"]:
+        (branch / name).write_text("x", encoding="utf-8")
+    result = execute(ListFilesTool(config(tmp_path)), path=path, pattern=pattern, sort="path")
+    assert result["files"] == ["src/branch/keep.py"]
+    found = execute(SearchFilesTool(config(tmp_path)), path=path, pattern="x", glob=pattern)
+    assert found["files"] == result["files"]
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("filename", [".hidden.txt", "ignored.txt"])
+def test_single_file_search_respects_visibility_flags(tmp_path, monkeypatch, native, filename):
+    executable = shutil.which("rg") if native else None
+    if native and executable is None:
+        pytest.skip("ripgrep is not installed")
+    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: Path(executable) if executable else None)
+    (tmp_path / filename).write_text("needle", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    for include_hidden, respect_gitignore in [(False, True), (True, True), (False, False), (True, False)]:
+        flags = {"include_hidden": include_hidden, "respect_gitignore": respect_gitignore}
+        expected = [filename] if (include_hidden or not filename.startswith(".")) and (not respect_gitignore or filename != "ignored.txt") else []
+        if native:
+            listing = execute(ListFilesTool(config(tmp_path)), path=filename, pattern="*.txt", **flags)
+            assert listing["files"] == expected
+        found = execute(SearchFilesTool(config(tmp_path)), path=filename, pattern="needle", glob="*.txt", **flags)
+        assert found["files"] == expected
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")

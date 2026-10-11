@@ -36,7 +36,7 @@ def test_summarize_tool_result_records_grep_result_shape():
             ],
             "count": 2,
             "searched_files": 1,
-            "skipped_non_utf8": [],
+            "skipped_files": [],
             "truncated": False,
         },
         ensure_ascii=False,

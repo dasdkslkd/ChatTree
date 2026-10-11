@@ -30,7 +30,7 @@ def _shape_grep_payload(payload: Dict[str, Any], *, output: str, limit: int, off
         "pattern": payload.get("pattern"),
         "output": output,
         "engine": payload.get("engine"),
-        "skipped_non_utf8": payload.get("skipped_non_utf8", []),
+        "skipped_files": payload.get("skipped_files", []),
     }
     if payload.get("fallback_reason"):
         shaped["fallback_reason"] = payload.get("fallback_reason")
@@ -80,7 +80,7 @@ class SearchFilesTool(common._CodeTool):
     @property
     def description(self) -> str:
         return (
-            "Search UTF-8 workspace file contents with ripgrep-style regex. Use this to locate files and line numbers, "
+            "Search workspace file contents with ripgrep-style regex, decoding each file according to its detected text encoding. Use this to locate files and line numbers, "
             "not to read large known-file excerpts. When the file and target area are known, use a precise grep first "
             "and then read that file window. Prefer output=files for broad discovery; use output=content only for a "
             "specific pattern with a small limit/context. Use this instead of shell for grep/rg/Select-String."
@@ -113,8 +113,8 @@ class SearchFilesTool(common._CodeTool):
                 "offset": {"type": "integer", "minimum": 0},
                 "regex": {"type": "boolean"},
                 "ignore_case": {"type": "boolean"},
-                "respect_gitignore": {"type": "boolean"},
-                "include_hidden": {"type": "boolean"},
+                "respect_gitignore": {"type": "boolean", "description": "Enabled by default; excludes paths specified by version control ignore files."},
+                "include_hidden": {"type": "boolean", "description": "Disabled by default; excludes hidden files and directories."},
                 "multiline": {"type": "boolean"},
                 "context": {
                     "type": "integer",
@@ -144,6 +144,8 @@ class SearchFilesTool(common._CodeTool):
             root = self.workspace.check_read(kwargs.get("path") or ".")
         except common.CodeToolError as exc:
             return common._error(exc.error_type, str(exc), path=str(kwargs.get("path") or "."))
+        if not root.exists():
+            return common._error("not_found", "Search path does not exist", path=self.workspace.relative(root))
 
         glob = common._normalize_glob_pattern(_glob_for_type(str(kwargs.get("glob") or "*"), str(kwargs.get("type") or "")))
         limit = max(1, min(int(kwargs.get("limit") or kwargs.get("head_limit") or 250), 500))
