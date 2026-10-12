@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from typing import TypeAlias
 from urllib.parse import quote, urljoin, urlsplit
 from uuid import UUID
 
+import anyio
 import httpx
 from fastapi import APIRouter
 from starlette.background import BackgroundTask
@@ -134,13 +135,14 @@ class _UpstreamCloser:
         if self._called:
             return
         self._called = True
-        await self._response.aclose()
+        with anyio.CancelScope(shield=True):
+            await self._response.aclose()
 
 
 class _ClosingStreamingResponse(StreamingResponse):
     def __init__(
         self,
-        content: AsyncIterator[bytes],
+        content: AsyncGenerator[bytes, None],
         *,
         status_code: int,
         raw_headers: list[RawHeader],
@@ -158,7 +160,10 @@ class _ClosingStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._closer()
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                await self._closer()
 
 
 class ProxyHandler:
@@ -597,7 +602,7 @@ async def _response_body(
     response: httpx.Response,
     closer: _UpstreamCloser,
     invalidated: asyncio.Event | None = None,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     try:
         if invalidated is not None and invalidated.is_set():
             return
@@ -611,18 +616,24 @@ async def _response_body(
             return
 
         iterator = response.aiter_raw().__aiter__()
+
+        async def read_next(scope: anyio.CancelScope) -> bytes:
+            # 通过取消作用域结束读取，保留 HTTPcore 的连接关闭屏蔽。
+            with scope:
+                return await anext(iterator)
+            raise asyncio.CancelledError
+
         invalidated_task = asyncio.create_task(invalidated.wait())
         next_chunk_task: asyncio.Task[bytes] | None = None
         try:
             while True:
-                next_chunk_task = asyncio.create_task(anext(iterator))
+                read_scope = anyio.CancelScope()
+                next_chunk_task = asyncio.create_task(read_next(read_scope))
                 done, _ = await asyncio.wait(
                     (next_chunk_task, invalidated_task),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if invalidated_task in done:
-                    next_chunk_task.cancel()
-                    await asyncio.gather(next_chunk_task, return_exceptions=True)
                     return
                 try:
                     chunk = next_chunk_task.result()
@@ -631,14 +642,13 @@ async def _response_body(
                 next_chunk_task = None
                 yield chunk
         finally:
-            pending = [
-                task
-                for task in (next_chunk_task, invalidated_task)
-                if task is not None and not task.done()
-            ]
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            with anyio.CancelScope(shield=True):
+                if next_chunk_task is not None and not next_chunk_task.done():
+                    read_scope.cancel()
+                invalidated_task.cancel()
+                await asyncio.gather(
+                    *[task for task in (next_chunk_task, invalidated_task) if task is not None],
+                    return_exceptions=True,
+                )
     finally:
         await closer()

@@ -1099,6 +1099,7 @@ def test_restarted_chat_rebuilds_protocol_view_from_native_items(tmp_path):
 
 
 def test_proxy_forwards_native_protocol_without_semantic_conversion(monkeypatch):
+    monkeypatch.setenv("CHATTREE_PROXY_TOKEN", "native-forwarding-test")
     sent = {}
 
     class Adapter:
@@ -1179,7 +1180,7 @@ def test_proxy_forwards_native_protocol_without_semantic_conversion(monkeypatch)
     response = TestClient(app).post(
         "/proxy/v1/responses?compat=exact",
         json=body,
-        headers={"OpenAI-Beta": "responses=v1"},
+        headers={"OpenAI-Beta": "responses=v1", "Authorization": "Bearer native-forwarding-test"},
     )
 
     assert response.status_code == 207

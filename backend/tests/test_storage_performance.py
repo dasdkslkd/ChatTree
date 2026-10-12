@@ -325,6 +325,56 @@ def test_active_text_patch_reuses_static_projection_without_persistent_reads(
     assert snapshot()["entries"][-1]["block"]["content"] == "第一段第二段"
 
 
+@pytest.mark.parametrize("scope", ["node", "run"])
+@pytest.mark.parametrize("kind,channel", [("command", "stdout"), ("command", "stderr"), ("workflow", None)])
+def test_log_patches_append_without_rebuilding_full_projection(tmp_path, monkeypatch, scope, kind, channel):
+    persistence, _repository, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    metadata = (
+        {"command": "echo", "cwd": str(tmp_path), "shell": "test"}
+        if kind == "command" else {"script": "export default () => {}"}
+    )
+    run = asyncio.run(manager.create_run(
+        conversation_id=conversation_id, kind=kind, anchor_node_id=node_id, metadata=metadata,
+    ))
+    assembler = TranscriptAssembler(persistence)
+    session = (assembler.patch_session if scope == "node" else assembler.run_patch_session)(run.to_dict())
+    chunks = ["第一段\r\n", "第二段🙂\t"]
+
+    def event(index):
+        payload = (
+            {"channel": channel, "content": {"inline": chunks[index]}, "created_at": 1.0 + index}
+            if kind == "command" else {"message": chunks[index], "data": {"index": index}, "created_at": 1.0 + index}
+        )
+        record = canonical_run_record("command_output_committed" if kind == "command" else "workflow_log", payload)
+        return {"event_type": record.pop("record_type"), "stream_revision": index, **record}
+
+    first = session.feed(event(0))
+    process = next(op["item"] for op in first["operations"]
+                   if op.get("item", {}).get("type") == "assistant_process")
+    snapshot = session.reducer.snapshot
+
+    def fail_on_full_projection(*_args, **_kwargs):
+        raise AssertionError("日志追加不应读取累计全文或重新投影历史")
+
+    monkeypatch.setattr(session.reducer, "snapshot", fail_on_full_projection)
+    second = session.feed(event(1))
+    assert second["operations"] == [{
+        "op": "append_text", "id": process["id"],
+        "block_id": process["blocks"][0]["id"], "text": chunks[1],
+    }]
+    state = snapshot()
+    assert state["entries"][-1]["block"]["content"] == "".join(chunks)
+    if kind == "command":
+        assert state["command_output"] == {
+            "stdout": "".join(chunks) if channel == "stdout" else "",
+            "stderr": "".join(chunks) if channel == "stderr" else "",
+        }
+    else:
+        assert state["workflow_logs"] == [
+            {"message": text, "data": {"index": index}} for index, text in enumerate(chunks)
+        ]
+
+
 def test_command_output_preserves_channels_and_appends_after_restore():
     reducer = RunTimelineReducer("run-command-output", run_kind="command")
     stdout = "标准输出\r\n" + "甲🙂" * 40

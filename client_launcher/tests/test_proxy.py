@@ -855,6 +855,7 @@ class _BlockingStream(httpx.AsyncByteStream):
 
     async def aclose(self) -> None:
         self.close_calls += 1
+        await asyncio.sleep(0)
         self.closed.set()
 
 
@@ -895,6 +896,68 @@ def test_client_abort_closes_upstream_without_calling_stop() -> None:
         assert calls == [("GET", "/api/v1/runs/run-1/events")]
         assert all(not path.endswith("/stop") for _method, path in calls)
         await client.aclose()
+
+    _run(scenario())
+
+
+@pytest.mark.parametrize("cancellation", ["disconnect", "invalidation", "overlap", "timeout", "send"])
+def test_stream_cancellation_closes_real_upstream_connection(cancellation: str) -> None:
+    async def scenario() -> None:
+        peer_closed = asyncio.Event()
+        first_sent = asyncio.Event()
+        invalidated = asyncio.Event()
+
+        async def upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\nB\r\n: initial\n\n\r\n"
+                )
+                await writer.drain()
+                assert await reader.read() == b""
+                peer_closed.set()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server, httpx.AsyncClient(trust_env=False) as client:
+            handler = ProxyHandler(
+                lambda _profile_id: _lease(
+                    endpoint=f"http://127.0.0.1:{port}", invalidated=invalidated,
+                ),
+                http_client=client,
+            )
+            request = _request("GET", "/p/local/api/v1/runs/run-1/events")
+            response = await handler(request, PROFILE_ID, "runs/run-1/events")
+            tasks_before = asyncio.all_tasks()
+
+            async def receive() -> dict[str, str]:
+                await first_sent.wait()
+                await asyncio.sleep(0.01)
+                if cancellation in {"invalidation", "overlap"}:
+                    invalidated.set()
+                if cancellation in {"disconnect", "overlap", "send"}:
+                    return {"type": "http.disconnect"}
+                await asyncio.Event().wait()
+
+            async def send(message: dict[str, Any]) -> None:
+                if message["type"] == "http.response.body" and message.get("body"):
+                    first_sent.set()
+                    if cancellation == "send":
+                        await asyncio.Event().wait()
+
+            if cancellation == "timeout":
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(response(request.scope, receive, send), timeout=0.05)
+            else:
+                await asyncio.wait_for(response(request.scope, receive, send), timeout=1)
+            # 检查真实对端收到连接关闭，而不是只检查响应对象的关闭标志。
+            await asyncio.wait_for(peer_closed.wait(), timeout=1)
+            await asyncio.sleep(0)
+            assert asyncio.all_tasks() <= tasks_before
 
     _run(scenario())
 

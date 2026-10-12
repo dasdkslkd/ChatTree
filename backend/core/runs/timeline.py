@@ -140,7 +140,7 @@ class RunTimelineReducer:
             channel = str(payload["channel"])
             text = self._text(payload["content"])
             self.command_output[channel].write(text)
-            self._append_text("content", text)
+            return self._append_text("content", text)
         elif event_type == "workflow_phase":
             self.workflow_phases.append(
                 {key: deepcopy(value) for key, value in payload.items() if key in {"state", "name", "data"}}
@@ -149,7 +149,7 @@ class RunTimelineReducer:
             self.workflow_logs.append(
                 {key: deepcopy(value) for key, value in payload.items() if key in {"message", "data"}}
             )
-            self._append_text("content", str(payload["message"]))
+            return self._append_text("content", str(payload["message"]))
         elif event_type == "run_result":
             self.run_result = {
                 key: deepcopy(value) for key, value in payload.items() if key in {"content", "data"}
