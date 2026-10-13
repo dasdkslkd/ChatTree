@@ -286,10 +286,17 @@ def test_grep_mock_declared_parameters(http_v3_runtime, monkeypatch, subtests, e
     declared = {key for group_cases in GREP_CASES.values() for _, arguments, _ in group_cases for key in arguments}
     assert declared | {"include_hidden", "respect_gitignore"} == set(schema["properties"])
     (runtime.home.parent / "read-grep-audit.json").write_text(json.dumps({"tool": "grep", "group": group, "engine": engine, "cases": [{"case": case, "arguments": arguments, "expected": expected, "actual": json.loads(result["output"]), "feedback": message["content"]} for (case, _, expected), arguments, result, message in zip(cases, arguments_list, results, feedback)]}, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
-    for (case, _, expected), result, message in zip(cases, results, feedback):
+    for (case, arguments, expected), result, message in zip(cases, results, feedback):
         with subtests.test(case=case, engine=engine, tool="grep"):
             assert message["content"] == result["output"]
             payload = json.loads(result["output"])
+            if group == "visibility":
+                assert payload.get("notice") == {
+                    (False, True): "忽略文件被过滤\n隐藏文件被过滤",
+                    (True, True): "忽略文件被过滤",
+                    (False, False): "隐藏文件被过滤",
+                    (True, False): None,
+                }[(arguments["include_hidden"], arguments["respect_gitignore"])]
             if "error" not in expected:
                 assert payload["engine"] == engine
             for key, value in expected.items():

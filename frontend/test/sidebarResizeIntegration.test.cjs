@@ -78,12 +78,53 @@ function testEveryMainPagePersistenceKeyIsProfileScoped() {
   );
 }
 
+function testCommandOutputKeepsFullTextInVirtualList() {
+  const ts = require('typescript');
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const source = fs.readFileSync(path.join(__dirname, '../src/components/CommandOutput.tsx'), 'utf8');
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+    fileName: 'CommandRunBody.tsx',
+  }).outputText;
+  const loaded = { exports: {} };
+  let viewport;
+  const load = (request) => request === 'react-virtuoso' ? {
+    Virtuoso: (props) => {
+      viewport = props;
+      return React.createElement('div', null, props.data.slice(0, 2).map((line, index) =>
+        React.createElement(React.Fragment, { key: index }, props.itemContent(index, line))));
+    },
+  } : require(request);
+  new Function('module', 'exports', 'require', compiled)(loaded, loaded.exports, load);
+  let elementCount;
+  const cases = [1, 3000].map((lines) => ({
+    stdout: '标准输出\t<原文> & "引号"🙂\r\n'.repeat(lines) + '长单行'.repeat(lines * 7),
+    stderr: '标准错误\r\n末尾',
+  }));
+  cases.push({ stdout: '', stderr: '标准错误\r下一行\n\r\n' }, { stdout: '单行'.repeat(20000), stderr: '' });
+  for (const { stdout, stderr } of cases) {
+    const html = renderToStaticMarkup(React.createElement(loaded.exports.CommandOutput, { stdout, stderr }));
+    const expectedText = [stdout && `$ stdout\n${stdout}`, stderr && `$ stderr\n${stderr}`]
+      .filter(Boolean).join('\n').replace(/\r\n|\r/g, '\n');
+    assert.equal(viewport.data.join('\n'), expectedText,
+      '虚拟列表应持有完整输出，保留空行、制表符和特殊字符');
+    assert.equal(viewport.fixedItemHeight, 18, '日志行不折行，使用固定行高');
+    const expected = renderToStaticMarkup(React.createElement('pre', null, expectedText.split('\n')[1]));
+    assert.equal([...html.matchAll(/<pre[^>]*>([\s\S]*?)<\/pre>/g)][1][1], expected.slice(5, -6));
+    const count = html.match(/<[a-z][^>]*>/g).length;
+    elementCount ??= count;
+    assert.equal(count, elementCount, '输出组件应交给现有虚拟列表按可见范围渲染');
+  }
+}
+
 function main() {
   testMainPageHasAccessibleResizeSeparators();
   testResizeHandlesHaveDedicatedStyles();
   testVisibleResizeRuleSpansFullPanelHeight();
   testRightPanelUsesOneWidthAcrossViews();
   testEveryMainPagePersistenceKeyIsProfileScoped();
+  testCommandOutputKeepsFullTextInVirtualList();
   console.log('sidebarResizeIntegration tests passed');
 }
 

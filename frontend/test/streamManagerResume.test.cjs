@@ -35,6 +35,8 @@ let signalFrozenStreamReady;
 let releaseFrozenStream;
 let frozenControllerSignal;
 let beforeStatusReturn;
+let timelineRun;
+let terminalTimeline;
 const messageApi = {
   async startRun() {
     calls.start += 1;
@@ -52,6 +54,7 @@ const runsApi = {
   async get(runId) {
     calls.status.push(runId);
     await beforeStatusReturn?.();
+    if (scenario === 'timeline') return { ...timelineRun };
     if (scenario === 'frozen') {
       return { run_id: runId, conversation_id: 'conv-1', kind: 'chat',
         status: frozenStatus, target_node_id: 'node-1', anchor_node_id: 'node-old' };
@@ -73,6 +76,15 @@ const runsApi = {
   },
   async *attach(runId, options = {}) {
     calls.attach.push(runId);
+    if (scenario === 'timeline') {
+      timelineRun = { ...timelineRun, status: 'completed', timeline: terminalTimeline };
+      yield {
+        type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', run_id: runId,
+        revision: 2, terminal: true, base_revision: 1,
+        operations: [{ op: 'upsert', index: 0, item: { type: 'run_status', run_id: runId, status: 'completed' } }],
+      };
+      return;
+    }
     if (scenario === 'manual-retry') {
       yield {
         type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1',
@@ -405,6 +417,39 @@ async function main() {
     assert.equal(generated.status, 'completed');
     assert.equal(generated.pendingUserMessage, null);
     assert.deepEqual(summaryAccepted, ['run-1']);
+
+    for (const kind of ['command', 'workflow']) {
+      for (const removedDuringRefresh of [false, true]) {
+        scenario = 'timeline';
+        calls.status.length = 0;
+        calls.attach.length = 0;
+        const timelineManager = new StreamManager();
+        const completions = [];
+        timelineManager.onFinish(info => completions.push(info));
+        const logs = kind === 'command'
+          ? { command_output: { stdout: '完整标准输出\r\n🙂', stderr: '完整标准错误' } }
+          : { workflow_logs: [{ message: '完整工作流日志', data: { value: 1 } }], workflow_phases: [] };
+        terminalTimeline = { revision: 2, ...logs, run_result: { content: '完成', data: { exit_code: 0 } } };
+        timelineRun = { run_id: 'run-logs', conversation_id: 'conv-1', kind, status: 'running',
+          anchor_node_id: 'node-1', timeline: { revision: 1 } };
+        beforeStatusReturn = () => {
+          if (removedDuringRefresh && calls.status.length === 2) timelineManager.cleanupRun('run-logs');
+        };
+        await timelineManager.resumeStream('run-logs');
+        beforeStatusReturn = null;
+        const states = timelineManager.getConversationStates('conv-1');
+        assert.deepEqual(calls.status, ['run-logs', 'run-logs'], '流结束后应读取完整的终态日志和结果');
+        assert.deepEqual(calls.attach, ['run-logs'], '读取终态详情不应建立额外订阅');
+        if (removedDuringRefresh) {
+          assert.deepEqual(states, [], '详情返回后不能恢复已经移除的运行');
+          assert.equal(completions.length, 0);
+        } else {
+          assert.equal(states[0].status, 'completed');
+          assert.deepEqual(states[0].timeline, terminalTimeline);
+          assert.equal(completions.length, 1);
+        }
+      }
+    }
     console.log('streamManager resume tests passed');
   } finally {
     Module._load = originalLoad;

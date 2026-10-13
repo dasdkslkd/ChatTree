@@ -361,7 +361,7 @@ function testTrackRunConsumesCanonicalCommandAndWorkflowProjections(StreamManage
     duration_seconds: 0.25,
   });
 
-  manager.trackRun({
+  const workflowRun = {
     run_id: 'workflow-1',
     conversation_id: 'conv-1',
     kind: 'workflow',
@@ -375,12 +375,21 @@ function testTrackRunConsumesCanonicalCommandAndWorkflowProjections(StreamManage
     },
     created_at: 300,
     updated_at: 300,
-  });
+  };
+  manager.trackRun(workflowRun);
   const workflow = manager.getConversationStates('conv-1')
     .find((state) => state.runId === 'workflow-1');
   assert.deepEqual(workflow.timeline.workflow_phases, [
     { state: 'started', name: 'collect' },
   ]);
+  manager.trackRun(structuredClone(workflowRun));
+  assert.equal(manager.getConversationStates('conv-1').find((state) => state.runId === 'workflow-1'), workflow,
+    '同一修订的重复快照不改变运行状态');
+  manager.trackRun({ ...workflowRun, timeline: { ...workflowRun.timeline, revision: 2,
+    workflow_logs: [{ message: '新增日志' }] } });
+  const updatedWorkflow = manager.getConversationStates('conv-1').find((state) => state.runId === 'workflow-1');
+  assert.notEqual(updatedWorkflow, workflow);
+  assert.deepEqual(updatedWorkflow.timeline.workflow_logs, [{ message: '新增日志' }], '新修订必须更新完整投影');
 }
 
 async function testUsageAndRateSurviveSnapshotReplay(StreamManager) {

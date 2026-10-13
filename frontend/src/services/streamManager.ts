@@ -384,7 +384,7 @@ export class StreamManager {
       && existing.createdAt === normalizedCreatedAt
       && existing.errorMessage === errorMessage
       && existing.content === timelineContent
-      && JSON.stringify(existing.timeline) === JSON.stringify(timeline)
+      && existing.timeline?.revision === timeline?.revision
       && JSON.stringify(existing.metadata) === JSON.stringify(metadata)
     ) return;
     const next: StreamState = {
@@ -669,6 +669,11 @@ export class StreamManager {
           await waitForReconnect(reconnectAttempt++, signal);
           streamFactory = () => runsApi.attach(runId, { signal });
         }
+      }
+      const state = this.streams.get(runId);
+      if ((state?.kind === 'command' || state?.kind === 'workflow') && state.abortController === subscriptionController) {
+        const run = await runsApi.get(runId);
+        if (this.streams.get(runId)?.abortController === subscriptionController) this.trackRun(run);
       }
     } catch (err) {
       const current = this.streams.get(runId);

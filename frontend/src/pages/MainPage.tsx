@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { TextTooltip } from '@/components/ui/text-tooltip';
+import { CommandOutput } from '../components/CommandOutput';
 import {
   Dialog,
   DialogContent,
@@ -161,7 +162,6 @@ import {
 } from '../utils/transcriptItems';
 import { createTaskPanelItem } from '../utils/activeTask';
 import { MarkdownView } from '../components/markdown/MarkdownView';
-import { SyntaxHighlighter, oneDark } from '../components/markdown/languages';
 import {
   getBrowserStorage,
   loadProjectIds,
@@ -2729,12 +2729,6 @@ export default function ChatPage() {
   );
 
   const renderCommandRunBody = (run: StreamState) => {
-    const shell = run.metadata?.shell && typeof run.metadata.shell === 'object'
-      ? run.metadata.shell as Record<string, unknown>
-      : null;
-    const commandLanguage = typeof shell?.highlighter_language === 'string'
-      ? shell.highlighter_language
-      : 'bash';
     const commandOutput = run.timeline?.command_output;
     const resultData = run.timeline?.run_result?.data;
     const commandResult = resultData && typeof resultData === 'object'
@@ -2746,10 +2740,6 @@ export default function ChatPage() {
     const durationSeconds = typeof commandResult?.duration_seconds === 'number'
       ? commandResult.duration_seconds
       : null;
-    const output = [
-      commandOutput?.stdout ? `$ stdout\n${commandOutput.stdout}` : '',
-      commandOutput?.stderr ? `$ stderr\n${commandOutput.stderr}` : '',
-    ].filter(Boolean).join('\n');
     const command = (typeof run.metadata.command === 'string' ? run.metadata.command : '')
       || run.summary
       || run.runId;
@@ -2766,22 +2756,8 @@ export default function ChatPage() {
             </div>
           )}
         </div>
-        {output ? (
-          <div className="file-preview-code-shell custom-scrollbar">
-            <SyntaxHighlighter
-              language={commandLanguage}
-              style={oneDark}
-              customStyle={{
-                margin: 0,
-                background: 'transparent',
-                fontSize: '12px',
-                lineHeight: '1.45',
-              }}
-              wrapLongLines
-            >
-              {output}
-            </SyntaxHighlighter>
-          </div>
+        {commandOutput && (commandOutput.stdout || commandOutput.stderr) ? (
+          <CommandOutput key={run.runId} stdout={commandOutput.stdout} stderr={commandOutput.stderr} />
         ) : run.status === 'streaming' ? (
           <div className="flex items-center gap-2 px-3 py-2 text-sm" style={{ color: 'var(--fg-tertiary)' }}>
             <Loader2 className="h-4 w-4 animate-spin" style={{ color: 'var(--icon-accent)' }} />

@@ -154,6 +154,12 @@ class SearchFilesTool(common._CodeTool):
         ignore_case = bool(kwargs.get("ignore_case", False))
         no_ignore = not bool(kwargs.get("respect_gitignore", True))
         hidden = bool(kwargs.get("include_hidden", False))
+        filter_notice = "\n".join(
+            message for enabled, message in (
+                (not no_ignore, "忽略文件被过滤"),
+                (not hidden, "隐藏文件被过滤"),
+            ) if enabled
+        )
         multiline = bool(kwargs.get("multiline", False))
         output = str(kwargs.get("output") or kwargs.get("output_mode") or "files")
         files_with_matches = output == "files"
@@ -211,7 +217,10 @@ class SearchFilesTool(common._CodeTool):
                         "matches": len(rg_payload.get("matches") or []),
                     },
                 )
-                return common._json(_shape_grep_payload(rg_payload, output=output, limit=limit, offset=offset))
+                payload = _shape_grep_payload(rg_payload, output=output, limit=limit, offset=offset)
+                if filter_notice:
+                    payload["notice"] = filter_notice
+                return common._json(payload)
             if fallback_reason and fallback_reason.startswith("ripgrep_invalid_regex:"):
                 return common._error("invalid_query", fallback_reason.split(":", 1)[1])
             if fallback_reason != "ripgrep_not_installed":
@@ -255,4 +264,6 @@ class SearchFilesTool(common._CodeTool):
                 "matches": len(payload.get("matches") or []),
             },
         )
+        if filter_notice and "error" not in payload:
+            payload["notice"] = filter_notice
         return common._json(payload)
