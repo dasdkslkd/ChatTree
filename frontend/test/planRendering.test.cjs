@@ -40,3 +40,56 @@ function testPlanCardsUseDirectDtoFields() {
 testPlanRenderingIsTypedAndTopLevel();
 testPlanCardsUseDirectDtoFields();
 console.log('plan rendering tests passed');
+
+const React = require('react');
+const ts = require('typescript');
+const { test } = require('node:test');
+
+test('计划卡片直接提交批注，等待期间禁用操作，历史卡片保留结果', async () => {
+  let feedbackDraft = '';
+  const filename = path.join(__dirname, '../src/components/transcript/items/PlanApprovalCard.tsx');
+  const module = { exports: {} };
+  const compiled = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+    fileName: filename,
+  }).outputText;
+  const imports = {
+    '@/lib/utils': { cn: (...classes) => classes.filter(Boolean).join(' ') },
+    '../../MarkdownContent': { default: () => null },
+  };
+  new Function('require', 'module', 'exports', compiled)(name => name in imports ? imports[name] : require(name), module, module.exports);
+  const item = { id: 'plan-approval:call-1', status: 'awaiting_approval', plan: '实施方案', feedback: null };
+  const rejected = [], approved = [];
+  const render = (props = {}) => {
+    return module.exports.PlanApprovalCard({ item, expanded: true, onExpandedChange() {}, feedbackDraft,
+      onFeedbackDraftChange: value => { feedbackDraft = value; },
+      onRejectPlan: (...args) => rejected.push(args), onApprovePlan: value => approved.push(value), ...props });
+  };
+  const find = (element, predicate) => {
+    if (!React.isValidElement(element)) return null;
+    if (predicate(element)) return element;
+    for (const child of React.Children.toArray(element.props.children)) {
+      const found = find(child, predicate);
+      if (found) return found;
+    }
+    return null;
+  };
+  const button = (tree, label) => find(tree, element => element.type === 'button' && React.Children.toArray(element.props.children).includes(label));
+  let tree = render();
+  assert.equal(button(tree, '提交修改意见').props.disabled, true);
+  find(tree, element => element.type === 'textarea').props.onChange({ target: { value: '  只保留最小实现\n先模拟执行  ' } });
+  tree = render();
+  await button(tree, '提交修改意见').props.onClick();
+  assert.deepEqual(rejected, [[item, '只保留最小实现\n先模拟执行']]);
+  button(tree, '接受计划').props.onClick();
+  assert.deepEqual(approved, [item]);
+  tree = render({ planActionPending: 'reject' });
+  assert.equal(find(tree, element => element.type === 'textarea').props.disabled, true);
+  assert.equal(button(tree, '提交修改意见').props.disabled, true);
+  for (const status of ['rejected', 'approved', 'superseded']) {
+    tree = render({ item: { ...item, status, feedback: '只保留最小实现' } });
+    assert.equal(find(tree, element => element.type === 'textarea'), null);
+    assert.equal(button(tree, '接受计划'), null);
+    assert.equal(button(tree, '提交修改意见'), null);
+  }
+});

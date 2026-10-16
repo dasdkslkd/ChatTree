@@ -627,6 +627,92 @@ def _records(runtime, run_id: str) -> list[dict]:
     return runtime.run_manager.read_records(run_id, 0)
 
 
+@pytest.mark.parametrize("clarify", [False, True])
+def test_plan_feedback_pauses_revises_and_approves_current_submission(http_v3_runtime, monkeypatch, clarify):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall
+    from backend.core.tools.plan_tools import register_plan_tools
+
+    runtime = http_v3_runtime
+    register_plan_tools(runtime.tool_manager, runtime.app.state.plan_ledger)
+    scenario = "test_plan_feedback"
+    runtime.mock_state.config["script"] = scenario
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("enter_plan_mode"), Finish("tool_calls")],
+        1: [ToolCall("exit_plan_mode", json.dumps({"plan": "先实现完整信号体系"})), Finish("tool_calls")],
+    })
+    conversation = _create_conversation(runtime, "计划批注与审批")
+    cid = conversation["id"]
+    run = _start_run(runtime, conversation, scenario, scenario, permission_mode="auto_approve")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    assembler = runtime.app.state.transcript_assembler
+    node_id = run["target_node_id"]
+    first = next(item for item in assembler.snapshot(cid, node_id)["items"] if item["type"] == "plan_approval")
+    assert runtime.mock_state.stream_request_count == 2
+    with pytest.raises(ValueError, match="active plan session"):
+        runtime.client.portal.call(lambda: runtime.app.state.plan_ledger.exit_plan_mode(
+            conversation_id=cid, node_id=node_id, run_id=run["run_id"], tool_call_id="replacement-without-review",
+        ))
+    feedback = "只做早市和午市预案，先完成最小可行版本。"
+    revised_plan = ToolCall("exit_plan_mode", json.dumps({
+        "plan": "每天早市和午市各生成一次预案，使用模拟账户执行。",
+    }))
+    steps = [
+        ("reject", {"feedback": feedback}, ToolCall("ask_user_question", json.dumps({
+            "questions": [{"question": "采用模拟执行还是实盘接口？", "options": []}],
+        })) if clarify else revised_plan, "plan_question" if clarify else "plan_approval"),
+    ]
+    if clarify:
+        steps.append(("answer", {"answers": ["先模拟执行"]}, revised_plan, "plan_approval"))
+    steps.append(("approve", {}, Content("已接受方案，开始实现。"), None))
+    current = first
+    for index, (action, body, segment, next_type) in enumerate(steps):
+        monkeypatch.setitem(SCENARIOS, scenario, {
+            0: [segment, Finish("tool_calls" if next_type else "stop")],
+        })
+        response = runtime.client.post(
+            f"/api/v1/conversations/{cid}/plans/{current['plan_id']}/{action}",
+            json={"tool_call_id": current["tool_call_id"], **body},
+        )
+        assert response.status_code == 200, response.text
+        patches = [json.loads(line[6:]) for line in response.text.splitlines()
+                   if line.startswith("data: ") and line != "data: [DONE]"]
+        assert patches[-1]["terminal"] is True
+        assert runtime.mock_state.stream_request_count == 3 + index
+        items = assembler.snapshot(cid, node_id)["items"]
+        old = next(item for item in items if item["id"] == first["id"])
+        assert old["status"] == "rejected"
+        assert old["feedback"] == feedback
+        assert not runtime.run_manager.list_active(conversation_id=cid)
+        request = runtime.mock_state.requests[-1]
+        assert all(message.get("tool_call_id") for message in request["messages"] if message["role"] == "tool")
+        latest_user = next(message for message in reversed(request["messages"]) if message["role"] == "user")
+        assert json.loads(latest_user["content"])["status"] == {"reject": "rejected", "answer": "answered", "approve": "approved"}[action]
+        if action == "reject":
+            assert json.loads(latest_user["content"])["feedback"] == feedback
+            assert any(op.get("item", {}).get("feedback") == feedback for op in patches[0]["operations"])
+        if next_type:
+            current = next(item for item in reversed(items) if item["type"] == next_type)
+            assert runtime.client.portal.call(runtime.app.state.plan_ledger.get_active_or_awaiting, cid) is not None
+            assert runtime.chat_manager.get_conversation(cid).nodes[node_id]["tool_permission_mode"] == "plan"
+            assert not {"edit", "shell"} & {tool["function"]["name"] for tool in request["tools"]}
+        if action == "answer":
+            assert next(item for item in items if item["type"] == "plan_question")["answers"] == ["先模拟执行"]
+        if next_type == "plan_approval":
+            stale = runtime.client.post(
+                f"/api/v1/conversations/{cid}/plans/{first['plan_id']}/approve",
+                json={"tool_call_id": first["tool_call_id"]},
+            )
+            assert stale.status_code == 400
+            assert runtime.mock_state.stream_request_count == 3 + index
+        if action == "approve":
+            assert next(item for item in items if item["id"] == current["id"])["status"] == "approved"
+            assert runtime.client.portal.call(runtime.app.state.plan_ledger.get_active_or_awaiting, cid) is None
+            assert runtime.chat_manager.get_conversation(cid).nodes[node_id]["tool_permission_mode"] == "auto_approve"
+            assert next(item for item in items if item["type"] == "assistant_answer")["content"] == "已接受方案，开始实现。"
+    assert TranscriptAssembler(runtime.persistence).snapshot(cid, node_id)["items"] == items
+    assert runtime.mock_state.errors == 0
+
+
 def _assert_cancelled_tool_run_closed(
     runtime,
     run: dict,

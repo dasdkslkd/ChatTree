@@ -16,8 +16,8 @@ interface TranscriptItemRendererProps extends TranscriptActionHandlers {
   item: TranscriptItem;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
-  questionDrafts: string[];
-  onQuestionDraftsChange: (drafts: string[]) => void;
+  drafts: string[];
+  onDraftsChange: (drafts: string[]) => void;
 }
 
 function UnknownTranscriptItem({ item }: { item: TranscriptItem }) {
@@ -104,8 +104,8 @@ export const TranscriptItemRenderer = memo(
     planErrorByItem,
     toolApprovalPending,
     toolApprovalErrorByItem,
-    questionDrafts,
-    onQuestionDraftsChange,
+    drafts,
+    onDraftsChange,
   }: TranscriptItemRendererProps) {
   switch (item.type) {
     case 'user_message':
@@ -136,8 +136,8 @@ export const TranscriptItemRenderer = memo(
       return (
         <PlanQuestionCard
           item={item}
-          drafts={questionDrafts}
-          onDraftsChange={onQuestionDraftsChange}
+          drafts={drafts}
+          onDraftsChange={onDraftsChange}
           onAnswerPlanQuestion={onAnswerPlanQuestion}
           planActionPending={planActionPending}
           planErrorByItem={planErrorByItem}
@@ -147,6 +147,8 @@ export const TranscriptItemRenderer = memo(
       return (
         <PlanApprovalCard
           item={item}
+          feedbackDraft={drafts[0]}
+          onFeedbackDraftChange={(value) => onDraftsChange([value])}
           expanded={expanded}
           onExpandedChange={onExpandedChange}
           onApprovePlan={onApprovePlan}
@@ -205,7 +207,7 @@ export const TranscriptItemRenderer = memo(
     // 行组件按 item 内容跳过重渲染：未变化的历史消息不再重建 Markdown/折叠等 DOM
     return prevProps.item === nextProps.item
       && prevProps.expanded === nextProps.expanded
-      && prevProps.questionDrafts === nextProps.questionDrafts
+      && prevProps.drafts === nextProps.drafts
       && prevProps.planActionPending === nextProps.planActionPending
       && prevProps.planErrorByItem === nextProps.planErrorByItem
       && prevProps.toolApprovalPending === nextProps.toolApprovalPending

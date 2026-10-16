@@ -116,6 +116,37 @@ function testCommandOutputKeepsFullTextInVirtualList() {
     elementCount ??= count;
     assert.equal(count, elementCount, '输出组件应交给现有虚拟列表按可见范围渲染');
   }
+  const previousAnimationFrame = globalThis.requestAnimationFrame;
+  const frames = [];
+  globalThis.requestAnimationFrame = (callback) => { frames.push(callback); return frames.length; };
+  try {
+    for (const [scrollHeight, clientHeight] of [[2000, 200], [20000, 1000]]) {
+      const scroller = { scrollHeight, clientHeight, scrollTop: scrollHeight - clientHeight };
+      viewport.scrollerRef(scroller);
+      viewport.onScroll({ currentTarget: scroller });
+      scroller.scrollHeight += clientHeight;
+      viewport.totalListHeightChanged();
+      frames.shift()();
+      assert.equal(scroller.scrollTop, scroller.scrollHeight, '底部新增日志后交给浏览器定位实际底部');
+      scroller.scrollTop = scroller.scrollHeight - clientHeight;
+      viewport.onScroll({ currentTarget: scroller });
+      viewport.totalListHeightChanged();
+      scroller.scrollTop -= clientHeight;
+      viewport.onScroll({ currentTarget: scroller });
+      const historyTop = scroller.scrollTop;
+      frames.shift()();
+      assert.equal(scroller.scrollTop, historyTop, '待执行的贴底回调应尊重用户最新的上翻状态');
+      scroller.scrollTop = scroller.scrollHeight - clientHeight;
+      viewport.onScroll({ currentTarget: scroller });
+      scroller.scrollHeight += clientHeight;
+      viewport.totalListHeightChanged();
+      frames.shift()();
+      assert.equal(scroller.scrollTop, scroller.scrollHeight, '回到底部后恢复跟随');
+    }
+  } finally {
+    if (previousAnimationFrame === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = previousAnimationFrame;
+  }
 }
 
 function main() {

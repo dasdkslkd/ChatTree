@@ -106,16 +106,7 @@ class TranscriptAssembler:
             for result in tool_results
             if result.get("tool_call_id")
         }
-        plan_by_question = {
-            str(plan.get("question_tool_call_id")): plan
-            for plan in plans
-            if plan.get("question_tool_call_id")
-        }
-        plan_by_exit = {
-            str(plan.get("exit_tool_call_id")): plan
-            for plan in plans
-            if plan.get("exit_tool_call_id")
-        }
+        plans_by_id = {str(plan["id"]): plan for plan in plans}
         runs_by_node = defaultdict(list)
         for run in runs:
             target = run.get("target_node_id") or run.get("anchor_node_id")
@@ -141,8 +132,7 @@ class TranscriptAssembler:
                 messages=messages.get(node_id_value, []),
                 tool_calls=tool_calls.get(node_id_value, []),
                 result_by_call_id=result_by_call_id,
-                plans_by_question=plan_by_question,
-                plans_by_exit=plan_by_exit,
+                plans_by_id=plans_by_id,
                 runs=node_runs,
                 task_notifications=notifications_by_node.get(node_id_value, []),
                 stream=active_stream_by_node.get(node_id_value),
@@ -295,8 +285,7 @@ class TranscriptAssembler:
             messages=messages,
             tool_calls=calls,
             result_by_call_id=result_by_call_id,
-            plans_by_question={},
-            plans_by_exit={},
+            plans_by_id={},
             runs=[run_view],
             task_notifications=[],
             stream=state,
@@ -473,16 +462,7 @@ class TranscriptAssembler:
             messages=messages,
             tool_calls=calls,
             result_by_call_id=result_by_call_id,
-            plans_by_question={
-                str(plan.get("question_tool_call_id")): plan
-                for plan in plans
-                if plan.get("question_tool_call_id")
-            },
-            plans_by_exit={
-                str(plan.get("exit_tool_call_id")): plan
-                for plan in plans
-                if plan.get("exit_tool_call_id")
-            },
+            plans_by_id={str(plan["id"]): plan for plan in plans},
             runs=runs,
             task_notifications=task_notifications,
             stream=stream,
@@ -538,8 +518,7 @@ class TranscriptAssembler:
         messages: list[dict[str, Any]],
         tool_calls: list[dict[str, Any]],
         result_by_call_id: dict[str, dict[str, Any]],
-        plans_by_question: dict[str, dict[str, Any]],
-        plans_by_exit: dict[str, dict[str, Any]],
+        plans_by_id: dict[str, dict[str, Any]],
         runs: list[dict[str, Any]],
         task_notifications: list[dict[str, Any]],
         stream: dict[str, Any] | None = None,
@@ -547,6 +526,17 @@ class TranscriptAssembler:
     ) -> list[dict[str, Any]]:
         node_id = str(node["id"] if isinstance(node, dict) else node["id"])
         tool_calls = [call for call in tool_calls if not is_housekeeping_tool(str(call.get("name") or ""))]
+        result_by_call_id = dict(result_by_call_id)
+        for message in messages:
+            if message.get("role") != "user" or not message.get("hidden"):
+                continue
+            action = self._load_json(message.get("content"))
+            if isinstance(action, dict) and action.get("plan_id") and action.get("tool_call_id") in result_by_call_id:
+                call_id = action["tool_call_id"]
+                result_by_call_id[call_id] = {
+                    **result_by_call_id[call_id],
+                    "output_preview": message["content"],
+                }
         items: list[dict[str, Any]] = []
         items.extend(
             self._user_item(conversation_id, node, message)
@@ -628,7 +618,7 @@ class TranscriptAssembler:
                     conversation_id,
                     call,
                     result,
-                    plans_by_question.get(str(call.get("id") or "")),
+                    plans_by_id.get(self._tool_result_payload(result).get("plan_id")),
                 ))
             elif kind == "plan_approval":
                 append_process_item()
@@ -636,7 +626,7 @@ class TranscriptAssembler:
                     conversation_id,
                     call,
                     result,
-                    plans_by_exit.get(str(call.get("id") or "")),
+                    plans_by_id.get(self._tool_result_payload(result).get("plan_id")),
                 ))
             elif kind == "tool_approval":
                 append_process_item()
@@ -1181,6 +1171,11 @@ class TranscriptAssembler:
             status = "rejected"
         elif status != "awaiting_approval":
             status = "awaiting_approval" if result is None else "approved"
+        if status == "awaiting_approval" and plan is not None:
+            if plan.get("exit_tool_call_id") != call["id"]:
+                status = "superseded"
+            elif plan.get("status") == "approved":
+                status = "approved"
         return {
             "type": "plan_approval",
             "id": f"plan-approval:{call['id']}",

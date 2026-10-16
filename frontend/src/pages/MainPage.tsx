@@ -1699,15 +1699,15 @@ export default function ChatPage() {
     await runPlanActionStream(
       'approve',
       item,
-      (conversationId, signal) => messageApi.approvePlan(conversationId, item.plan_id, { signal }),
+      (conversationId, signal) => messageApi.approvePlan(conversationId, item.plan_id, item.tool_call_id, { signal }),
     );
   }, [runPlanActionStream]);
 
-  const handleRejectPlan = useCallback(async (item: PlanApprovalItem) => {
+  const handleRejectPlan = useCallback(async (item: PlanApprovalItem, feedback: string) => {
     await runPlanActionStream(
       'reject',
       item,
-      (conversationId, signal) => messageApi.rejectPlan(conversationId, item.plan_id, '', { signal }),
+      (conversationId, signal) => messageApi.rejectPlan(conversationId, item.plan_id, item.tool_call_id, feedback, { signal }),
     );
   }, [runPlanActionStream]);
 
@@ -1715,7 +1715,7 @@ export default function ChatPage() {
     await runPlanActionStream(
       'answer',
       item,
-      (conversationId, signal) => messageApi.answerPlanQuestion(conversationId, item.plan_id, answers, { signal }),
+      (conversationId, signal) => messageApi.answerPlanQuestion(conversationId, item.plan_id, item.tool_call_id, answers, { signal }),
     );
   }, [runPlanActionStream]);
 

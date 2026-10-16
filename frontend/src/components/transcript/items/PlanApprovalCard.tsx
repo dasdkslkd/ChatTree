@@ -1,18 +1,21 @@
 import { Check, ChevronRight, ClipboardList, Loader2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import MarkdownContent from '../../MarkdownContent';
-import type { PlanApprovalItem, TranscriptPlanActionHandler } from '../../../types/transcript';
+import type { PlanApprovalItem, TranscriptPlanActionHandler, TranscriptPlanRejectHandler } from '../../../types/transcript';
 
 function statusLabel(status: string | null | undefined, pending: string | null): string {
-  if (pending === 'approve') return '实现中';
-  if (pending === 'reject') return '处理中';
   if (status === 'approved') return '已批准';
   if (status === 'rejected') return '已要求修改';
+  if (status === 'superseded') return '已被替代';
+  if (pending === 'approve') return '实现中';
+  if (pending === 'reject') return '修改中';
   return '等待批准';
 }
 
 export function PlanApprovalCard({
   item,
+  feedbackDraft,
+  onFeedbackDraftChange,
   expanded,
   onExpandedChange,
   onApprovePlan,
@@ -21,10 +24,12 @@ export function PlanApprovalCard({
   planErrorByItem = {},
 }: {
   item: PlanApprovalItem;
+  feedbackDraft: string;
+  onFeedbackDraftChange: (value: string) => void;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   onApprovePlan?: TranscriptPlanActionHandler;
-  onRejectPlan?: TranscriptPlanActionHandler;
+  onRejectPlan?: TranscriptPlanRejectHandler;
   planActionPending?: string | null;
   planErrorByItem?: Record<string, string>;
 }) {
@@ -62,38 +67,53 @@ export function PlanApprovalCard({
           </div>
         )}
         {item.feedback && (
-          <div className="text-xs break-words" style={{ color: 'var(--fg-tertiary)' }}>{item.feedback}</div>
+          <div className="text-xs whitespace-pre-wrap break-words" style={{ color: 'var(--fg-tertiary)' }}>{item.feedback}</div>
         )}
         {awaiting && expanded && (
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <button
-              type="button"
-              className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+          <div className="flex flex-col gap-2 pt-1">
+            <textarea
+              aria-label="计划修改意见"
+              value={feedbackDraft}
+              onChange={(event) => onFeedbackDraftChange(event.target.value)}
+              disabled={planActionPending !== null}
+              placeholder="填写需要调整的目标、范围或实现方式…"
+              className="min-h-[72px] w-full resize-y rounded-md px-2.5 py-2 text-sm outline-none"
               style={{
-                borderColor: 'var(--border)',
-                background: 'var(--bg-button-secondary)',
+                border: '0.5px solid var(--border)',
+                background: 'var(--bg-input)',
                 color: 'var(--fg-85)',
               }}
-              onClick={() => onApprovePlan?.(item)}
-              disabled={planActionPending !== null}
-            >
-              {planActionPending === 'approve' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-              批准
-            </button>
-            <button
-              type="button"
-              className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
-              style={{
-                borderColor: 'var(--border)',
-                background: 'var(--bg-button-secondary)',
-                color: 'var(--fg-secondary)',
-              }}
-              onClick={() => onRejectPlan?.(item)}
-              disabled={planActionPending !== null}
-            >
-              <X className="h-3.5 w-3.5" />
-              要求修改
-            </button>
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+                style={{
+                  borderColor: 'var(--border)',
+                  background: 'var(--bg-button-secondary)',
+                  color: 'var(--fg-85)',
+                }}
+                onClick={() => onApprovePlan?.(item)}
+                disabled={planActionPending !== null}
+              >
+                {planActionPending === 'approve' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                接受计划
+              </button>
+              <button
+                type="button"
+                className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+                style={{
+                  borderColor: 'var(--border)',
+                  background: 'var(--bg-button-secondary)',
+                  color: 'var(--fg-secondary)',
+                }}
+                onClick={() => onRejectPlan?.(item, feedbackDraft.trim())}
+                disabled={planActionPending !== null || !feedbackDraft.trim()}
+              >
+                <X className="h-3.5 w-3.5" />
+                提交修改意见
+              </button>
+            </div>
           </div>
         )}
         {planErrorByItem[item.id] && <div className="text-xs" style={{ color: 'var(--destructive)' }}>{planErrorByItem[item.id]}</div>}

@@ -69,10 +69,7 @@ class PlanLedger:
             raise ValueError("questions is required")
         async with self._lock:
             record = self._repository.get_active_or_awaiting(conversation_id)
-            if record is None or record.get("status") not in (
-                PlanStatus.ACTIVE.value,
-                PlanStatus.AWAITING_QUESTION.value,
-            ):
+            if record is None or record.get("status") != PlanStatus.ACTIVE.value:
                 raise ValueError("active plan session is required")
             updated = self._repository.ask_question(
                 conversation_id,
@@ -97,10 +94,7 @@ class PlanLedger:
             raise ValueError("tool_call_id is required")
         async with self._lock:
             record = self._repository.get_active_or_awaiting(conversation_id)
-            if record is None or record.get("status") not in (
-                PlanStatus.ACTIVE.value,
-                PlanStatus.AWAITING_APPROVAL.value,
-            ):
+            if record is None or record.get("status") != PlanStatus.ACTIVE.value:
                 raise ValueError("active plan session is required")
             updated = self._repository.await_approval(
                 conversation_id,
@@ -116,6 +110,7 @@ class PlanLedger:
         *,
         conversation_id: str,
         plan_id: str,
+        tool_call_id: str,
         answers: Sequence[str],
     ) -> PlanSession:
         if not answers:
@@ -124,8 +119,11 @@ class PlanLedger:
             record = self._repository.get_plan(conversation_id, plan_id)
             if record is None:
                 raise PlanNotFoundError(plan_id)
-            if record.get("status") != PlanStatus.AWAITING_QUESTION.value:
-                raise ValueError("plan must be awaiting question")
+            if (
+                record.get("status") != PlanStatus.AWAITING_QUESTION.value
+                or record.get("question_tool_call_id") != tool_call_id
+            ):
+                raise ValueError("该计划问题已失效，请查看最新提问。")
             updated_record = self._repository.answer_question(
                 conversation_id,
                 plan_id,
@@ -137,14 +135,18 @@ class PlanLedger:
         *,
         conversation_id: str,
         plan_id: str,
+        tool_call_id: str,
         approved_run_id: Optional[str] = None,
     ) -> PlanSession:
         async with self._lock:
             record = self._repository.get_plan(conversation_id, plan_id)
             if record is None:
                 raise PlanNotFoundError(plan_id)
-            if record.get("status") != PlanStatus.AWAITING_APPROVAL.value:
-                raise ValueError("plan must be awaiting approval")
+            if (
+                record.get("status") != PlanStatus.AWAITING_APPROVAL.value
+                or record.get("exit_tool_call_id") != tool_call_id
+            ):
+                raise ValueError("该计划提交已失效，请查看最新计划。")
             updated_record = self._repository.approve_plan(
                 conversation_id,
                 plan_id,
@@ -167,17 +169,21 @@ class PlanLedger:
             )
             return self._session_from_record(record)
 
-    async def reject_plan(self, *, conversation_id: str, plan_id: str, feedback: str = "") -> PlanSession:
+    async def reject_plan(
+        self, *, conversation_id: str, plan_id: str, tool_call_id: str,
+    ) -> PlanSession:
         async with self._lock:
             record = self._repository.get_plan(conversation_id, plan_id)
             if record is None:
                 raise PlanNotFoundError(plan_id)
-            if record.get("status") != PlanStatus.AWAITING_APPROVAL.value:
-                raise ValueError("plan must be awaiting approval")
+            if (
+                record.get("status") != PlanStatus.AWAITING_APPROVAL.value
+                or record.get("exit_tool_call_id") != tool_call_id
+            ):
+                raise ValueError("该计划提交已失效，请查看最新计划。")
             updated_record = self._repository.reject_plan(
                 conversation_id,
                 plan_id,
-                feedback=feedback,
             )
             return self._session_from_record(updated_record)
 

@@ -95,7 +95,7 @@ export interface PlanApprovalItem extends TranscriptItemBase {
   run_id: NullableId;
   plan_id: string;
   tool_call_id: string;
-  status: 'awaiting_approval' | 'approved' | 'rejected';
+  status: 'awaiting_approval' | 'approved' | 'rejected' | 'superseded';
   plan: string;
   feedback: string | null;
 }
@@ -208,6 +208,7 @@ export interface TranscriptPatch {
 }
 
 export type TranscriptPlanActionHandler = (item: PlanApprovalItem) => void | Promise<void>;
+export type TranscriptPlanRejectHandler = (item: PlanApprovalItem, feedback: string) => void | Promise<void>;
 export type TranscriptPlanQuestionAnswerHandler = (item: PlanQuestionItem, answers: string[]) => void | Promise<void>;
 export type TranscriptToolApprovalActionHandler = (item: ToolApprovalItem) => void | Promise<void>;
 export type TranscriptCopyHandler = (item: TranscriptItem, text: string) => void | Promise<void>;
@@ -216,7 +217,7 @@ export type TranscriptUserMessageDeleteHandler = (item: UserMessageItem) => void
 
 export interface TranscriptActionHandlers {
   onApprovePlan?: TranscriptPlanActionHandler;
-  onRejectPlan?: TranscriptPlanActionHandler;
+  onRejectPlan?: TranscriptPlanRejectHandler;
   onAnswerPlanQuestion?: TranscriptPlanQuestionAnswerHandler;
   onApproveTool?: TranscriptToolApprovalActionHandler;
   onRejectTool?: TranscriptToolApprovalActionHandler;

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.api.dependencies import (
     get_chat_manager,
@@ -36,12 +36,16 @@ from .messages import build_run_event_data
 router = APIRouter()
 
 
-class PlanAnswerRequest(BaseModel):
+class PlanActionRequest(BaseModel):
+    tool_call_id: str
+
+
+class PlanAnswerRequest(PlanActionRequest):
     answers: list[str]
 
 
-class PlanRejectRequest(BaseModel):
-    feedback: str = ""
+class PlanRejectRequest(PlanActionRequest):
+    feedback: str = Field(min_length=1)
 
 
 def _format_sse_data(payload: dict[str, Any] | str) -> str:
@@ -96,8 +100,7 @@ def _write_plan_action_result(
     call: dict[str, Any],
     payload: dict[str, Any],
 ) -> Message:
-    tool_call_id = str(call["id"])
-    output = json.dumps(payload, ensure_ascii=False)
+    output = json.dumps({"tool_call_id": str(call["id"]), **payload}, ensure_ascii=False)
     return Message({
         "id": str(uuid4()),
         "role": "user",
@@ -144,8 +147,6 @@ async def _plan_action_stream(
     *,
     conversation_id: str,
     node_id: str,
-    call: dict[str, Any],
-    tool_message: Message,
     first_patch: dict[str, Any],
     run: RunRecord,
     chat_manager: ChatManager,
@@ -167,7 +168,6 @@ async def _plan_action_stream(
             hidden_user_message=True,
             suppress_user_message=True,
             append_to_existing_node=True,
-            continuation_messages=[tool_message],
             run_id=run.run_id,
         ):
             chunk_status = str(
@@ -190,14 +190,11 @@ async def _plan_action_stream(
         final_error = None if final_status == RunStatus.CANCELLED else str(exc) or exc.__class__.__name__
         await run_manager.finish_run(run.run_id, final_status, final_error)
         raise
-    terminal_from_revision = int(
-        (run_manager.get_run(run.run_id) or {}).get("stream_revision") or 0
-    )
     await run_manager.finish_run(run.run_id, final_status, final_error)
-    for payload in run_manager.read_events(run.run_id, terminal_from_revision):
-        patch = patch_session.feed(payload)
-        if patch is not None:
-            yield _format_sse_data(patch)
+    patch_session.restore(run_manager.timeline_snapshot(run.run_id))
+    patch = patch_session.restored_patch()
+    if patch is not None:
+        yield _format_sse_data(patch)
     yield _format_sse_data("[DONE]")
 
 
@@ -243,7 +240,7 @@ async def _start_plan_action_response(
     action: str,
     plan: Any,
     call: dict[str, Any],
-    tool_message: Message,
+    continuation_message: Message,
     item_id: str,
     ledger: PlanLedger,
     chat_manager: ChatManager,
@@ -267,7 +264,7 @@ async def _start_plan_action_response(
         provider_id=provider_id,
         model_id=model_id,
         permission_mode=permission_mode,
-        continuation_message=tool_message,
+        continuation_message=continuation_message,
     )
     if action == "approve":
         await ledger.update_approved_run_id(
@@ -285,8 +282,6 @@ async def _start_plan_action_response(
         _plan_action_stream(
             conversation_id=conversation_id,
             node_id=node_id,
-            call=call,
-            tool_message=tool_message,
             first_patch=first_patch,
             run=run,
             chat_manager=chat_manager,
@@ -322,13 +317,14 @@ async def answer_plan_question(
         plan = await ledger.get_plan(conversation_id, plan_id)
         if plan is None:
             raise PlanNotFoundError(plan_id)
-        call = _tool_call_for_plan(persistence, conversation_id, plan.question_tool_call_id)
+        call = _tool_call_for_plan(persistence, conversation_id, body.tool_call_id)
         await ledger.answer_question(
             conversation_id=conversation_id,
             plan_id=plan_id,
+            tool_call_id=body.tool_call_id,
             answers=body.answers,
         )
-        tool_message = _write_plan_action_result(
+        continuation_message = _write_plan_action_result(
             call,
             {
                 "plan_id": plan_id,
@@ -342,7 +338,7 @@ async def answer_plan_question(
             action="answer",
             plan=plan,
             call=call,
-            tool_message=tool_message,
+            continuation_message=continuation_message,
             item_id=f"plan-question:{call['id']}",
             ledger=ledger,
             chat_manager=chat_manager,
@@ -361,6 +357,7 @@ async def answer_plan_question(
 async def approve_plan(
     conversation_id: str,
     plan_id: str,
+    body: PlanActionRequest,
     ledger: PlanLedger = Depends(get_plan_ledger),
     persistence: SQLitePersistence = Depends(get_persistence),
     assembler: TranscriptAssembler = Depends(get_transcript_assembler),
@@ -371,9 +368,9 @@ async def approve_plan(
         plan = await ledger.get_plan(conversation_id, plan_id)
         if plan is None:
             raise PlanNotFoundError(plan_id)
-        call = _tool_call_for_plan(persistence, conversation_id, plan.exit_tool_call_id)
-        await ledger.approve_plan(conversation_id=conversation_id, plan_id=plan_id)
-        tool_message = _write_plan_action_result(
+        call = _tool_call_for_plan(persistence, conversation_id, body.tool_call_id)
+        await ledger.approve_plan(conversation_id=conversation_id, plan_id=plan_id, tool_call_id=body.tool_call_id)
+        continuation_message = _write_plan_action_result(
             call,
             {
                 "plan_id": plan_id,
@@ -386,7 +383,7 @@ async def approve_plan(
             action="approve",
             plan=plan,
             call=call,
-            tool_message=tool_message,
+            continuation_message=continuation_message,
             item_id=f"plan-approval:{call['id']}",
             ledger=ledger,
             chat_manager=chat_manager,
@@ -416,13 +413,13 @@ async def reject_plan(
         plan = await ledger.get_plan(conversation_id, plan_id)
         if plan is None:
             raise PlanNotFoundError(plan_id)
-        call = _tool_call_for_plan(persistence, conversation_id, plan.exit_tool_call_id)
+        call = _tool_call_for_plan(persistence, conversation_id, body.tool_call_id)
         await ledger.reject_plan(
             conversation_id=conversation_id,
             plan_id=plan_id,
-            feedback=body.feedback,
+            tool_call_id=body.tool_call_id,
         )
-        tool_message = _write_plan_action_result(
+        continuation_message = _write_plan_action_result(
             call,
             {
                 "plan_id": plan_id,
@@ -436,7 +433,7 @@ async def reject_plan(
             action="reject",
             plan=plan,
             call=call,
-            tool_message=tool_message,
+            continuation_message=continuation_message,
             item_id=f"plan-approval:{call['id']}",
             ledger=ledger,
             chat_manager=chat_manager,

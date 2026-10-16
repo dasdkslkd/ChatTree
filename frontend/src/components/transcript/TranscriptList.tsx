@@ -268,7 +268,7 @@ export function TranscriptList({
   );
   const virtuoso = useRef<VirtuosoHandle>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [questionDrafts, setQuestionDrafts] = useState<Record<string, string[]>>({});
+  const [participationDrafts, setParticipationDrafts] = useState<Record<string, string[]>>({});
   const rows = useMemo(() => transcriptRows(groups, expanded), [groups, expanded]);
   const changeExpanded = (key: string, value: boolean) => setExpanded((state) => ({ ...state, [key]: value }));
   const scrollToBottom = useCallback(() => {
@@ -304,8 +304,10 @@ export function TranscriptList({
         item={item}
         expanded={expanded[item.id] ?? (item.type === 'plan_approval' && item.status === 'awaiting_approval')}
         onExpandedChange={(value) => setExpanded((state) => ({ ...state, [item.id]: value }))}
-        questionDrafts={questionDrafts[item.id] ?? (item.type === 'plan_question' ? item.questions.map(() => '') : EMPTY_DRAFTS)}
-        onQuestionDraftsChange={(drafts) => setQuestionDrafts((state) => ({ ...state, [item.id]: drafts }))}
+        drafts={participationDrafts[item.id] ?? (
+          item.type === 'plan_question' ? item.questions.map(() => '') : item.type === 'plan_approval' ? [''] : EMPTY_DRAFTS
+        )}
+        onDraftsChange={(drafts) => setParticipationDrafts((state) => ({ ...state, [item.id]: drafts }))}
         onApprovePlan={onApprovePlan}
         onRejectPlan={onRejectPlan}
         onAnswerPlanQuestion={onAnswerPlanQuestion}
@@ -322,7 +324,7 @@ export function TranscriptList({
         toolApprovalErrorByItem={toolApprovalErrorByItem}
       />
     ),
-    [expanded, questionDrafts, onApprovePlan, onRejectPlan, onAnswerPlanQuestion, onApproveTool, onRejectTool, onCopyItem, onEditUserMessage, onDeleteUserMessage, onRetry, onEditBranchAnswer, planActionPending, planErrorByItem, toolApprovalPending, toolApprovalErrorByItem],
+    [expanded, participationDrafts, onApprovePlan, onRejectPlan, onAnswerPlanQuestion, onApproveTool, onRejectTool, onCopyItem, onEditUserMessage, onDeleteUserMessage, onRetry, onEditBranchAnswer, planActionPending, planErrorByItem, toolApprovalPending, toolApprovalErrorByItem],
   );
 
   if (items.length === 0 && pendingUserItems.length === 0) {

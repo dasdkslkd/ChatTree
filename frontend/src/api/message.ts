@@ -108,27 +108,30 @@ export const messageApi = {
   answerPlanQuestion: async function* (
     conversationId: string,
     planId: string,
+    toolCallId: string,
     answers: string[],
     options: PlanActionStreamOptions = {},
   ): AsyncGenerator<TranscriptPatch, void> {
-    yield* postPlanActionStream(conversationId, planId, 'answer', { answers }, options);
+    yield* postPlanActionStream(conversationId, planId, 'answer', { tool_call_id: toolCallId, answers }, options);
   },
 
   approvePlan: async function* (
     conversationId: string,
     planId: string,
+    toolCallId: string,
     options: PlanActionStreamOptions = {},
   ): AsyncGenerator<TranscriptPatch, void> {
-    yield* postPlanActionStream(conversationId, planId, 'approve', {}, options);
+    yield* postPlanActionStream(conversationId, planId, 'approve', { tool_call_id: toolCallId }, options);
   },
 
   rejectPlan: async function* (
     conversationId: string,
     planId: string,
-    feedback = '',
+    toolCallId: string,
+    feedback: string,
     options: PlanActionStreamOptions = {},
   ): AsyncGenerator<TranscriptPatch, void> {
-    yield* postPlanActionStream(conversationId, planId, 'reject', { feedback }, options);
+    yield* postPlanActionStream(conversationId, planId, 'reject', { tool_call_id: toolCallId, feedback }, options);
   },
 
   approveTool: async (

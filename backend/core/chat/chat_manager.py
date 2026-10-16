@@ -1229,7 +1229,6 @@ class ChatManager:
         task_context_mode: Optional[str] = None,
         hidden_user_message: bool = False,
         run_id: Optional[str] = None,
-        continuation_messages: Optional[List[Message]] = None,
         suppress_user_message: bool = False,
         append_to_existing_node: bool = False,
         reserved_node_id: Optional[str] = None,
@@ -1388,8 +1387,6 @@ class ChatManager:
                 model_route=model_route,
             )
         self._insert_context_before_history(messages, refer_context_messages)
-        if continuation_messages:
-            self._apply_continuation_messages(messages, continuation_messages)
 
         workspace_context = normalize_workspace(
             preview.metadata.get("workspace"),
@@ -1803,6 +1800,10 @@ class ChatManager:
                         complete_chunk["error"] = error_message
                 provider_duration_ms = (perf_counter() - provider_started) * 1000.0
                 provider_estimated_output_tokens = provider_content_tokens + provider_reasoning_tokens
+                if round_tool_calls:
+                    provider_estimated_output_tokens += self._rough_token_count_for_messages([
+                        {"tool_calls": round_tool_calls},
+                    ]) - 4  # 输出只计工具调用本身，不重复计入消息封装开销。
                 provider_usage_output_tokens = _usage_output_tokens(round_usage_info)
                 provider_output_tokens = provider_usage_output_tokens or provider_estimated_output_tokens
                 provider_tpm = (
@@ -2339,8 +2340,7 @@ class ChatManager:
                             "terminal_reason": "awaiting_plan_approval",
                         }
                         pending_terminal_chunks.append(complete_chunk)
-                    loop_finished = True
-                    continue
+                    break
 
 
         except Exception as e:
@@ -2453,32 +2453,6 @@ class ChatManager:
             index += 1
         messages[index:index] = context_messages
 
-    def _apply_continuation_messages(
-        self,
-        messages: list[Message],
-        continuation_messages: list[Message],
-    ) -> None:
-        for continuation in continuation_messages:
-            tool_call_id = str(continuation.get("tool_call_id") or "")
-            name = str(continuation.get("name") or "")
-            replacement = {
-                "role": "tool",
-                "content": str(continuation.get("model_visible_content") or continuation.get("content") or ""),
-                "tool_call_id": tool_call_id,
-                "name": name,
-            }
-            for index in range(len(messages) - 1, -1, -1):
-                message = messages[index]
-                if (
-                    str(message.get("role") or "") == "tool"
-                    and str(message.get("tool_call_id") or "") == tool_call_id
-                    and (not name or str(message.get("name") or "") == name)
-                ):
-                    messages[index] = Message(replacement)
-                    break
-            else:
-                messages.append(Message(replacement))
-
     def _permission_mode_after_plan_tools(self, tool_messages: list[Message], current_mode: str) -> str:
         mode = normalize_permission_mode(current_mode)
         for message in tool_messages:
@@ -2491,9 +2465,6 @@ class ChatManager:
             elif name == "exit_plan_mode" and payload.get("status") == "awaiting_approval":
                 mode = "plan"
         return mode
-
-    def _plan_tool_paused_turn(self, tool_messages: list[Message]) -> bool:
-        return has_blocking_plan_participation_result(tool_messages)
 
     async def _needs_plan_mode_nudge(self, conversation_id: str, permission_mode: Any) -> bool:
         if normalize_permission_mode(permission_mode) != "plan":
@@ -2779,7 +2750,11 @@ class ChatManager:
         total_tokens = 0
         for message in messages:
             content = message.get("content") or ""
-            blocks = content if isinstance(content, list) else [{"type": "text", "text": str(content)}]
+            blocks = list(content) if isinstance(content, list) else [{"type": "text", "text": str(content)}]
+            if reasoning := message.get("reasoning"):
+                blocks.append({"type": "text", "text": reasoning})
+            for call in message.get("tool_calls") or []:
+                blocks.append({"type": "text", "text": json.dumps(call["function"], ensure_ascii=False)})
             total_tokens += 4
             for block in blocks:
                 if block["type"] == "image_url":

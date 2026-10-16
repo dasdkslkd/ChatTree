@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Iterable
@@ -30,6 +31,7 @@ class RunJournal:
             else resolve_chattree_home() / "conversations"
         )
         self._state_by_path: dict[Path, RunEventSequence] = {}
+        self._lock = threading.RLock()
 
     def path_for(self, conversation_id: str, run_id: str) -> Path:
         safe_conversation = self._safe_id(conversation_id, "conversation_id")
@@ -75,33 +77,34 @@ class RunJournal:
         records: Iterable[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         path = self.path_for(conversation_id, run_id)
-        if path.exists() or path in self._state_by_path:
-            raise ValueError(f"run journal already exists for {run_id}")
-        rows: list[list[Any]] = []
-        sequence = RunEventSequence()
-        with sequence.batch():
-            for index, record in enumerate(records):
-                row = encode_record_row(index, record)
-                sequence.append(row)
-                rows.append(row)
-        if not rows or rows[0][1] != "run_opened":
-            raise ValueError("run journal must be created with run_opened")
+        with self._lock:
+            if path.exists() or path in self._state_by_path:
+                raise ValueError(f"run journal already exists for {run_id}")
+            rows: list[list[Any]] = []
+            sequence = RunEventSequence()
+            with sequence.batch():
+                for index, record in enumerate(records):
+                    row = encode_record_row(index, record)
+                    sequence.append(row)
+                    rows.append(row)
+            if not rows or rows[0][1] != "run_opened":
+                raise ValueError("run journal must be created with run_opened")
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.parent / f".{run_id}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        try:
-            with tmp_path.open("x", encoding="utf-8", newline="\n") as handle:
-                for row in rows:
-                    handle.write(self._json(row) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, path)
-            self._sync_directory(path.parent)
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                tmp_path.unlink()
-        self._state_by_path[path] = sequence
-        return [decode_record_row(row) for row in rows]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.parent / f".{run_id}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            try:
+                with tmp_path.open("x", encoding="utf-8", newline="\n") as handle:
+                    for row in rows:
+                        handle.write(self._json(row) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, path)
+                self._sync_directory(path.parent)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    tmp_path.unlink()
+            self._state_by_path[path] = sequence
+            return [decode_record_row(row) for row in rows]
 
     def append_record(
         self,
@@ -127,32 +130,33 @@ class RunJournal:
         durable: bool = False,
     ) -> list[dict[str, Any]]:
         path = self.path_for(conversation_id, run_id)
-        sequence = self._state_by_path.get(path)
-        if sequence is None:
-            if not path.exists():
-                raise FileNotFoundError(path)
-            self._read_rows(path)
-            sequence = self._state_by_path[path]
+        with self._lock:
+            sequence = self._state_by_path.get(path)
+            if sequence is None:
+                if not path.exists():
+                    raise FileNotFoundError(path)
+                self._read_rows(path)
+                sequence = self._state_by_path[path]
 
-        rows: list[list[Any]] = []
-        with sequence.batch():
-            for record in records:
-                row = encode_record_row(sequence.next_index, record)
-                sequence.append(row)
-                rows.append(row)
-            if not rows:
-                return []
-            with path.open("a", encoding="utf-8", newline="\n") as handle:
-                for row in rows:
-                    handle.write(self._json(row) + "\n")
-                if durable:
-                    handle.flush()
-                    os.fsync(handle.fileno())
-        return [decode_record_row(row) for row in rows]
+            rows: list[list[Any]] = []
+            with sequence.batch():
+                for record in records:
+                    row = encode_record_row(sequence.next_index, record)
+                    sequence.append(row)
+                    rows.append(row)
+                if not rows:
+                    return []
+                with path.open("a", encoding="utf-8", newline="\n") as handle:
+                    for row in rows:
+                        handle.write(self._json(row) + "\n")
+                    if durable:
+                        handle.flush()
+                        os.fsync(handle.fileno())
+            return [decode_record_row(row) for row in rows]
 
     def flush(self, conversation_id: str, run_id: str) -> None:
         path = self.path_for(conversation_id, run_id)
-        with path.open("a", encoding="utf-8", newline="\n") as handle:
+        with self._lock, path.open("a", encoding="utf-8", newline="\n") as handle:
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -165,25 +169,27 @@ class RunJournal:
         if record.get("record_type", record.get("event_type")) != "run_finished":
             raise ValueError("terminal journal record must be run_finished")
         path = self.path_for(conversation_id, run_id)
-        if path.exists():
-            rows = self._read_rows(path)
-            if rows and rows[-1][1] == "run_finished":
-                candidate = encode_record_row(int(rows[-1][0]), record)
-                if candidate == rows[-1]:
-                    return decode_record_row(rows[-1])
-                raise ValueError("conflicting terminal journal record")
-        return self.append_record(
-            conversation_id,
-            run_id,
-            record,
-            durable=True,
-        )
+        with self._lock:
+            if path.exists():
+                rows = self._read_rows(path)
+                if rows and rows[-1][1] == "run_finished":
+                    candidate = encode_record_row(int(rows[-1][0]), record)
+                    if candidate == rows[-1]:
+                        return decode_record_row(rows[-1])
+                    raise ValueError("conflicting terminal journal record")
+            return self.append_record(
+                conversation_id,
+                run_id,
+                record,
+                durable=True,
+            )
 
     def read_rows(self, conversation_id: str, run_id: str) -> list[list[Any]]:
         path = self.path_for(conversation_id, run_id)
-        if not path.exists():
-            return []
-        return self._read_rows(path)
+        with self._lock:
+            if not path.exists():
+                return []
+            return self._read_rows(path)
 
     def read_records(
         self,
@@ -194,7 +200,7 @@ class RunJournal:
 
     def read_opened(self, conversation_id: str, run_id: str) -> dict[str, Any]:
         path = self.path_for(conversation_id, run_id)
-        with path.open("rb") as handle:
+        with self._lock, path.open("rb") as handle:
             line = handle.readline()
         if not line:
             raise ValueError("run journal is empty")
@@ -215,9 +221,10 @@ class RunJournal:
 
     def delete_journal(self, conversation_id: str, run_id: str) -> None:
         path = self.path_for(conversation_id, run_id)
-        self._state_by_path.pop(path, None)
-        with contextlib.suppress(FileNotFoundError):
-            path.unlink()
+        with self._lock:
+            self._state_by_path.pop(path, None)
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
 
     def list_run_files(self) -> list[Path]:
         files: list[Path] = []
@@ -235,6 +242,7 @@ class RunJournal:
         return relative.parts[0], filename[:-6]
 
     def _read_rows(self, path: Path) -> list[list[Any]]:
+        """调用方持有线程锁，读取、残行修复和缓存更新不能与追加交错。"""
         raw = path.read_bytes()
         parts = raw.split(b"\n")
         has_final_lf = bool(parts and parts[-1] == b"")

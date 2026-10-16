@@ -195,8 +195,6 @@ class SQLitePlanRepository:
         self,
         conversation_id: str,
         plan_id: str,
-        *,
-        feedback: str = "",
     ) -> dict[str, Any]:
         now = time()
         with self.persistence.connect() as conn:

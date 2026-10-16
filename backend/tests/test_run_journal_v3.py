@@ -1,5 +1,8 @@
 import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -109,6 +112,84 @@ async def _active_tool_run(manager, conversation_id, node_id):
         }],
     ))
     return run
+
+
+@pytest.mark.parametrize("first_operation", ["read", "append"])
+def test_journal_read_and_append_share_one_consistent_state(tmp_path, monkeypatch, first_operation):
+    persistence, _chat, journal, manager, conversation_id, node_id = _runtime(tmp_path)
+    run = asyncio.run(_active_tool_run(manager, conversation_id, node_id))
+    path = journal.path_for(conversation_id, run.run_id)
+    declaration = _message(
+        manager, message_id="assistant-concurrent", role="assistant", content="", round_index=1,
+        tool_calls=[{
+            "ref": 1, "tool_call_id": "call-concurrent", "name": "read",
+            "arguments": manager.stored_text('{"path":"marker.txt"}'),
+        }],
+    )
+    entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    original_read = Path.read_bytes
+    original_json = journal._json
+
+    def held_read(current_path):
+        raw = original_read(current_path)
+        if current_path == path and first_operation == "read":
+            entered.set()
+            assert release.wait(5)
+        return raw
+
+    def held_json(row):
+        if row[2].get("message_id") == "assistant-concurrent" and first_operation == "append":
+            entered.set()
+            assert release.wait(5)
+        return original_json(row)
+
+    def read():
+        if first_operation != "read":
+            second_started.set()
+        return journal.read_records(conversation_id, run.run_id)
+
+    def append():
+        if first_operation != "append":
+            second_started.set()
+        return journal.append_record(conversation_id, run.run_id, declaration)
+
+    monkeypatch.setattr(Path, "read_bytes", held_read)
+    monkeypatch.setattr(journal, "_json", held_json)
+    first, second = (read, append) if first_operation == "read" else (append, read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_future = pool.submit(first)
+        try:
+            assert entered.wait(5)
+            second_future = pool.submit(second)
+            assert second_started.wait(5)
+            with pytest.raises(TimeoutError):
+                second_future.result(timeout=0.1)
+        finally:
+            release.set()
+        first_future.result(timeout=5)
+        second_future.result(timeout=5)
+
+    # 不先重新读取修正缓存，直接验证新声明仍可执行并正常收尾。
+    journal.append_records(conversation_id, run.run_id, [
+        canonical_run_record("tool_execution_started", {"ref": 1, "started_at": 2.0}),
+        *[
+            canonical_run_record("tool_result_committed", {
+                "ref": ref, "result_id": f"result-{ref}", "status": "completed",
+                "output": "已执行", "created_at": 3.0,
+            })
+            for ref in (0, 1)
+        ],
+        _message(manager, message_id="assistant-final", role="assistant", content="完成", round_index=2),
+    ])
+    active_records = journal.read_records(conversation_id, run.run_id)
+    asyncio.run(manager.finish_run(run.run_id, RunStatus.COMPLETED))
+    stored = SQLiteRunRepository(persistence).read_records(run.run_id)
+
+    assert stored[:-1] == active_records
+    assert [record["record_index"] for record in stored] == list(range(len(stored)))
+    assert stored[-1]["record_type"] == "run_finished"
+    assert not path.exists()
+    assert not manager.list_active()
 
 
 def test_active_journal_becomes_exact_completed_sql_history(tmp_path):
