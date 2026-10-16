@@ -203,9 +203,14 @@ class GeminiProvider(BaseProvider):
         if top_p is not None:
             config["topP"] = top_p
 
-        thinking_budget = self._thinking_budget(reasoning_effort, thinking_enabled)
-        if thinking_budget is not None:
-            config["thinkingConfig"] = {"thinkingBudget": thinking_budget}
+        controls = self.route.get("reasoning_profile", {}).get("controls", {})
+        if controls.get("effort_field") == "thinkingLevel":
+            if reasoning_effort:
+                config["thinkingConfig"] = {"thinkingLevel": reasoning_effort}
+        else:
+            thinking_budget = self._thinking_budget(reasoning_effort, thinking_enabled)
+            if thinking_budget is not None:
+                config["thinkingConfig"] = {"thinkingBudget": thinking_budget}
 
         return config
 

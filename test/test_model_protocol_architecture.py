@@ -928,6 +928,33 @@ def test_deepseek_flash_sends_controls_and_preserves_all_reasoning(streaming, th
         assert all("reasoning_content" not in message for message in assistants)
 
 
+@pytest.mark.parametrize(("model", "effort", "thinking_enabled", "expected"), [
+    ("gemini-4-argon", "high", None, {"thinkingLevel": "high"}),
+    ("gemini-3.8-flash", "medium", None, {"thinkingLevel": "medium"}),
+    ("gemini-3.5-flash-lite", "minimal", None, {"thinkingLevel": "minimal"}),
+    ("gemini-4-argon", None, None, None),
+    ("gemini-2.5-flash", "high", True, {"thinkingBudget": 24576}),
+    ("gemini-2.5-flash", None, True, {"thinkingBudget": -1}),
+    ("gemini-2.5-flash", None, False, {"thinkingBudget": 0}),
+])
+def test_gemini_request_uses_metadata_thinking_controls(model, effort, thinking_enabled, expected):
+    from backend.core.model.model_metadata import resolve_route
+
+    provider = GeminiProvider({"api_key": "test"}, resolve_route("gateway", model))
+    body = provider._build_body(
+        messages=[{"role": "user", "content": "你好"}],
+        max_tokens=4096,
+        temperature=None,
+        top_p=None,
+        reasoning_effort=effort,
+        thinking_enabled=thinking_enabled,
+        extra_kwargs={},
+    )
+
+    assert body["generationConfig"].get("thinkingConfig") == expected
+    assert body["generationConfig"]["maxOutputTokens"] == 4096
+
+
 def test_minimal_model_state_survives_sqlite_restart(tmp_path):
     persistence = SQLitePersistence(tmp_path / "sqlite")
     persistence.initialize()

@@ -1,4 +1,5 @@
 # 模型能力元数据
+# GPT、Claude 和 Gemini 系列最近核对：2026-10-17。
 #
 # 运行时直接读取此仓库内置文件，不再复制到 Server Home。
 # 数据来源优先级：官方模型/定价/迁移文档，其次为供应商官方集成示例。
@@ -6,9 +7,12 @@
 
 [sources]
 openai = "https://developers.openai.com/api/docs/models"
-anthropic_models = "https://docs.anthropic.com/en/docs/about-claude/models/overview"
-anthropic_migration = "https://docs.anthropic.com/en/docs/about-claude/models/migrating-to-claude-5"
+anthropic_models = "https://platform.claude.com/docs/en/models/overview"
+anthropic_migration = "https://platform.claude.com/docs/en/models/opus-5-5/migration-guide"
+anthropic_effort = "https://platform.claude.com/docs/en/build-with-claude/effort"
+anthropic_thinking = "https://platform.claude.com/docs/en/build-with-claude/thinking"
 gemini = "https://ai.google.dev/gemini-api/docs/models"
+gemini_thinking = "https://ai.google.dev/gemini-api/docs/generate-content/thinking"
 qwen = "https://www.alibabacloud.com/help/en/model-studio/models"
 deepseek = "https://api-docs.deepseek.com/quick_start/pricing"
 zai_glm = "https://docs.z.ai/guides/llm/glm-5.2"
@@ -29,6 +33,12 @@ strict = true
 carrier = "gemini_signature"
 history_policy = "provider_state"
 strict = true
+
+[reasoning_profiles.gemini_signed_thought_level]
+carrier = "gemini_signature"
+history_policy = "provider_state"
+strict = true
+controls = { effort_field = "thinkingLevel" }
 
 [reasoning_profiles.kimi_preserved_all]
 carrier = "chat_reasoning_content"
@@ -78,14 +88,34 @@ history_policy = "all_assistant_messages"
 strict = true
 
 [[rules]]
+id = "openai-gpt-6-astra-6.1-sol"
+name_patterns = ["^gpt-6-astra(?:-.+)?$", "^gpt-6\\.1-sol(?:-.+)?$"]
+protocol = "openai_responses"
+endpoint = "/responses"
+reasoning_profile = "openai_responses_native"
+context_length = 1050000
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "medium" }
+
+[[rules]]
+id = "openai-gpt-6-sol-luna"
+name_patterns = ["^gpt-6-(?:sol|luna)(?:-.+)?$"]
+protocol = "openai_responses"
+endpoint = "/responses"
+reasoning_profile = "openai_responses_native"
+context_length = 1050000
+supports_vision = true
+reasoning_effort = { levels = ["none", "low", "medium", "high", "xhigh", "max"], default = "medium" }
+
+[[rules]]
 id = "openai-gpt-5.6"
 name_patterns = ["^gpt-5\\.6(?:-.+)?$"]
 protocol = "openai_responses"
 endpoint = "/responses"
 reasoning_profile = "openai_responses_native"
-context_length = 1000000
+context_length = 1050000
 supports_vision = true
-reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "medium" }
+reasoning_effort = { levels = ["none", "low", "medium", "high", "xhigh", "max"], default = "medium" }
 
 [[rules]]
 id = "openai-gpt-5.5"
@@ -168,13 +198,58 @@ supports_vision = true
 
 [[rules]]
 id = "claude-fable-mythos-5"
-name_patterns = ["^claude-(?:fable|mythos)-5(?:-.+)?$"]
+name_patterns = ["^claude-(?:fable|mythos)-5(?:-1)?(?:-[0-9]{8})?$"]
 protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
 supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "high" }
 thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "claude-opus-5.5"
+name_patterns = ["^claude-opus-5-5(?:-.+)?$"]
+protocol = "anthropic_messages"
+endpoint = "/v1/messages"
+reasoning_profile = "anthropic_thinking"
+context_length = 1000000
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "medium" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "claude-sonnet-5.5"
+name_patterns = ["^claude-sonnet-5-5(?:-.+)?$"]
+protocol = "anthropic_messages"
+endpoint = "/v1/messages"
+reasoning_profile = "anthropic_thinking"
+context_length = 1000000
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "high" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "claude-haiku-5.5"
+name_patterns = ["^claude-haiku-5-5(?:-.+)?$"]
+protocol = "anthropic_messages"
+endpoint = "/v1/messages"
+reasoning_profile = "anthropic_thinking"
+context_length = 1000000
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "medium" }
+thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
+id = "claude-opus-sonnet-5"
+name_patterns = ["^claude-(?:opus|sonnet)-5(?:-[0-9]{8})?$"]
+protocol = "anthropic_messages"
+endpoint = "/v1/messages"
+reasoning_profile = "anthropic_thinking"
+context_length = 1000000
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "high" }
+thinking = { toggleable = true, default_enabled = true }
 
 [[rules]]
 id = "claude-opus-4.8"
@@ -393,15 +468,81 @@ reasoning_effort = { levels = ["dynamic", "low", "medium", "high"] }
 thinking = { toggleable = true, default_enabled = false }
 
 [[rules]]
-id = "gemini-3"
-name_patterns = ["^gemini-3(?:-.+)?$"]
+id = "gemini-4-argon"
+name_patterns = ["^gemini-4-argon(?:-[0-9].*)?$"]
 protocol = "gemini_generate_content"
 endpoint = "/models/{model}:generateContent"
-reasoning_profile = "gemini_signed_thought"
+reasoning_profile = "gemini_signed_thought_level"
 context_length = 1048576
 supports_vision = true
-reasoning_effort = { levels = ["dynamic", "low", "medium", "high"] }
-thinking = { toggleable = true, default_enabled = false }
+reasoning_effort = { levels = ["low", "medium", "high"], default = "medium" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "gemini-3.8-flash"
+name_patterns = ["^gemini-3\\.8-flash(?:-[0-9].*)?$"]
+protocol = "gemini_generate_content"
+endpoint = "/models/{model}:generateContent"
+reasoning_profile = "gemini_signed_thought_level"
+context_length = 1048576
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high"], default = "medium" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "gemini-3.6-flash"
+name_patterns = ["^gemini-3\\.6-flash(?:-preview)?(?:-[0-9].*)?$"]
+protocol = "gemini_generate_content"
+endpoint = "/models/{model}:generateContent"
+reasoning_profile = "gemini_signed_thought_level"
+context_length = 1048576
+supports_vision = true
+reasoning_effort = { levels = ["minimal", "low", "medium", "high"], default = "medium" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "gemini-3.1-3.5-flash-lite"
+name_patterns = ["^gemini-3\\.(?:1|5)-flash-lite(?:-preview)?(?:-[0-9].*)?$"]
+protocol = "gemini_generate_content"
+endpoint = "/models/{model}:generateContent"
+reasoning_profile = "gemini_signed_thought_level"
+context_length = 1048576
+supports_vision = true
+reasoning_effort = { levels = ["minimal", "low", "medium", "high"], default = "minimal" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "gemini-3.1-pro"
+name_patterns = ["^gemini-3\\.1-pro(?:-preview)?(?:-customtools)?(?:-[0-9].*)?$"]
+protocol = "gemini_generate_content"
+endpoint = "/models/{model}:generateContent"
+reasoning_profile = "gemini_signed_thought_level"
+context_length = 1048576
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high"], default = "high" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "gemini-3-flash"
+name_patterns = ["^gemini-3-flash(?:-preview)?(?:-[0-9].*)?$"]
+protocol = "gemini_generate_content"
+endpoint = "/models/{model}:generateContent"
+reasoning_profile = "gemini_signed_thought_level"
+context_length = 1048576
+supports_vision = true
+reasoning_effort = { levels = ["minimal", "low", "medium", "high"], default = "high" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "gemini-3-pro"
+name_patterns = ["^gemini-3-pro(?:-preview)?(?:-[0-9].*)?$"]
+protocol = "gemini_generate_content"
+endpoint = "/models/{model}:generateContent"
+reasoning_profile = "gemini_signed_thought_level"
+context_length = 1048576
+supports_vision = true
+reasoning_effort = { levels = ["low", "high"], default = "high" }
+thinking = { toggleable = false, default_enabled = true }
 
 [[rules]]
 id = "gemini-1.5-2.0"

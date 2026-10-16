@@ -59,7 +59,9 @@ def test_openai_frontier_models_resolve_from_metadata_file():
     gpt_5_6 = resolve_metadata(resolve_route("test", "gpt-5.6-sol"))
     gpt_5_4_mini = resolve_metadata(resolve_route("test", "gpt-5.4-mini"))
 
+    assert gpt_5_6["context_length"] == 1_050_000
     assert gpt_5_6["reasoning_effort"]["levels"] == [
+        "none",
         "low",
         "medium",
         "high",
@@ -70,6 +72,26 @@ def test_openai_frontier_models_resolve_from_metadata_file():
     assert gpt_5_4_mini["context_length"] == 400_000
     assert gpt_5_4_mini["supports_vision"] is True
     assert gpt_5_4_mini["reasoning_effort"]["levels"] == ["low", "medium", "high", "xhigh"]
+
+
+@pytest.mark.parametrize(("model", "supports_none"), [
+    ("gpt-6-astra", False),
+    ("openai/GPT-6.1-Sol", False),
+    ("gpt-6-sol", True),
+    ("gpt-6-luna", True),
+])
+def test_gpt_6_models_resolve_current_capabilities(model, supports_none):
+    meta = resolve_metadata(resolve_route("gateway", model))
+    levels = ["low", "medium", "high", "xhigh", "max"]
+    if supports_none:
+        levels.insert(0, "none")
+
+    assert meta["protocol"] == "openai_responses"
+    assert meta["endpoint"] == "/responses"
+    assert meta["context_length"] == 1_050_000
+    assert meta["supports_vision"] is True
+    assert meta["reasoning_effort"] == {"levels": levels, "default": "medium"}
+    assert meta["reasoning_profile"]["carrier"] == "responses_items"
 
 
 def test_model_metadata_rule_matching_is_case_insensitive():
@@ -91,13 +113,24 @@ def test_siliconflow_namespaced_models_resolve_from_short_model_name():
     assert glm["thinking"] == {"toggleable": True, "default_enabled": True}
 
 
-def test_claude_models_resolve_from_metadata_file():
-    meta = resolve_metadata(resolve_route("test", "claude-opus-4-8"))
+@pytest.mark.parametrize(("model", "toggleable", "default_effort", "default_thinking"), [
+    ("claude-opus-4-8", True, None, False),
+    ("claude-fable-5-1", False, "high", True),
+    ("anthropic/claude-mythos-5-1", False, "high", True),
+    ("claude-opus-5-5", False, "medium", True),
+    ("claude-sonnet-5-5", False, "high", True),
+    ("claude-haiku-5-5", True, "medium", True),
+    ("claude-opus-5", True, "high", True),
+    ("claude-sonnet-5", True, "high", True),
+])
+def test_claude_models_resolve_from_metadata_file(model, toggleable, default_effort, default_thinking):
+    meta = resolve_metadata(resolve_route("test", model))
     assert meta["protocol"] == "anthropic_messages"
     assert meta["context_length"] == 1_000_000
     assert meta["supports_vision"] is True
     assert meta["reasoning_effort"]["levels"] == ["low", "medium", "high", "xhigh", "max"]
-    assert meta["thinking"] == {"toggleable": True, "default_enabled": False}
+    assert meta["reasoning_effort"].get("default") == default_effort
+    assert meta["thinking"] == {"toggleable": toggleable, "default_enabled": default_thinking}
 
 
 def test_qwen_deepseek_glm_and_gemini_models_resolve_from_metadata_file():
@@ -126,6 +159,28 @@ def test_qwen_deepseek_glm_and_gemini_models_resolve_from_metadata_file():
     assert gemini["supports_vision"] is True
     assert gemini["reasoning_effort"]["levels"] == ["dynamic", "low", "medium", "high"]
     assert gemini["thinking"] == {"toggleable": True, "default_enabled": False}
+
+
+@pytest.mark.parametrize(("model", "levels", "default"), [
+    ("gemini-4-argon", ["low", "medium", "high"], "medium"),
+    ("models/gemini-3.8-flash", ["low", "medium", "high"], "medium"),
+    ("gemini-3.6-flash", ["minimal", "low", "medium", "high"], "medium"),
+    ("gemini-3.5-flash-lite", ["minimal", "low", "medium", "high"], "minimal"),
+    ("gemini-3.1-flash-lite-preview", ["minimal", "low", "medium", "high"], "minimal"),
+    ("gemini-3.1-pro-preview-customtools", ["low", "medium", "high"], "high"),
+    ("gemini-3-flash-preview", ["minimal", "low", "medium", "high"], "high"),
+    ("gemini-3-pro-preview", ["low", "high"], "high"),
+])
+def test_gemini_models_resolve_current_capabilities(model, levels, default):
+    meta = resolve_metadata(resolve_route("gateway", model))
+
+    assert meta["protocol"] == "gemini_generate_content"
+    assert meta["context_length"] == 1_048_576
+    assert meta["supports_vision"] is True
+    assert meta["reasoning_effort"] == {"levels": levels, "default": default}
+    assert meta["thinking"] == {"toggleable": False, "default_enabled": True}
+    assert meta["reasoning_profile"]["carrier"] == "gemini_signature"
+    assert meta["reasoning_profile"]["controls"] == {"effort_field": "thinkingLevel"}
 
 
 def test_aggregate_reasoning_aliases_preserve_chat_reasoning():
