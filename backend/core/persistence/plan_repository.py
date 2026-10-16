@@ -37,12 +37,13 @@ class SQLitePlanRepository:
                   created_at,
                   updated_at
                 )
-                VALUES (?, ?, 'active', ?, ?, ?, ?, ?)
+                VALUES (?, ?, 'active', COALESCE(?, (SELECT current_node_id FROM conversations WHERE id = ?)), ?, ?, ?, ?)
                 """,
                 (
                     plan_id,
                     conversation_id,
                     entered_node_id,
+                    conversation_id,
                     entered_run_id,
                     previous_permission_mode,
                     now,
@@ -230,19 +231,29 @@ class SQLitePlanRepository:
             ).fetchone()
         return self._plan_from_row(row) if row is not None else None
 
-    def get_active_or_awaiting(self, conversation_id: str) -> dict[str, Any] | None:
+    def get_active_or_awaiting(self, conversation_id: str, node_id: str | None = None) -> dict[str, Any] | None:
         placeholders = ",".join("?" for _ in ACTIVE_PLAN_STATUS_VALUES)
         with self.persistence.connect() as conn:
             row = conn.execute(
                 f"""
+                WITH RECURSIVE branch(id, parent_id) AS (
+                  SELECT n.id, n.parent_id FROM nodes AS n
+                  JOIN conversations AS c ON c.id = n.conversation_id
+                  WHERE c.id = ? AND n.id = COALESCE(?, c.current_node_id)
+                  UNION ALL
+                  SELECT n.id, n.parent_id FROM nodes AS n
+                  JOIN branch AS b ON n.id = b.parent_id
+                  WHERE n.conversation_id = ?
+                )
                 SELECT *
                 FROM plans
                 WHERE conversation_id = ?
                   AND status IN ({placeholders})
+                  AND COALESCE(blocking_node_id, entered_node_id) IN (SELECT id FROM branch)
                 ORDER BY updated_at DESC, created_at DESC, id DESC
                 LIMIT 1
                 """,
-                (conversation_id, *ACTIVE_PLAN_STATUS_VALUES),
+                (conversation_id, node_id, conversation_id, conversation_id, *ACTIVE_PLAN_STATUS_VALUES),
             ).fetchone()
         return self._plan_from_row(row) if row is not None else None
 

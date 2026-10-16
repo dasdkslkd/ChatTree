@@ -296,9 +296,10 @@ async def _start_plan_action_response(
 @router.get("/conversations/{conversation_id}/plans/current")
 async def get_current_plan(
     conversation_id: str,
+    node_id: str | None = None,
     ledger: PlanLedger = Depends(get_plan_ledger),
 ) -> dict[str, Any]:
-    plan = await ledger.get_active_or_awaiting(conversation_id)
+    plan = await ledger.get_active_or_awaiting(conversation_id, node_id)
     return {"plan": plan.to_dict() if plan is not None else None}
 
 

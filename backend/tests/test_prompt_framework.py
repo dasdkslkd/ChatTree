@@ -31,6 +31,7 @@ from backend.core.chat.chat_manager import ChatManager
 from backend.core.chat.node import NodeManager
 from backend.core.config.types import Message, ModelRoute, Role, StreamStatus
 from backend.core.prompts import PromptBuilder
+from backend.core.plans import PlanSession
 from backend.core.prompts import types as prompt_types
 from backend.core.prompts.runtime_context import (
     format_task_turn_context_for_prompt,
@@ -588,7 +589,10 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
         root = conversation.nodes[conversation.current_node_id]
         root["tool_permission_mode"] = "plan"
 
-        messages = manager._build_prompt_messages(conversation, [])
+        messages = manager._build_prompt_messages(
+            conversation, [],
+            plan_session=PlanSession(plan_id="plan-1", conversation_id=conversation.metadata["id"]),
+        )
 
         runtime_prompt = _system_text(messages)
         self.assertIn("Plan mode is active:", runtime_prompt)

@@ -79,6 +79,7 @@ from ..model.model_metadata import ModelRouteError
 from ..model.providers.multimodal import image_content, parse_data_image_url
 from ..model.usage import add_usage, cache_hit_rate, estimated_usage, usage_total
 from ..perf import get_profiler
+from ..plans import PlanSession, PlanStatus
 from ..runs.events import (
     ToolRefRegistry,
     canonical_run_event,
@@ -682,6 +683,7 @@ class ChatManager:
         *,
         task_turn_context: Optional[TaskTurnContext] = None,
         model_route: Optional[ModelRoute] = None,
+        plan_session: Optional[PlanSession] = None,
     ) -> List[Message]:
         if task_turn_context is None:
             task_turn_context = self._start_task_turn_context(conversation)
@@ -707,6 +709,7 @@ class ChatManager:
                     permission_mode=self._current_node_permission_mode(conversation),
                     task_context_mode=self._current_node_task_context_mode(conversation),
                     plan_ledger=getattr(self, "plan_ledger", None),
+                    plan_session=plan_session,
                 ),
                 extra_sections=workspace_prompt_sections(conversation, self.memory_store),
                 custom_system_prompt=custom_prompt,
@@ -1080,14 +1083,12 @@ class ChatManager:
             raise ValueError("对话不存在")
         if parent_node_id not in conversation.nodes:
             raise ValueError("父节点不存在")
-        active_plan_permission_mode = await self._active_plan_permission_mode(
-            conversation_id
-        )
+        current_plan = await self._current_plan(conversation_id, parent_node_id)
         return self._resolve_effective_tool_permission_mode(
             conversation,
             parent_node_id,
             requested_tool_permission_mode,
-            active_plan_permission_mode,
+            "plan" if current_plan is not None else None,
         )
 
     async def _create_turn_node(
@@ -1290,7 +1291,8 @@ class ChatManager:
                 yield chunk
             return
 
-        active_plan_permission_mode = await self._active_plan_permission_mode(conversation_id)
+        current_plan = await self._current_plan(conversation_id, requested_parent_node_id)
+        active_plan_permission_mode = "plan" if current_plan is not None else None
         refer_context_messages = self._refer_context_messages(refer_bundle)
         requested_tool_permission_mode = (
             normalize_permission_mode(tool_permission_mode)
@@ -1384,6 +1386,7 @@ class ChatManager:
                 skill_names,
                 task_turn_context=task_turn_context,
                 model_route=model_route,
+                plan_session=current_plan,
             )
         self._insert_context_before_history(messages, refer_context_messages)
 
@@ -1494,9 +1497,11 @@ class ChatManager:
                 round_usage_info = None
                 round_tool_calls: List[Dict[str, Any]] = []
                 round_output_items: List[Dict[str, Any]] = []
-                defer_round_content = await self._needs_plan_mode_nudge(
-                    conversation_id,
-                    new_node.get("tool_permission_mode"),
+                current_plan = await self._current_plan(conversation_id, new_node["id"])
+                defer_round_content = (
+                    new_node.get("tool_permission_mode") == "plan"
+                    and current_plan is not None
+                    and current_plan.status == PlanStatus.ACTIVE
                 )
                 guarded_content_chunks: List[Dict[str, Any]] = []
 
@@ -1517,6 +1522,7 @@ class ChatManager:
                         permission_mode=self._current_node_permission_mode(prompt_conversation),
                         task_context_mode=self._current_node_task_context_mode(prompt_conversation),
                         plan_ledger=getattr(self, "plan_ledger", None),
+                        plan_session=current_plan,
                     ),
                 )
                 # provider 引用已在循环前捕获（见上方 get_model）。即便此刻 config 变更
@@ -1922,10 +1928,7 @@ class ChatManager:
                     break
 
                 if not round_tool_calls:
-                    needs_plan_nudge = await self._needs_plan_mode_nudge(
-                        conversation_id,
-                        new_node.get("tool_permission_mode") or "default",
-                    )
+                    needs_plan_nudge = defer_round_content
                     if needs_plan_nudge and tools and plan_guard_nudge_count < max_plan_guard_nudges:
                         plan_guard_nudge_count += 1
                         yield self._assistant_record_stream_chunk(
@@ -2418,16 +2421,11 @@ class ChatManager:
                 return
         raise RuntimeError("main runtime context message is missing")
 
-    async def _active_plan_permission_mode(self, conversation_id: str) -> Optional[str]:
+    async def _current_plan(self, conversation_id: str, node_id: str) -> Optional[PlanSession]:
         plan_ledger = getattr(self, "plan_ledger", None)
         if plan_ledger is None or not conversation_id:
             return None
-        try:
-            current = await plan_ledger.get_active_or_awaiting(conversation_id)
-        except Exception:
-            logger.exception("Failed to inspect active plan permission mode")
-            return None
-        return "plan" if current is not None else None
+        return await plan_ledger.get_active_or_awaiting(conversation_id, node_id)
 
     def _refer_context_messages(self, refer_bundle: Optional[Dict[str, Any]]) -> list[Message]:
         if not refer_bundle:
@@ -2464,19 +2462,6 @@ class ChatManager:
             elif name == "exit_plan_mode" and payload.get("status") == "awaiting_approval":
                 mode = "plan"
         return mode
-
-    async def _needs_plan_mode_nudge(self, conversation_id: str, permission_mode: Any) -> bool:
-        if normalize_permission_mode(permission_mode) != "plan":
-            return False
-        plan_ledger = getattr(self, "plan_ledger", None)
-        if plan_ledger is None or not conversation_id:
-            return False
-        try:
-            current = await plan_ledger.get_active_or_awaiting(conversation_id)
-        except Exception:
-            logger.exception("Failed to inspect active plan mode")
-            return False
-        return bool(current is not None and getattr(current.status, "value", current.status) == "active")
 
     def _plan_mode_nudge(self, *, attempt: int = 1) -> str:
         return "\n".join([

@@ -713,6 +713,66 @@ def test_plan_feedback_pauses_revises_and_approves_current_submission(http_v3_ru
     assert runtime.mock_state.errors == 0
 
 
+@pytest.mark.parametrize("pause_tool", ["ask_user_question", "exit_plan_mode"])
+def test_pending_plan_is_scoped_to_its_branch(http_v3_runtime, monkeypatch, pause_tool):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall
+    from backend.core.tools.plan_tools import register_plan_tools
+
+    runtime = http_v3_runtime
+    ledger = runtime.app.state.plan_ledger
+    register_plan_tools(runtime.tool_manager, ledger)
+    scenario = "test_branch_plan"
+    runtime.mock_state.config["script"] = scenario
+    arguments = {"plan": "实现方案"} if pause_tool == "exit_plan_mode" else {
+        "questions": [{"question": "采用哪种执行方式？", "options": []}],
+    }
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("enter_plan_mode"), Finish("tool_calls")],
+        1: [ToolCall(pause_tool, json.dumps(arguments)), Finish("tool_calls")],
+    })
+    conversation = _create_conversation(runtime, "计划分支隔离")
+    cid = conversation["id"]
+    first = _start_run(runtime, conversation, scenario, "old-plan", permission_mode="full_allow")
+    assert _wait_finished(runtime, first["run_id"])["status"] == "completed"
+    current_url = f"/api/v1/conversations/{cid}/plans/current"
+    old_plan = runtime.client.get(current_url).json()["plan"]
+    assert old_plan["status"] == ("awaiting_approval" if pause_tool == "exit_plan_mode" else "awaiting_question")
+    assert "Plan mode is active:" in str(runtime.mock_state.requests[-1]["messages"])
+    with pytest.raises(ValueError, match="awaiting user response"):
+        runtime.client.portal.call(lambda: ledger.enter_plan_mode(conversation_id=cid, node_id=first["target_node_id"]))
+
+    monkeypatch.setitem(SCENARIOS, scenario, {0: [Content("普通回复"), Finish("stop")]})
+    sibling = _start_run(runtime, conversation, scenario, "sibling", permission_mode="full_allow")
+    assert _wait_finished(runtime, sibling["run_id"])["status"] == "completed"
+    followup = _start_run(runtime, conversation, scenario, "followup", parent_node_id=sibling["target_node_id"], permission_mode=None)
+    assert _wait_finished(runtime, followup["run_id"])["metadata"]["permission_mode"] == "full_allow"
+    assert _records(runtime, followup["run_id"])[0]["context"]["permission_mode"] == "full_allow"
+    assert "Plan mode is active:" not in str(runtime.mock_state.requests[-1]["messages"])
+    assert runtime.client.get(current_url).json()["plan"] is None
+    assert not any(item["type"] in {"plan_approval", "plan_question"} for item in
+                   runtime.app.state.transcript_assembler.snapshot(cid, followup["target_node_id"])["items"])
+
+    waiting = _start_run(runtime, conversation, scenario, "waiting", parent_node_id=first["target_node_id"],
+                         permission_mode=None, focus_new_node=False)
+    assert _wait_finished(runtime, waiting["run_id"])["metadata"]["permission_mode"] == "plan"
+    request = runtime.mock_state.requests[-1]
+    assert f"Plan mode is waiting for user input: {old_plan['status']}" in str(request["messages"])
+    assert "Plan mode is active:" not in "\n".join(str(message["content"]) for message in request["messages"] if message["role"] == "system")
+    assert not {"edit", "shell"} & {tool["function"]["name"] for tool in request["tools"]}
+
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("enter_plan_mode"), Finish("tool_calls")],
+        1: [ToolCall("exit_plan_mode", json.dumps({"plan": "新分支方案"})), Finish("tool_calls")],
+    })
+    fresh = _start_run(runtime, conversation, scenario, "fresh-plan", parent_node_id=followup["target_node_id"], permission_mode=None)
+    assert _wait_finished(runtime, fresh["run_id"])["status"] == "completed"
+    new_plan = runtime.client.get(current_url).json()["plan"]
+    assert new_plan["plan_id"] != old_plan["plan_id"]
+    assert new_plan["previous_permission_mode"] == "full_allow"
+    assert runtime.client.get(current_url, params={"node_id": first["target_node_id"]}).json()["plan"] == old_plan
+    assert runtime.mock_state.errors == 0
+
+
 def _assert_cancelled_tool_run_closed(
     runtime,
     run: dict,

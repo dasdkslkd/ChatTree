@@ -6,6 +6,7 @@ from typing import Any, List, Mapping, Optional
 from ..config.config import cfg
 from ..instructions import build_agents_instruction_section
 from ..memory import MemoryStore
+from ..plans import PlanSession, PlanStatus
 from ..projects import project_config_for_workspace, project_id_for_workspace, resolve_dev_environment
 from ..tasks import TaskContextMode, TaskOutcome, TaskTurnContext
 from ..tools.task_contract import TASK_RUNTIME_RULES
@@ -57,10 +58,20 @@ def runtime_context_details(
     ]
 
 
-def plan_mode_runtime_lines(permission_mode: str, plan_ledger) -> list[str]:
+def plan_mode_runtime_lines(
+    permission_mode: str, plan_ledger, plan_session: Optional[PlanSession],
+) -> list[str]:
     if plan_ledger is None:
         return []
-    if permission_mode == "plan":
+    if permission_mode == "plan" and plan_session is not None:
+        if plan_session.status != PlanStatus.ACTIVE:
+            return [
+                "",
+                f"Plan mode is waiting for user input: {plan_session.status.value}.",
+                "- Remain read-only. Do not start implementation or change files or configuration.",
+                "- Wait for the user to answer the pending question, approve the submitted plan, or submit feedback through the plan card.",
+                "- Do not call `enter_plan_mode`, `ask_user_question`, or `exit_plan_mode` while this response is pending.",
+            ]
         return [
             "",
             "Plan mode is active:",
@@ -302,6 +313,7 @@ def runtime_prompt_context(
     permission_mode: str = "default",
     task_context_mode: str = "attached",
     plan_ledger=None,
+    plan_session: Optional[PlanSession] = None,
 ) -> RuntimePromptContext:
     details = runtime_context_details(conversation, permission_mode, task_context_mode)
     if runtime == "side_question":
@@ -331,7 +343,7 @@ def runtime_prompt_context(
         else:
             multi_agent_lines.append("- Do not proactively spawn agents unless the user explicitly requested agent delegation.")
     task_lines = format_task_turn_context_for_prompt(task_turn_context)
-    plan_lines = plan_mode_runtime_lines(permission_mode, plan_ledger)
+    plan_lines = plan_mode_runtime_lines(permission_mode, plan_ledger, plan_session)
     return RuntimePromptContext(
         name="main",
         content="\n".join([

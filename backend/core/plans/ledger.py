@@ -18,7 +18,7 @@ class PlanNotFoundError(PlanLedgerError):
 
 
 class PlanLedger:
-    """Persistent per-conversation plan-mode ledger."""
+    """Persistent plan-mode ledger scoped to the current conversation branch."""
 
     def __init__(self, *, repository) -> None:
         if repository is None:
@@ -40,8 +40,10 @@ class PlanLedger:
         if previous_mode == "plan":
             previous_mode = "modify_only"
         async with self._lock:
-            current = self._repository.get_active_or_awaiting(conversation_id)
+            current = self._repository.get_active_or_awaiting(conversation_id, node_id)
             if current is not None:
+                if current["status"] != PlanStatus.ACTIVE.value:
+                    raise ValueError("plan session is awaiting user response")
                 return self._session_from_record(current)
             plan_id = self._repository.create_plan(
                 conversation_id,
@@ -68,7 +70,7 @@ class PlanLedger:
         if not questions:
             raise ValueError("questions is required")
         async with self._lock:
-            record = self._repository.get_active_or_awaiting(conversation_id)
+            record = self._repository.get_active_or_awaiting(conversation_id, node_id)
             if record is None or record.get("status") != PlanStatus.ACTIVE.value:
                 raise ValueError("active plan session is required")
             updated = self._repository.ask_question(
@@ -93,7 +95,7 @@ class PlanLedger:
         if not tool_call_id:
             raise ValueError("tool_call_id is required")
         async with self._lock:
-            record = self._repository.get_active_or_awaiting(conversation_id)
+            record = self._repository.get_active_or_awaiting(conversation_id, node_id)
             if record is None or record.get("status") != PlanStatus.ACTIVE.value:
                 raise ValueError("active plan session is required")
             updated = self._repository.await_approval(
@@ -192,9 +194,11 @@ class PlanLedger:
             record = self._repository.get_plan(conversation_id, plan_id)
             return self._session_from_record(record) if record else None
 
-    async def get_active_or_awaiting(self, conversation_id: str) -> Optional[PlanSession]:
+    async def get_active_or_awaiting(
+        self, conversation_id: str, node_id: Optional[str] = None,
+    ) -> Optional[PlanSession]:
         async with self._lock:
-            record = self._repository.get_active_or_awaiting(conversation_id)
+            record = self._repository.get_active_or_awaiting(conversation_id, node_id)
             return self._session_from_record(record) if record else None
 
     async def get_latest(self, conversation_id: str) -> Optional[PlanSession]:
