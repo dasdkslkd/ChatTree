@@ -5,7 +5,7 @@ const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../src/pages/MainPage.tsx'), 'utf8');
 
 function testSelectedSubagentUsesItsOwnTranscriptSubscription() {
-  assert.match(source, /useRunTranscript\(selectedSubagentRunId\)/);
+  assert.match(source, /useRunTranscript\(isPageVisible \? selectedSubagentRunId : null\)/);
   assert.match(source, /run\.kind !== 'subagent'[\s\S]*?streamManager\.resumeStream/);
   assert.match(source, /draft\.run\.kind === 'subagent'[\s\S]*?<TranscriptList/);
 }

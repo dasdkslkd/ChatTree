@@ -248,7 +248,7 @@ export class StreamManager {
     });
   }
 
-  private applyTranscriptPatchChunk(runId: string, patch: TranscriptPatch): string {
+  private applyTranscriptPatchChunk(runId: string, patch: TranscriptPatch, publishTranscript = true): string {
     let state = this.streams.get(runId);
     if (!state) return runId;
     const patchRunId = patch.run_id;
@@ -282,7 +282,7 @@ export class StreamManager {
       ...state,
       version: state.version + 1,
       status: nextStatus,
-      content: typeof answerItem?.content === 'string' ? answerItem.content : state.content,
+      content: publishTranscript && typeof answerItem?.content === 'string' ? answerItem.content : state.content,
       nodeId,
       targetNodeId: nodeId,
       conversationId: patch.conversation_id || state.conversationId,
@@ -292,7 +292,7 @@ export class StreamManager {
       generationRate,
     };
     this.streams.set(runId, nextState);
-    this.notifyTranscriptPatch(patch, nextState);
+    if (publishTranscript) this.notifyTranscriptPatch(patch, nextState);
     const stateChanged = state.usage !== usage
       || state.generationRate !== generationRate
       || state.status !== nextStatus
@@ -622,6 +622,11 @@ export class StreamManager {
           for await (const chunk of streamFactory()) {
             if (this.streams.get(runId)?.abortController !== subscriptionController) return;
             const applyStarted = perfNow();
+            if (chunk.type === 'run_updated') {
+              this.trackRun(chunk.run);
+              drained = false;
+              continue;
+            }
             if (chunk.type === 'run_discovered') {
               this.trackRun(chunk.run);
               if (chunk.run.kind === 'chat') discoveredChatRuns.add(chunk.run.run_id);
@@ -633,6 +638,7 @@ export class StreamManager {
               continue;
             }
             runId = this.applyTranscriptPatchChunk(runId, chunk);
+            drained = true;
             recordSpan('stream_manager.apply_chunk', applyStarted, {
               run_id: runId,
               revision: chunk.revision,
@@ -645,7 +651,6 @@ export class StreamManager {
             else if (mappedStatus === 'completed') finishStatus = 'completed';
             if (!state || state.abortController?.signal.aborted) break;
           }
-          drained = true;
           break;
         } catch (err) {
           const state = this.streams.get(runId);
@@ -671,7 +676,7 @@ export class StreamManager {
         }
       }
       const state = this.streams.get(runId);
-      if ((state?.kind === 'command' || state?.kind === 'workflow') && state.abortController === subscriptionController) {
+      if (drained && (state?.kind === 'command' || state?.kind === 'workflow') && state.abortController === subscriptionController) {
         const run = await runsApi.get(runId);
         if (this.streams.get(runId)?.abortController === subscriptionController) this.trackRun(run);
       }
@@ -695,7 +700,7 @@ export class StreamManager {
       drained,
       nodeId: finalState.nodeId,
       targetNodeId: finalState.targetNodeId,
-      controller: subscriptionController,
+      controller: finalState.abortController,
     });
     void flushPerfEvents();
     // 已完成的子运行也通过现有订阅接口读取终态投影，不依赖轮询捕捉短暂活动状态。
@@ -716,7 +721,8 @@ export class StreamManager {
           throw new Error('Unexpected plan action stream event: expected transcript_patch');
         }
         const applyStarted = perfNow();
-        runId = this.applyTranscriptPatchChunk(runId, patch);
+        // 计划操作的响应同时驱动生产任务，隐藏时保留请求，仅停止详细内容进入页面。
+        runId = this.applyTranscriptPatchChunk(runId, patch, !document.hidden);
         recordSpan('stream_manager.apply_plan_action_patch', applyStarted, {
           run_id: runId,
           revision: patch.revision,

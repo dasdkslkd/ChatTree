@@ -83,6 +83,8 @@ function harness(run, tip = 'node-old') {
   const accepted = new Promise((resolve) => { acceptStart = resolve; });
   const ended = new Promise((resolve) => { endStart = resolve; });
   const requests = [];
+  const queued = [];
+  const cleaned = [];
   const snapshots = [];
   const renders = [];
   const store = {
@@ -94,6 +96,7 @@ function harness(run, tip = 'node-old') {
     conversation_id: 'conv-1', node_id: tip, revision: 0, run_revisions: { [run.runId]: 0 }, items: [],
   }) };
   const bindings = {
+    document: { hidden: false },
     streamManager: {
       async startStream(_convId, _request, _pending, _requestNodeId, _anchorNodeId, onStarted) {
         const response = await accepted;
@@ -103,7 +106,7 @@ function harness(run, tip = 'node-old') {
       },
       onTranscriptPatch(listener) { patchListener = listener; return () => {}; },
       onFinish(listener) { finishListener = listener; return () => {}; },
-      getConversationStates: () => [run], cleanupIfController() {},
+      getConversationStates: () => [run], cleanupIfController(...args) { cleaned.push(args); },
     },
     getCurrentVisibleTranscriptTip: () => ({ conversationId: store.currentConversation.id, tipNodeId: store.currentNodeId }),
     useConversationStore: { getState: () => store, setState: (update) => Object.assign(store, update) },
@@ -125,7 +128,7 @@ function harness(run, tip = 'node-old') {
       requests.push({ conversationId, ...request });
       if (request.include.includes('transcript')) await bindings.loadTranscriptSnapshot(conversationId, store.currentNodeId);
     },
-    async refreshTaskNotifications() {}, async sendNextQueuedMessage() {},
+    async refreshTaskNotifications() {}, async sendNextQueuedMessage(id) { queued.push(id); },
   };
   bindings.scheduleConversationSyncRef = { current: bindings.scheduleConversationSync };
   const dispose = loadHook('useEffect', 'streamManager.onTranscriptPatch(', bindings)();
@@ -133,6 +136,7 @@ function harness(run, tip = 'node-old') {
   const startStreaming = loadHook('useCallback', 'streamManager.startStream(', bindings);
   return {
     store, requests, snapshots, renders, transcriptStateRef, dispose,
+    document: bindings.document, queued, cleaned,
     acceptStart, endStart,
     start: (request) => startStreaming('conv-1', request, request.content, undefined, tip),
     patch: (patch) => patchListener({
@@ -151,6 +155,63 @@ function harness(run, tip = 'node-old') {
     }),
   };
 }
+
+test('隐藏时丢弃详细过程，完成后保留队列执行并只跟随原分支', async () => {
+  for (const tip of ['node-old', 'sibling', null]) {
+    const app = harness({ runId: 'chat', kind: 'chat', anchorNodeId: tip === null ? null : 'node-old', targetNodeId: 'node-new' }, tip);
+    app.document.hidden = true;
+    app.patch(landedPatch(tip));
+    await app.flush();
+    assert.deepEqual(app.renders, []);
+    assert.deepEqual(app.snapshots, []);
+    await app.finish();
+    assert.deepEqual(app.requests, [], '隐藏期间结束任务不拉取详细内容');
+    assert.deepEqual(app.queued, ['conv-1'], '后台完成后继续发送排队消息');
+    assert.equal(app.cleaned.length, 1);
+    assert.equal(app.store.currentNodeId, tip === 'sibling' ? 'sibling' : 'node-new');
+  }
+});
+
+test('隐藏时取消历史请求，恢复时通过现有同步入口补齐页面', async () => {
+  const events = [];
+  let handleVisibility;
+  const visibility = {
+    hidden: false,
+    addEventListener(_type, callback) { handleVisibility = callback; },
+    removeEventListener() {},
+  };
+  const dispose = loadHook('useEffect', 'const syncBackendActiveStreams', {
+    document: visibility,
+    window: { clearTimeout() {} },
+    currentConversationIdRef: { current: 'conv-1' },
+    streamManager: {
+      isStreaming: () => false,
+      reconcileRuns: async () => 0,
+      onFinish: () => () => {},
+      subscribe: () => () => {},
+      getConversationStates: () => [],
+    },
+    messageApi: { getAllActiveStreams: async () => [] },
+    getActiveStreamPollingDelay: () => null,
+    shouldStartActiveStreamPolling: () => false,
+    refreshTaskNotifications() {},
+    setBackendActiveStreamConversationCounts() {},
+    setIsPageVisible(value) { events.push(['visible', value]); },
+    transcriptRequestCoordinatorRef: { current: { cancelActive() { events.push(['cancel']); } } },
+    async scheduleConversationSync(id, request) { events.push(['sync', id, request.include]); },
+  })();
+  await new Promise(setImmediate);
+  visibility.hidden = true;
+  handleVisibility();
+  assert.deepEqual(events, [['visible', false], ['cancel']]);
+  visibility.hidden = false;
+  handleVisibility();
+  assert.deepEqual(events.slice(2), [
+    ['visible', true], ['sync', 'conv-1', ['conversations', 'tree', 'transcript', 'taskState']],
+  ]);
+  await new Promise(setImmediate);
+  dispose();
+});
 
 function landedPatch(parentNodeId) {
   return {

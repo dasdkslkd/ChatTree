@@ -210,6 +210,7 @@ type QueuedMessage = {
 
 /* ---------- Component ---------- */
 export default function ChatPage() {
+  const [isPageVisible, setIsPageVisible] = useState(() => !document.hidden);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [outlineCollapsed, setOutlineCollapsed] = useState(false);
   const [rightPanelView, setRightPanelView] = useState<'outline' | 'side' | 'tasks' | 'files' | 'review'>('outline');
@@ -712,6 +713,7 @@ export default function ChatPage() {
     conversationId: string | null | undefined,
     tipNodeId?: string | null,
   ) => {
+    if (document.hidden) return;
     if (!conversationId || !tipNodeId) {
       transcriptRequestCoordinatorRef.current?.cancelActive();
       transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, runRevisions: {}, items: [] };
@@ -813,9 +815,11 @@ export default function ChatPage() {
           && visible.tipNodeId === requestedAnchorNodeId
         ) {
           useConversationStore.getState().setCurrentNodeIdLocal(startedAnchorNodeId);
-          void scheduleConversationSyncRef.current(convId, {
-            reason: 'run-started-anchor', include: ['tree'],
-          });
+          if (!document.hidden) {
+            void scheduleConversationSyncRef.current(convId, {
+              reason: 'run-started-anchor', include: ['tree'],
+            });
+          }
         }
       });
     },
@@ -1007,7 +1011,7 @@ export default function ChatPage() {
   const selectedSubagentRunId = selectedSideRunItem?.run.kind === 'subagent'
     ? selectedSideRunItem.run.runId
     : null;
-  const selectedRunTranscript = useRunTranscript(selectedSubagentRunId);
+  const selectedRunTranscript = useRunTranscript(isPageVisible ? selectedSubagentRunId : null);
 
   const currentBranchStreamingRunIds = useMemo(
     () => activeRunStates
@@ -1087,21 +1091,20 @@ export default function ChatPage() {
   useEffect(() => {
     const conversationId = currentConversation?.id;
     const runId = selectedSideRunId;
-    if (!conversationId || !runId) return;
+    if (!isPageVisible || !conversationId || !runId) return;
     const run = streamManager.getConversationStates(conversationId)
       .find((candidate) => candidate.runId === runId);
     if (
       run
       && SIDE_RUN_KINDS.has(run.kind)
       && run.kind !== 'subagent'
-      && (run.status === 'streaming' || run.status === 'waiting_approval' || run.status === 'stopping')
     ) {
       void streamManager.resumeStream(run.runId).catch(() => {});
     }
     return () => {
       if (run?.kind !== 'subagent') streamManager.detachRun(runId);
     };
-  }, [currentConversation?.id, selectedSideRunId]);
+  }, [currentConversation?.id, isPageVisible, selectedSideRunId]);
 
   const visibleQueuedMessages = useMemo(
     () => queuedMessages
@@ -1601,6 +1604,7 @@ export default function ChatPage() {
       }
     };
     const unsubscribe = streamManager.onTranscriptPatch((patch, sourceRun) => {
+      if (document.hidden) return;
       const visible = getCurrentVisibleTranscriptTip();
       if (!visible || visible.conversationId !== patch.conversation_id) return;
       if (!shouldPatchRunIntoMainConversation(sourceRun)) return;
@@ -1870,11 +1874,27 @@ export default function ChatPage() {
   // 不依赖当前查看的是哪个对话，因此切走的对话流完成也能正确落地。
   useEffect(() => {
     const unsubscribe = streamManager.onFinish(async ({ conversationId: finishedId, runId, drained, nodeId, targetNodeId, controller }) => {
+      const finishedRun = streamManager.getConversationStates(finishedId).find((state) => state.runId === runId);
+      const shouldPatchMainConversation = finishedRun ? shouldPatchRunIntoMainConversation(finishedRun) : true;
+      if (document.hidden) {
+        const selected = useConversationStore.getState();
+        const selectedTip = selected.currentNodeId || selected.currentConversation?.current_node_id || null;
+        if (
+          shouldPatchMainConversation && targetNodeId
+          && selected.currentConversation?.id === finishedId
+          && selectedTip === finishedRun?.anchorNodeId
+        ) {
+          selected.setCurrentNodeIdLocal(targetNodeId);
+        }
+        if (shouldPatchMainConversation || !finishedRun || !shouldRenderRunDraft(finishedRun)) {
+          streamManager.cleanupIfController(finishedId, controller, runId);
+        }
+        await sendNextQueuedMessage(finishedId);
+        return;
+      }
       if (finishedId === currentConversationIdRef.current) {
         void refreshTaskNotifications(finishedId);
       }
-      const finishedRun = streamManager.getConversationStates(finishedId).find((state) => state.runId === runId);
-      const shouldPatchMainConversation = finishedRun ? shouldPatchRunIntoMainConversation(finishedRun) : true;
       void scheduleConversationSync(finishedId, {
         reason: 'stream-finished-task-state',
         include: ['taskState'],
@@ -2056,9 +2076,18 @@ export default function ChatPage() {
     };
 
     const handleVisibilityChange = () => {
+      setIsPageVisible(!document.hidden);
       if (document.hidden) {
         clearTimer();
+        transcriptRequestCoordinatorRef.current?.cancelActive();
         return;
+      }
+      const conversationId = currentConversationIdRef.current;
+      if (conversationId) {
+        void scheduleConversationSync(conversationId, {
+          reason: 'page-visible',
+          include: ['conversations', 'tree', 'transcript', 'taskState'],
+        });
       }
       void syncBackendActiveStreams();
     };
@@ -2078,7 +2107,7 @@ export default function ChatPage() {
       unsubscribeStreamState();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [refreshTaskNotifications]);
+  }, [refreshTaskNotifications, scheduleConversationSync]);
 
   const handleSelectConversation = async (id: string) => {
     if (id === currentConversation?.id && editTargetNodeId) return;

@@ -26,7 +26,9 @@ class RetryableApiError extends Error {
 }
 
 const calls = { start: 0, attach: [], status: [], stop: [] };
+globalThis.document = { hidden: false };
 let scenario = 'reconnect';
+let statusOnlyTerminal;
 let signalStopStreamReady;
 let releaseStopStream;
 let pollDiscoveredRun;
@@ -76,6 +78,15 @@ const runsApi = {
   },
   async *attach(runId, options = {}) {
     calls.attach.push(runId);
+    if (scenario === 'status-only') {
+      for (const status of ['running', 'waiting_approval', 'running', statusOnlyTerminal]) {
+        yield { type: 'run_updated', run: {
+          run_id: runId, conversation_id: 'conv-1', kind: 'chat', status,
+          anchor_node_id: 'node-old', target_node_id: 'node-1', created_at: 1,
+        } };
+      }
+      return;
+    }
     if (scenario === 'timeline') {
       timelineRun = { ...timelineRun, status: 'completed', timeline: terminalTimeline };
       yield {
@@ -264,6 +275,7 @@ async function main() {
     assert.equal(manager.getConversationStates('conv-1')[0].status, 'completed');
     assert.deepEqual(acceptedRuns, ['run-1'], '重连与终态均不重复发布创建确认');
 
+
     scenario = 'manual-retry';
     calls.attach.length = 0;
     const manualManager = new StreamManager();
@@ -393,6 +405,22 @@ async function main() {
       };
     });
     assert.deepEqual(planRunIds, ['plan-run'], '计划动作仍可将临时标识映射到正式运行');
+    document.hidden = true;
+    let planCompleted = false;
+    await planManager.startPlanActionStream('conv-1', 'node-1', 'approve', async function* () {
+      yield {
+        type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-1', revision: 1,
+        run_id: 'hidden-plan', reset: true,
+        operations: [{ op: 'upsert', index: 0, item: {
+          type: 'assistant_answer', run_id: 'hidden-plan', content: '后台执行结果',
+        } }],
+      };
+      planCompleted = true;
+    });
+    document.hidden = false;
+    assert.equal(planCompleted, true, '隐藏不能中断仍由响应驱动的计划操作');
+    assert.deepEqual(planRunIds, ['plan-run'], '隐藏的计划操作不将正文分发到页面');
+    assert.deepEqual(planManager.getConversationStates('conv-1'), []);
 
     scenario = 'prune';
     const pruneManager = new StreamManager();
@@ -450,6 +478,28 @@ async function main() {
         }
       }
     }
+    for (const [terminal, expected] of [['completed', 'completed'], ['failed', 'error'], ['cancelled', 'stopped']]) {
+      scenario = 'status-only';
+      statusOnlyTerminal = terminal;
+      const statusManager = new StreamManager();
+      const patches = [];
+      const finishes = [];
+      const cleaned = [];
+      statusManager.onTranscriptPatch((patch) => patches.push(patch));
+      statusManager.onFinish((finish) => {
+        finishes.push(finish);
+        statusManager.cleanupIfController(finish.conversationId, finish.controller, finish.runId);
+        cleaned.push(statusManager.getConversationStates('conv-1').length);
+      });
+      await statusManager.startStream('conv-1', { content: '后台任务' });
+      assert.deepEqual(patches, [], '状态订阅不构造或分发详细过程');
+      assert.equal(finishes.length, 1);
+      assert.equal(finishes[0].status, expected);
+      assert.equal(finishes[0].drained, false, '恢复页面时需要重新获取正文');
+      assert.equal(statusManager.areRunsInactive(['run-1']), true);
+      assert.deepEqual(cleaned, [0], '终态通知必须携带当前所有权，以便清理已结束的正文缓存');
+    }
+
     console.log('streamManager resume tests passed');
   } finally {
     Module._load = originalLoad;

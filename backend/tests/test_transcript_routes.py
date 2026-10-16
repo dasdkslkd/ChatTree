@@ -1145,6 +1145,68 @@ def test_run_reconnect_keeps_terminal_and_child_created_after_snapshot(tmp_path,
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("status", [RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED])
+@pytest.mark.parametrize("finish_before_subscribe", [False, True])
+def test_status_only_subscription_skips_content_and_keeps_terminal_and_child_events(
+    tmp_path, monkeypatch, status, finish_before_subscribe,
+):
+    persistence, _repository, conversation_id, root, manager = _runtime(tmp_path)
+    assembler = TranscriptAssembler(persistence)
+
+    def unexpected_projection(*_args):
+        raise AssertionError("仅状态订阅不应构造正文投影")
+
+    monkeypatch.setattr(assembler, "patch_session", unexpected_projection)
+    monkeypatch.setattr(manager, "timeline_snapshot", unexpected_projection)
+
+    async def scenario():
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=root,
+            metadata=CHAT_METADATA,
+            initial_records=[_message(manager, "hidden-input", "user", "后台任务")],
+        )
+        stream = runs_route._subscribe_sse(manager, assembler, run.run_id, include_transcript=False)
+        initial = json.loads((await anext(stream)).removeprefix("data: "))
+        assert initial["type"] == "run_updated"
+        assert initial["run"]["status"] == "running"
+        await manager.append_events(run.run_id, [
+            {"event_type": "content_delta", "text": "隐藏内容" * 1000} for _ in range(100)
+        ])
+        child = await manager.create_run(
+            conversation_id=conversation_id, kind="subagent", anchor_node_id=root,
+            created_by_run_id=run.run_id, metadata=SUBAGENT_METADATA,
+            initial_records=[_message(manager, "hidden-child", "user", "子任务")],
+        )
+        await manager.append_event(run.run_id, _message(
+            manager, "hidden-answer", "assistant", "隐藏内容" * 1000, round_index=0,
+        ))
+        if finish_before_subscribe:
+            await manager.finish_run(run.run_id, status)
+        else:
+            await manager.update_status(run.run_id, RunStatus.WAITING_APPROVAL)
+        async with asyncio.timeout(2):
+            discovery = json.loads((await anext(stream)).removeprefix("data: "))
+            assert discovery["type"] == "run_discovered"
+            assert discovery["run"]["run_id"] == child.run_id
+            if not finish_before_subscribe:
+                waiting = json.loads((await anext(stream)).removeprefix("data: "))
+                assert waiting["run"]["status"] == "waiting_approval"
+                await manager.update_status(run.run_id, RunStatus.RUNNING)
+                resumed = json.loads((await anext(stream)).removeprefix("data: "))
+                assert resumed["run"]["status"] == "running"
+                await manager.finish_run(run.run_id, status)
+            remaining = [event async for event in stream]
+        terminal = json.loads(remaining[-2].removeprefix("data: "))
+        assert terminal["type"] == "run_updated"
+        assert terminal["run"]["status"] == status.value
+        assert remaining[-1] == "data: [DONE]\n\n"
+        assert "隐藏内容" not in "".join(remaining)
+        assert manager.get_run(run.run_id)["status"] == status.value
+        await manager.finish_run(child.run_id, RunStatus.CANCELLED)
+
+    asyncio.run(scenario())
+
+
 def test_unknown_conversation_transcript_returns_404(tmp_path):
     persistence = SQLitePersistence(tmp_path)
     persistence.initialize()

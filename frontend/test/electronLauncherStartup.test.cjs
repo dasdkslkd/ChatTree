@@ -193,48 +193,112 @@ assert.match(
   'Shortcut listeners should pass the owning web contents explicitly (before-input-event has no event.sender)',
 );
 
-test('窗口重新激活时聚焦当前页面，导航页和连接中页面保持壳层焦点', async () => {
-  const focused = [];
-  const shellWindow = new EventEmitter();
-  shellWindow.webContents = new EventEmitter();
-  shellWindow.loadFile = async () => {};
-  const context = {
-    BrowserWindow: function () { return shellWindow; },
-    path,
-    __dirname: path.join(__dirname, '../electron'),
-    shellWindow: null,
-    tabs: {
-      local: { view: { webContents: { focus: () => focused.push('local') } } },
-      remote: { view: { webContents: { focus: () => focused.push('remote') } } },
-      connecting: { view: null },
-    },
-    activeTabId: 'local',
-    TAB_BAR_HEIGHT: 36,
-    nativeTheme: { shouldUseDarkColors: false },
-    handleShortcut() {},
-    layoutActiveTab() {},
-  };
-  vm.runInNewContext(source.slice(
-    source.indexOf('async function createShellWindow()'),
-    source.indexOf('// ── 外观主题持久化'),
-  ), context);
-  await context.createShellWindow();
+for (const platform of ['win32', 'darwin', 'linux']) {
+  test(`${platform}：窗口焦点、关闭、托盘恢复和退出遵守应用生命周期`, async () => {
+    const focused = [];
+    const actions = [];
+    const shellWindow = new EventEmitter();
+    shellWindow.webContents = new EventEmitter();
+    shellWindow.loadFile = async () => {};
+    let hidden = false;
+    let minimized = false;
+    let restored = 0;
+    shellWindow.hide = () => { hidden = true; };
+    shellWindow.show = () => { hidden = false; };
+    shellWindow.isMinimized = () => minimized;
+    shellWindow.restore = () => { minimized = false; restored += 1; };
+    const app = new EventEmitter();
+    app.quit = () => actions.push('退出');
+    let tray = null;
+    const context = {
+      BrowserWindow: function () { return shellWindow; },
+      Tray: class extends EventEmitter {
+        constructor(icon) { super(); this.icon = icon; tray = this; }
+        setToolTip(value) { this.toolTip = value; }
+        setContextMenu(value) { this.menu = value; }
+        destroy() { this.destroyed = true; }
+      },
+      Menu: { buildFromTemplate: (template) => template },
+      app,
+      process: { platform },
+      path,
+      __dirname: path.join(__dirname, '../electron'),
+      shellWindow: null,
+      tray: null,
+      tabs: {
+        local: { view: { webContents: { focus: () => focused.push('local') } } },
+        remote: { view: { webContents: { focus: () => focused.push('remote') } } },
+        connecting: { view: null },
+      },
+      activeTabId: 'local',
+      TAB_BAR_HEIGHT: 36,
+      nativeTheme: { shouldUseDarkColors: false },
+      handleShortcut() {},
+      layoutActiveTab() {},
+      stopLauncher: async () => { actions.push('停止启动器'); },
+      installUpdateOnQuit: false,
+    };
+    vm.runInNewContext(source.slice(
+      source.indexOf('async function createShellWindow()'),
+      source.indexOf('// ── 外观主题持久化'),
+    ) + source.slice(source.indexOf('app.on("window-all-closed"')), context);
+    await context.createShellWindow();
 
-  shellWindow.emit('focus');
-  assert.deepEqual(focused, ['local']);
+    shellWindow.emit('focus');
+    assert.deepEqual(focused, ['local']);
 
-  context.activeTabId = 'remote';
-  shellWindow.emit('focus');
-  assert.deepEqual(focused, ['local', 'remote']);
+    context.activeTabId = 'remote';
+    shellWindow.emit('focus');
+    assert.deepEqual(focused, ['local', 'remote']);
 
-  context.activeTabId = null;
-  shellWindow.emit('focus');
-  assert.deepEqual(focused, ['local', 'remote']);
+    context.activeTabId = null;
+    shellWindow.emit('focus');
+    assert.deepEqual(focused, ['local', 'remote']);
 
-  context.activeTabId = 'connecting';
-  shellWindow.emit('focus');
-  assert.deepEqual(focused, ['local', 'remote']);
-});
+    context.activeTabId = 'connecting';
+    shellWindow.emit('focus');
+    assert.deepEqual(focused, ['local', 'remote']);
+
+    let prevented = false;
+    const event = { preventDefault() { prevented = true; } };
+    shellWindow.emit('close', event);
+    assert.equal(prevented, platform === 'win32');
+    assert.equal(hidden, platform === 'win32');
+    assert.equal(context.shellWindow, shellWindow);
+    assert.deepEqual(actions, [], '关闭窗口时不应提前停止启动器');
+
+    if (platform === 'win32') {
+      assert.ok(fs.existsSync(tray.icon), '托盘图标必须随应用提供');
+      assert.equal(tray.toolTip, 'ChatTree');
+      tray.emit('click');
+      assert.equal(hidden, false, '点击托盘恢复原窗口');
+      assert.equal(context.shellWindow, shellWindow);
+
+      minimized = true;
+      tray.menu.find((item) => item.label === '显示窗口').click();
+      assert.equal(minimized, false);
+      assert.equal(restored, 1, '托盘可恢复已最小化的窗口');
+
+      shellWindow.emit('close', event);
+      assert.equal(hidden, true, '恢复后仍可再次隐藏');
+      tray.menu.find((item) => item.label === '退出').click();
+      assert.deepEqual(actions, ['退出'], '托盘退出必须进入应用的统一退出流程');
+      actions.length = 0;
+    } else {
+      assert.equal(tray, null, '其他系统不创建 Windows 托盘');
+    }
+
+    await app.listeners('before-quit')[0](event);
+    assert.deepEqual(actions, ['停止启动器', '退出']);
+    prevented = false;
+    shellWindow.emit('close', event);
+    assert.equal(prevented, false, '主动退出应用时允许销毁窗口');
+    shellWindow.emit('closed');
+    assert.equal(context.shellWindow, null);
+    assert.equal(context.tray, null);
+    if (tray) assert.equal(tray.destroyed, true);
+  });
+}
 
 test('开发版使用独立桌面存储，安装版目录和显式启动器目录保持不变', () => {
   const projectRoot = path.resolve(__dirname, '../..');

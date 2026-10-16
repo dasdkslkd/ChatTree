@@ -57,4 +57,9 @@ export interface RunDiscoveredEvent {
   run: RunRecord;
 }
 
-export type RunStreamEvent = TranscriptPatch | RunDiscoveredEvent;
+export interface RunUpdatedEvent {
+  type: 'run_updated';
+  run: RunRecord;
+}
+
+export type RunStreamEvent = TranscriptPatch | RunDiscoveredEvent | RunUpdatedEvent;

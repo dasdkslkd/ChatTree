@@ -165,7 +165,7 @@ export async function* parseRunStreamSseResponse(
     const payload = chunk as { type?: unknown; run?: unknown };
     if (
       payload?.type !== 'transcript_patch'
-      && !(payload?.type === 'run_discovered' && payload.run && typeof payload.run === 'object')
+      && !((payload?.type === 'run_discovered' || payload?.type === 'run_updated') && payload.run && typeof payload.run === 'object')
     ) {
       throw unexpectedApiResponse(
         response.status,
@@ -212,14 +212,35 @@ export const runsApi = {
     runId: string,
     options: RunAttachOptions,
   ): AsyncGenerator<RunStreamEvent, void> {
-    const { signal } = options;
-    const started = perfNow();
-    const response = await leaseGuardedFetch(
-      `/runs/${encodeURIComponent(runId)}/events`,
-      { signal },
-    );
-    recordSpan('stream.fetch', started, { run_id: runId, route: 'runs.events' });
-    yield* parseRunStreamSseResponse(response, { run_id: runId, route: 'runs.events' });
+    let visibilityController = new AbortController();
+    const handleVisibilityChange = () => visibilityController.abort();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    try {
+      while (!options.signal?.aborted) {
+        const signal = options.signal
+          ? AbortSignal.any([options.signal, visibilityController.signal])
+          : visibilityController.signal;
+        const started = perfNow();
+        const query = new URLSearchParams({ include_transcript: String(!document.hidden) });
+        try {
+          const response = await leaseGuardedFetch(
+            `/runs/${encodeURIComponent(runId)}/events?${query}`,
+            { signal },
+          );
+          recordSpan('stream.fetch', started, { run_id: runId, route: 'runs.events' });
+          for await (const event of parseRunStreamSseResponse(response, { run_id: runId, route: 'runs.events' })) {
+            if (signal.aborted) break;
+            yield event;
+          }
+          if (!visibilityController.signal.aborted) return;
+        } catch (error) {
+          if (!visibilityController.signal.aborted || options.signal?.aborted) throw error;
+        }
+        visibilityController = new AbortController();
+      }
+    } finally {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
   },
 
   stop: async (runId: string): Promise<void> => {

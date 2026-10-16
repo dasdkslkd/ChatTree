@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, WebContentsView, Menu, dialog, shell, nativeTheme } = require("electron");
+const { app, BrowserWindow, ipcMain, WebContentsView, Menu, Tray, dialog, shell, nativeTheme } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const path = require("path");
 const fs = require("fs");
@@ -30,6 +30,7 @@ let launcherProcess = null;
 let launcherOrigin = null;
 let logStream = null;
 let shellWindow = null;
+let tray = null;
 let installUpdateOnQuit = false;
 const tabs = {};
 let activeTabId = null;
@@ -532,7 +533,28 @@ async function createShellWindow() {
     tabs[activeTabId]?.view?.webContents.focus();
   });
   shellWindow.on("resize", layoutActiveTab);
+  if (process.platform === "win32") {
+    tray = new Tray(path.join(__dirname, "tray.ico"));
+    const showWindow = () => {
+      if (shellWindow.isMinimized()) shellWindow.restore();
+      shellWindow.show();
+    };
+    tray.setToolTip("ChatTree");
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: "显示窗口", click: showWindow },
+      { type: "separator" },
+      { label: "退出", click: () => app.quit() },
+    ]));
+    tray.on("click", showWindow);
+    shellWindow.on("close", (event) => {
+      if (isQuitting) return;
+      event.preventDefault();
+      shellWindow.hide();
+    });
+  }
   shellWindow.on("closed", () => {
+    tray?.destroy();
+    tray = null;
     shellWindow = null;
   });
   await shellWindow.loadFile(path.join(__dirname, "shell.html"));

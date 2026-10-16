@@ -92,13 +92,14 @@ async def _subscribe_sse(
     transcript_assembler: TranscriptAssembler,
     run_id: str,
     from_revision: int = 0,
+    include_transcript: bool = True,
 ):
     profiler = get_profiler()
     emitted = 0
     run = run_manager.get_run(run_id)
     if run is None:
         return
-    patch_session = transcript_assembler.patch_session(run)
+    patch_session = transcript_assembler.patch_session(run) if include_transcript else None
 
     def project_child(payload: Dict[str, Any]) -> Dict[str, Any] | None:
         if payload.get("event_type", payload.get("record_type")) != "child_run_started":
@@ -119,8 +120,8 @@ async def _subscribe_sse(
             "run": public_run_dict(discovered_run),
         }
 
-    # 捕获当前投影及其事件游标；历史文本只发送一次，不逐个重放旧分片。
-    snapshot = run_manager.timeline_snapshot(run_id)
+    # 详情模式恢复正文快照；仅状态模式只恢复子运行和生命周期，不构造正文投影。
+    snapshot = run_manager.timeline_snapshot(run_id) if include_transcript else None
     records = run_manager.read_records(run_id, 0)
     next_record = len(records)
     cursor = max(0, int(from_revision or 0), int(run.get("stream_revision") or 0))
@@ -130,12 +131,15 @@ async def _subscribe_sse(
         if discovery is not None:
             emitted += 1
             yield _format_sse_data(discovery)
-    patch_session.restore(snapshot)
-    patch = patch_session.restored_patch()
-    if patch is not None:
-        profiler.mark("sse.first_event", run_id=run_id, route="runs")
-        emitted += 1
-        yield _format_sse_data(patch)
+    if patch_session is not None:
+        patch_session.restore(snapshot)
+        patch = patch_session.restored_patch()
+        if patch is not None:
+            profiler.mark("sse.first_event", run_id=run_id, route="runs")
+            emitted += 1
+            yield _format_sse_data(patch)
+    else:
+        yield _format_sse_data({"type": "run_updated", "run": run})
 
     if not finished:
         terminal_received = False
@@ -146,7 +150,17 @@ async def _subscribe_sse(
                     continue
                 terminal_received = payload.get("event_type") == "run_finished"
                 discovery = project_child(payload)
-                stream_event = discovery if discovery is not None else patch_session.feed(payload)
+                if discovery is not None:
+                    stream_event = discovery
+                elif patch_session is not None:
+                    stream_event = patch_session.feed(payload)
+                elif payload["event_type"] in {
+                    "run_status_changed", "run_anchor_bound", "run_target_bound",
+                    "run_cancellation_parent_updated", "permission_mode_changed", "run_finished",
+                }:
+                    stream_event = {"type": "run_updated", "run": run_manager.get_run(run_id)}
+                else:
+                    stream_event = None
                 if stream_event is not None:
                     emitted += 1
                     yield _format_sse_data(stream_event)
@@ -157,9 +171,12 @@ async def _subscribe_sse(
                 if discovery is not None:
                     emitted += 1
                     yield _format_sse_data(discovery)
-            snapshot = run_manager.timeline_snapshot(run_id)
-            patch_session.restore(snapshot)
-            stream_event = patch_session.restored_patch()
+            if patch_session is not None:
+                snapshot = run_manager.timeline_snapshot(run_id)
+                patch_session.restore(snapshot)
+                stream_event = patch_session.restored_patch()
+            else:
+                stream_event = {"type": "run_updated", "run": run_manager.get_run(run_id)}
             if stream_event is not None:
                 emitted += 1
                 yield _format_sse_data(stream_event)
@@ -357,6 +374,7 @@ async def stream_run_events(
     request: Request,
     run_id: str,
     from_revision: int = 0,
+    include_transcript: bool = True,
     run_manager: RunManager = Depends(get_run_manager),
 ):
     run = run_manager.get_run(run_id)
@@ -369,7 +387,7 @@ async def stream_run_events(
         )
     transcript_assembler = get_transcript_assembler(request)
     return StreamingResponse(
-        _subscribe_sse(run_manager, transcript_assembler, run_id, from_revision),
+        _subscribe_sse(run_manager, transcript_assembler, run_id, from_revision, include_transcript),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
