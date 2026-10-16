@@ -9,7 +9,7 @@ sys.path.insert(0, ".")
 
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.chat.canonical_reader import messages_by_node
-from backend.core.chat.compact import COMPACT_MAX_OUTPUT_TOKENS, COMPACT_SUMMARY_MAX_TOKENS, get_auto_compact_threshold, microcompact_messages
+from backend.core.chat.compact import COMPACT_MAX_OUTPUT_TOKENS, COMPACT_SUMMARY_MAX_TOKENS, get_auto_compact_threshold
 from backend.core.chat.conversation import Conversation
 from backend.core.chat.node import NodeManager
 from backend.core.config.config import cfg
@@ -380,18 +380,94 @@ def test_messages_to_keep_preserves_latest_original_turn_after_summary():
     assert "first old answer" not in contents
 
 
-def test_microcompact_shortens_large_tool_results_without_touching_user_text():
-    messages = [
-        {"role": "user", "content": "u" * 12000},
-        {"role": "tool", "content": "x" * 12000, "tool_call_id": "call-1", "name": "shell"},
+@pytest.mark.parametrize("round_budget", [0, 32_000])
+def test_tool_result_history_matches_live_rounds(tmp_path, monkeypatch, round_budget):
+    import json
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+    from test_stream_tool_approval import FakeStreamingToolManager, make_tool_call
+
+    monkeypatch.setitem(cfg.data, "tools", {
+        "max_result_length": 8_000, "max_round_result_length": round_budget,
+    })
+    manager = _manager(str(tmp_path))
+    manager.tool_manager = FakeStreamingToolManager()
+    raw_result = json.dumps({"content": "甲😀\n" * 5_000}, ensure_ascii=False)
+    monkeypatch.setattr(manager.tool_manager, "execute_tool", AsyncMock(return_value=raw_result))
+    monkeypatch.setattr(manager.tool_manager, "get_openai_tools", lambda: [
+        {"type": "function", "function": {
+            "name": name, "parameters": {"type": "object", "properties": {}},
+        }} for name in ("grep", "read")
+    ])
+    batches = [
+        [make_tool_call("grep", {"pattern": str(index)}) for index in range(5)],
+        [make_tool_call("read", {"path": "long.txt", "line_count": 5_000})],
+        [make_tool_call("grep", {"pattern": "最后一批"})],
     ]
+    for round_index, batch in enumerate(batches):
+        for index, call in enumerate(batch):
+            call["id"] = f"call-{round_index}-{index}"
+    conversation = manager.create_conversation("工具结果历史重放")
+    cid = conversation.metadata["id"]
 
-    compacted = microcompact_messages(messages, max_tool_content_chars=2000)
+    class Provider(CompactProvider):
+        def __init__(self):
+            super().__init__()
+            self.requests = []
+            self.replays = []
 
-    assert compacted[0]["content"] == "u" * 12000
-    assert len(compacted[1]["content"]) < 2600
-    assert "[microcompact]" in compacted[1]["content"]
-    assert "12000 chars" in compacted[1]["content"]
+        async def generate_response_stream(self, model, messages, stream_controller=None, **kwargs):
+            index = len(self.requests)
+            self.requests.append(deepcopy(messages))
+            if index:
+                self.replays.append(manager._prepare_messages_for_api_with_conversation(
+                    manager.get_conversation(cid),
+                ))
+            async for chunk in super().generate_response_stream(
+                model, messages, stream_controller=stream_controller, **kwargs,
+            ):
+                if chunk["status"] == StreamStatus.COMPLETE and index < len(batches):
+                    yield StreamChunk(
+                        status=StreamStatus.CONTENT, event_type="tool_calls_committed",
+                        tool_calls=batches[index],
+                    )
+                    chunk["metadata"] = {"finish_reason": "tool_calls"}
+                yield chunk
+
+    provider = Provider()
+    manager.model_manager.provider = provider
+
+    async def scenario():
+        try:
+            chunks = [chunk async for chunk in stream_run(
+                manager, cid, "用户原文" * 3_000, model_id="fake-model",
+                parent_node_id=conversation.root_node_id,
+            )]
+            assert not [chunk for chunk in chunks if chunk.get("error")]
+            assert len(provider.requests) == len(batches) + 1
+            reloaded = _manager(str(tmp_path))
+            try:
+                provider.replays.append(reloaded._prepare_messages_for_api_with_conversation(
+                    reloaded.get_conversation(cid),
+                ))
+                for live, replay in zip([*provider.requests[1:], provider.requests[-1]], provider.replays):
+                    fields = ("role", "content", "tool_call_id", "name")
+                    assert [
+                        {key: message[key] for key in fields} for message in replay if message["role"] == "tool"
+                    ] == [
+                        {key: message[key] for key in fields} for message in live if message["role"] == "tool"
+                    ]
+                tools = [message for message in provider.requests[-1] if message["role"] == "tool"]
+                assert tools[5]["content"] == raw_result
+                assert json.loads(tools[-1]["content"])["read_more"]
+                assert any(message["content"].startswith("persisted:") for message in tools) == bool(round_budget)
+                assert any(message["content"] == "用户原文" * 3_000 for message in provider.replays[-1])
+            finally:
+                await reloaded.run_manager.close()
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("focus_new_node", [True, False])

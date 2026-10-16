@@ -36,7 +36,6 @@ from .compact import (
     get_compact_user_summary_message,
     get_compact_prompt,
     format_compact_summary,
-    microcompact_messages,
 )
 from .prune_summary import (
     PRUNE_BRANCH_DIGEST_MAX_OUTPUT_TOKENS,
@@ -3732,22 +3731,22 @@ class ChatManager:
                 elif role == Role.ASSISTANT.value:
                     assistant = Message(dict(message))
                     pairs = tool_history_by_message_id.get(message["id"], [])
-                    assistant["tool_calls"] = [pair[0]["tool_calls"][0] for pair in pairs] or None
+                    tool_calls = [pair[0]["tool_calls"][0] for pair in pairs]
+                    assistant["tool_calls"] = tool_calls or None
                     assistant["model_state_items"] = [
                         state
                         for state in state_by_message_id.get(message["id"], [])
                         if model_route is not None and state["route_id"] == model_route["route_id"]
                     ] or None
                     append_message(assistant)
-                    for call_message, result_message in pairs:
-                        for tool_msg in apply_round_tool_result_budget(
-                            [result_message], call_message["tool_calls"]
-                        ):
-                            append_message(tool_msg)
+                    for tool_msg in apply_round_tool_result_budget(
+                        [result_message for _, result_message in pairs], tool_calls,
+                    ):
+                        append_message(tool_msg)
                 elif role == Role.SYSTEM.value:
                     append_message(message)
 
-        return self._prepare_multimodal_messages(microcompact_messages(msg_dict), model_route)
+        return self._prepare_multimodal_messages(msg_dict, model_route)
 
     def _run_event_stream_chunk(
         self,

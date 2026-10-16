@@ -9,7 +9,6 @@ COMPACT_SUMMARY_MAX_TOKENS = 20_000
 AUTO_COMPACT_RATIO = 0.9
 MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3
-MICROCOMPACT_MAX_TOOL_CONTENT_CHARS = 8_000
 POST_COMPACT_MAX_FILES_TO_RESTORE = 5
 POST_COMPACT_MAX_CHARS_PER_FILE = 20_000
 
@@ -102,30 +101,6 @@ def get_compact_user_summary_message(
             "to repeat information already present, announce the summary, or recap it before answering."
         )
     return base
-
-
-def microcompact_messages(
-    messages: List[Dict[str, Any]],
-    max_tool_content_chars: int = MICROCOMPACT_MAX_TOOL_CONTENT_CHARS,
-) -> List[Dict[str, Any]]:
-    """确定性瘦身：压缩过大的 tool 结果，保留用户/助手正文原样。"""
-    compacted: List[Dict[str, Any]] = []
-    for message in messages:
-        role = message.get("role")
-        content = str(message.get("content") or "")
-        if role != "tool" or len(content) <= max_tool_content_chars:
-            compacted.append(dict(message))
-            continue
-
-        head_chars = max(max_tool_content_chars - 300, 0)
-        compacted_message = dict(message)
-        compacted_message["content"] = (
-            content[:head_chars].rstrip()
-            + f"\n\n[microcompact] Tool result truncated from {len(content)} chars "
-            f"to {head_chars} chars for model context. Use the original transcript/tool result storage for full details."
-        )
-        compacted.append(compacted_message)
-    return compacted
 
 
 def extract_mentioned_import_filenames(messages: List[Dict[str, Any]], max_files: int = POST_COMPACT_MAX_FILES_TO_RESTORE) -> List[str]:
