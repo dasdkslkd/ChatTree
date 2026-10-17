@@ -243,13 +243,16 @@ def test_multimodal_image_blocks_convert_for_provider_formats():
     _, gemini_messages = gemini._convert_messages(messages)
     assert gemini_messages[0]["parts"] == [
         {"text": "看看这张图"},
-        {"inline_data": {"mime_type": "image/png", "data": "aGVsbG8="}},
+        {"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}},
     ]
 
 
-def test_tool_images_use_each_provider_protocol_and_preserve_parallel_batch():
+@pytest.mark.parametrize("image_count", [1, 2])
+def test_tool_images_use_each_provider_protocol_and_preserve_parallel_batch(image_count):
     url = "data:image/png;base64,aGVsbG8="
-    content = [{"type": "text", "text": '{"kind":"image"}'}, {"type": "image_url", "image_url": {"url": url}}]
+    content = [{"type": "text", "text": '{"kind":"image"}'}] + [
+        {"type": "image_url", "image_url": {"url": url}} for _ in range(image_count)
+    ]
     messages = [
         {"role": "assistant", "content": "", "tool_calls": [
             {"id": "image-call", "function": {"name": "read", "arguments": "{}"}},
@@ -260,9 +263,8 @@ def test_tool_images_use_each_provider_protocol_and_preserve_parallel_batch():
     ]
     responses = OpenAICompatibleProvider({"api_key": "test"}, _route("openai_responses"))
     _, inputs = responses._convert_messages_to_responses_input(messages)
-    assert inputs[2]["output"] == [
-        {"type": "input_text", "text": '{"kind":"image"}'},
-        {"type": "input_image", "image_url": url},
+    assert inputs[2]["output"] == [{"type": "input_text", "text": '{"kind":"image"}'}] + [
+        {"type": "input_image", "image_url": url} for _ in range(image_count)
     ]
     chat = OpenAICompatibleProvider({"api_key": "test"}, _route("openai_chat_completions"))
     converted = chat._convert_messages(messages)
@@ -279,9 +281,14 @@ def test_tool_images_use_each_provider_protocol_and_preserve_parallel_batch():
     }
     gemini = GeminiProvider({"api_key": "test"}, _route("gemini_generate_content"))
     _, converted = gemini._convert_messages(messages)
-    assert converted[1]["parts"][0]["functionResponse"]["response"] == {"kind": "image"}
-    assert converted[1]["parts"][1] == {"inline_data": {"mime_type": "image/png", "data": "aGVsbG8="}}
-    assert "functionResponse" in converted[1]["parts"][2]
+    assert [part["functionCall"]["id"] for part in converted[0]["parts"]] == ["image-call", "text-call"]
+    assert converted[1] == {"role": "user", "parts": [
+        {"functionResponse": {
+            "id": "image-call", "name": "read", "response": {"kind": "image"},
+            "parts": [{"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}} for _ in range(image_count)],
+        }},
+        {"functionResponse": {"id": "text-call", "name": "read", "response": {"content": "文字"}}},
+    ]}
 
 
 if __name__ == "__main__":

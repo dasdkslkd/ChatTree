@@ -706,7 +706,7 @@ def test_native_continuation_payloads_keep_private_state_and_order():
     )
     gemini = GeminiProvider({"api_key": "test"}, gemini_route)
     signed_part = {
-        "functionCall": {"name": "lookup", "args": {"q": "x"}},
+        "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "x"}},
         "thoughtSignature": "signed-thought",
     }
     _, gemini_messages = gemini._convert_messages([
@@ -721,13 +721,6 @@ def test_native_continuation_payloads_keep_private_state_and_order():
                     "role": "model",
                     "parts": [signed_part],
                 },
-                "state_payload": {
-                    "role": "model",
-                    "layout": [{
-                        "tool_call_id": "call_1",
-                        "thoughtSignature": "signed-thought",
-                    }],
-                },
             }],
             "tool_calls": [{
                 "id": "call_1",
@@ -738,11 +731,13 @@ def test_native_continuation_payloads_keep_private_state_and_order():
         {
             "role": "tool",
             "name": "lookup",
+            "tool_call_id": "call_1",
             "content": "{\"value\":1}",
         },
     ])
     assert gemini_messages[0]["parts"][0] == signed_part
     assert gemini_messages[1]["parts"][0]["functionResponse"]["name"] == "lookup"
+    assert gemini_messages[1]["parts"][0]["functionResponse"]["id"] == "call_1"
 
 
 def test_chat_reasoning_profiles_control_history_and_native_fields():
@@ -981,6 +976,49 @@ def test_minimal_model_state_survives_sqlite_restart(tmp_path):
     )[node_id]
     assert items[0]["native_payload"] == payload
     assert items[0]["route_id"] == "gateway:gpt:responses"
+
+
+def test_gemini_native_tool_state_survives_sqlite_restart(tmp_path):
+    gemini_route = route("gemini_generate_content")
+    signed_part = {
+        "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "original"}},
+        "thoughtSignature": "signed-thought",
+    }
+    thought_part = {"text": "private", "thought": True}
+    native = {"role": "model", "parts": [
+        thought_part, {"text": "original answer"}, signed_part,
+    ]}
+    persistence = SQLitePersistence(tmp_path / "sqlite")
+    persistence.initialize()
+    repository = ChatRepository(persistence)
+    conversation_id = repository.create_conversation("Gemini restart")
+    node_id = repository.create_node(conversation_id, parent_id=None)
+    asyncio.run(commit_records(repository, conversation_id, node_id, [
+        message_record("assistant", "current answer", model_route_id=gemini_route["route_id"],
+                       round_index=0, model_state_items=[{"kind": "assistant_message", "payload": native}]),
+    ]))
+
+    reopened = ChatRepository(SQLitePersistence(tmp_path / "sqlite"))
+    reopened.persistence.initialize()
+    states = model_state_items_by_node(reopened, conversation_id, [node_id])[node_id]
+    provider = GeminiProvider({"api_key": "test"}, gemini_route)
+    _, converted = provider._convert_messages([
+        {"role": "assistant", "content": "current answer", "model_state_items": states, "tool_calls": [{
+            "id": "call_1", "function": {"name": "lookup", "arguments": '{"q":"current"}'},
+        }]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": "result"},
+    ])
+
+    assert converted == [
+        {"role": "model", "parts": [thought_part, {"text": "current answer"}, {
+            "functionCall": {"id": "call_1", "name": "lookup", "args": {"q": "current"}},
+            "thoughtSignature": "signed-thought",
+        }]},
+        {"role": "user", "parts": [{"functionResponse": {
+            "id": "call_1", "name": "lookup", "response": {"result": "result"},
+        }}]},
+    ]
+    assert states[0]["native_payload"] == native
 
 
 def test_restarted_chat_rebuilds_protocol_view_from_native_items(tmp_path):

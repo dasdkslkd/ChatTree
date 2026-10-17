@@ -103,7 +103,7 @@ def to_gemini_parts(content: Any) -> List[Dict[str, Any]]:
             parsed = parse_data_image_url((block.get("image_url") or {}).get("url"))
             if parsed:
                 mime_type, data = parsed
-                parts.append({"inline_data": {"mime_type": mime_type, "data": data}})
+                parts.append({"inlineData": {"mimeType": mime_type, "data": data}})
         else:
             text = block.get("text") or str(block)
             parts.append({"text": text})

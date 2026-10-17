@@ -91,48 +91,42 @@ class GeminiProvider(BaseProvider):
         gemini_messages: List[Dict[str, Any]] = []
 
         for msg in messages:
-            layout = None
+            native_parts = None
             for item in msg.get("model_state_items") or []:
-                payload = item.get("state_payload") or item.get("native_payload")
+                payload = item.get("native_payload")
                 if (
                     item.get("route_id") == self.route["route_id"]
                     and item.get("kind") == "assistant_message"
                     and isinstance(payload, dict)
-                    and isinstance(payload.get("layout"), list)
+                    and isinstance(payload.get("parts"), list)
                 ):
-                    layout = payload["layout"]
+                    native_parts = payload["parts"]
                     break
-            if layout is not None:
-                tool_calls = {
-                    str(call.get("id") or ""): call
-                    for call in (msg.get("tool_calls") or [])
-                }
+            if native_parts is not None:
+                tool_calls = iter(msg.get("tool_calls") or [])
                 parts: List[Dict[str, Any]] = []
                 text_emitted = False
-                for entry in layout:
-                    if not isinstance(entry, dict):
-                        continue
-                    if isinstance(entry.get("state"), dict):
-                        parts.append(deepcopy(entry["state"]))
-                    elif "text" in entry and not text_emitted and msg.get("content"):
-                        parts.extend(to_gemini_parts(msg.get("content") or ""))
-                        text_emitted = True
-                    elif entry.get("tool_call_id") in tool_calls:
-                        call = tool_calls[str(entry["tool_call_id"])]
+                for part in native_parts:
+                    if part.get("functionCall"):
+                        call = next(tool_calls)
                         fn = call.get("function") or {}
                         try:
                             args = json.loads(fn.get("arguments") or "{}")
                         except json.JSONDecodeError:
                             args = {"arguments": fn.get("arguments") or ""}
-                        function_part = {
-                            "functionCall": {
-                                "name": fn.get("name", ""),
-                                "args": args,
-                            }
+                        function_part = deepcopy(part)
+                        function_part["functionCall"] = {
+                            "id": call["id"],
+                            "name": fn.get("name", ""),
+                            "args": args,
                         }
-                        if entry.get("thoughtSignature"):
-                            function_part["thoughtSignature"] = entry["thoughtSignature"]
                         parts.append(function_part)
+                    elif "text" in part and not (part.get("thought") or part.get("thoughtSignature")):
+                        if not text_emitted and msg.get("content"):
+                            parts.extend(to_gemini_parts(msg["content"]))
+                            text_emitted = True
+                    else:
+                        parts.append(deepcopy(part))
                 if msg.get("content") and not text_emitted:
                     parts.extend(to_gemini_parts(msg.get("content") or ""))
                 gemini_messages.append({"role": "model", "parts": parts})
@@ -152,7 +146,7 @@ class GeminiProvider(BaseProvider):
                         args = json.loads(fn.get("arguments") or "{}")
                     except json.JSONDecodeError:
                         args = {"arguments": fn.get("arguments") or ""}
-                    parts.append({"functionCall": {"name": fn.get("name", ""), "args": args}})
+                    parts.append({"functionCall": {"id": tool_call["id"], "name": fn.get("name", ""), "args": args}})
                 gemini_messages.append({"role": "model", "parts": parts})
                 continue
             if role == "tool":
@@ -163,12 +157,17 @@ class GeminiProvider(BaseProvider):
                     response = json.loads(text)
                 except json.JSONDecodeError:
                     response = {"result": text}
+                function_response = {
+                    "id": msg["tool_call_id"],
+                    "name": tool_name,
+                    "response": response,
+                }
+                image_parts = [part for part in parts if "inlineData" in part]
+                if image_parts:
+                    function_response["parts"] = image_parts
                 gemini_messages.append({
                     "role": "user",
-                    "parts": [
-                        {"functionResponse": {"name": tool_name, "response": response}},
-                        *[part for part in parts if "inline_data" in part],
-                    ],
+                    "parts": [{"functionResponse": function_response}],
                 })
                 continue
             gemini_messages.append({
@@ -492,30 +491,6 @@ class GeminiProvider(BaseProvider):
                     event_type="tool_calls_committed",
                     tool_calls=list(tool_calls_by_id.values()),
                 )
-            state_layout = []
-            has_state = False
-            tool_position = 0
-            for part in native_parts:
-                if part.get("functionCall"):
-                    tool_call_id = (
-                        native_tool_call_ids[tool_position]
-                        if tool_position < len(native_tool_call_ids)
-                        else ""
-                    )
-                    tool_position += 1
-                    entry = {"tool_call_id": tool_call_id}
-                    if part.get("thoughtSignature"):
-                        entry["thoughtSignature"] = part["thoughtSignature"]
-                        has_state = True
-                    state_layout.append(entry)
-                elif part.get("thought") or part.get("thoughtSignature"):
-                    state_layout.append({"state": part})
-                    has_state = True
-                elif "text" in part:
-                    state_layout.append({"text": True})
-                else:
-                    state_layout.append({"state": part})
-                    has_state = True
             yield StreamChunk(
                 status=StreamStatus.CONTENT,
                 content=None,
@@ -540,16 +515,6 @@ class GeminiProvider(BaseProvider):
                         "role": "model",
                         "parts": native_parts,
                     },
-                    **(
-                        {
-                            "state_payload": {
-                                "role": "model",
-                                "layout": state_layout,
-                            }
-                        }
-                        if has_state
-                        else {}
-                    ),
                 },
             )
             yield StreamChunk(
