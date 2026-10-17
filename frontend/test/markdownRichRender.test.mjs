@@ -17,8 +17,9 @@ await mkdir(tempDir, { recursive: true });
 await writeFile(
   entryPath,
   [
+    "import MarkdownBasic from '@/components/markdown/MarkdownBasic';",
     "import MarkdownRich from '@/components/markdown/MarkdownRich';",
-    "export { MarkdownRich };",
+    "export { MarkdownBasic, MarkdownRich };",
     '',
   ].join('\n'),
   'utf8',
@@ -67,6 +68,16 @@ assert.match(html, /details/i);
 
 const css = await readFile(path.join(projectRoot, 'src/App.css'), 'utf8');
 assert.match(css, /\.prose \.katex-display/);
+
+for (const Renderer of [bundle.MarkdownBasic, bundle.MarkdownRich]) {
+  const rendered = renderToStaticMarkup(
+    React.createElement(Renderer, null, '范围 8~15%、20~30%；~原文~；~~删除线~~；**加粗**；`8~15%`'),
+  );
+  assert.equal(
+    rendered,
+    '<p>范围 8~15%、20~30%；~原文~；<del>删除线</del>；<strong>加粗</strong>；<code>8~15%</code></p>',
+  );
+}
 
 await rm(tempDir, { recursive: true, force: true });
 console.log('markdownRichRender tests passed');

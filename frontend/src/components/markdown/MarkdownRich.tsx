@@ -20,7 +20,7 @@ export default function MarkdownRich({ children, components, enableMermaid = fal
   if (enableMermaid) rehypePlugins.push(rehypeMermaid as never);
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkMath]}
+      remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath]}
       rehypePlugins={rehypePlugins}
       components={components}
     >
