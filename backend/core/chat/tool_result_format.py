@@ -182,9 +182,10 @@ def apply_round_tool_result_budget(
         if isinstance(arguments, str):
             arguments = _parse_json_object(arguments)
         if (
-            function.get("name") == "read"
-            and isinstance(arguments, dict)
-            and read_has_explicit_length(arguments)
+            function.get("name") == "read_main_conversation"
+            or (function.get("name") == "read"
+                and isinstance(arguments, dict)
+                and read_has_explicit_length(arguments))
         ):
             preserved_call_ids.add(call["id"])
 

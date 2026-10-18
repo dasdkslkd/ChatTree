@@ -25,6 +25,8 @@ CANONICAL_CODING_TOOLS = {
     "exit_plan_mode",
 }
 
+SIDEBAR_TOOLS = ("read_main_conversation", "notify_main_conversation")
+
 DISCOVERY_TOOLS = {"tools"}
 
 PLAN_MUTATING_TOOLS = {"agent", "edit", "memory", "shell"}
@@ -210,6 +212,8 @@ class ToolExposureResolver:
         if context.disallowed_tools:
             visible -= _names_matching(visible, context.disallowed_tools)
 
+        if context.run_kind != "sidebar":
+            visible -= set(SIDEBAR_TOOLS)
         visible -= self._hidden
         if context.run_kind != "chat" or context.permission_mode in {"plan", "plan_mode"}:
             visible.discard("memory")

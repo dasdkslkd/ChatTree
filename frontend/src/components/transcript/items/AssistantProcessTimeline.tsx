@@ -87,7 +87,7 @@ function ContentBlock({ block, isTail }: { block: Extract<ProcessRenderBlock, { 
       className="max-w-full min-w-0 rounded-lg px-3 py-2 text-sm leading-relaxed prose prose-sm max-w-none [&_p]:m-0"
       style={{ color: 'var(--fg-secondary)' }}
     >
-      <MarkdownContent enableMermaid>{block.content}</MarkdownContent>
+      <MarkdownContent enableMermaid streaming={block.streaming}>{block.content}</MarkdownContent>
       {streamCursorEnabled && isTail && <StreamCursor active={block.streaming} />}
     </div>
   );

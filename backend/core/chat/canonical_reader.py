@@ -95,6 +95,7 @@ def messages_by_node(
                     "image_refs",
                     "slash_command",
                     "active_skill_names",
+                    "name",
                 ):
                     if field_name in record:
                         message[field_name] = record[field_name]

@@ -294,6 +294,7 @@ async def _initialize_server() -> None:
         config_manager.data,
         capability_registry,
     )
+    chat_repository.discard_sidebar_conversations()
     interrupted_run_ids = RunManager.recover_incomplete_runs(
         run_repository,
         RunJournal(),

@@ -422,12 +422,21 @@ export class StreamManager {
       ))
       .filter((state) => !activeRunIds.has(state.runId));
     if (unresolved.length === 0) return 0;
-    const persistedRuns = await Promise.all(unresolved.map((state) => runsApi.get(state.runId)));
+    const persistedRuns = await Promise.all(unresolved.map(async (state) => {
+      try {
+        return await runsApi.get(state.runId);
+      } catch (error) {
+        if (!(error instanceof ChatTreeApiError) || error.status !== 404) throw error;
+        this.cleanupRun(state.runId);
+        return null;
+      }
+    }));
     for (const run of persistedRuns) {
+      if (!run) continue;
       if (this.areRunsInactive([run.run_id])) continue;
       this.trackRun(run);
       const status = mapRunStatus(run.status);
-      if (run.kind === 'chat' && (status === 'completed' || status === 'error' || status === 'stopped')) {
+      if ((run.kind === 'chat' || run.kind === 'direct_response') && (status === 'completed' || status === 'error' || status === 'stopped')) {
         // 冻结期间结束的运行仍可能挂着旧响应；确认终态后读取完整终态投影。
         this.detachRun(run.run_id);
         await this.resumeStream(run.run_id);
@@ -447,6 +456,7 @@ export class StreamManager {
     requestNodeId?: string,
     anchorNodeId?: string | null,
     onStarted?: (started: RunStartResponse) => void,
+    subscriptionSignal?: AbortSignal,
   ): Promise<RunStartResponse | null> {
     let runId = `client_${Date.now()}_${this.tempSeq++}`;
     const abortController = new AbortController();
@@ -518,6 +528,7 @@ export class StreamManager {
         runId,
         abortController,
         () => runsApi.attach(runId, { signal: abortController.signal }),
+        subscriptionSignal,
       );
       return started;
     } catch (err) {
@@ -545,10 +556,12 @@ export class StreamManager {
     }
   }
 
-  async resumeStream(runId: string): Promise<void> {
+  async resumeStream(runId: string, subscriptionSignal?: AbortSignal): Promise<void> {
+    if (subscriptionSignal?.aborted) return;
     const existing = this.streams.get(runId);
     if (existing?.abortController && !existing.abortController.signal.aborted) return;
     const run = await runsApi.get(runId);
+    if (subscriptionSignal?.aborted) return;
     // 活动运行轮询不能抢在父订阅收尾前消费同节点续写，否则旧终态可能覆盖新投影。
     const creator = run.created_by_run_id ? this.streams.get(run.created_by_run_id) : null;
     if (run.kind === 'chat' && creator?.abortController && run.anchor_node_id === creator.targetNodeId) return;
@@ -569,14 +582,15 @@ export class StreamManager {
       runId,
       abortController,
       () => runsApi.attach(runId, { signal: abortController.signal }),
+      subscriptionSignal,
     );
   }
 
-  async retryRun(runId: string, onStarted: (started: RunStartResponse) => Promise<void>): Promise<void> {
+  async retryRun(runId: string, onStarted: (started: RunStartResponse) => Promise<void>, subscriptionSignal?: AbortSignal): Promise<void> {
     const started = await runsApi.retry(runId);
     this.cleanupRun(runId);
     await onStarted(started);
-    await this.resumeStream(started.run_id);
+    await this.resumeStream(started.run_id, subscriptionSignal);
   }
 
   async startPlanActionStream(
@@ -607,7 +621,18 @@ export class StreamManager {
     initialRunId: string,
     subscriptionController: AbortController,
     openStream: () => AsyncGenerator<RunStreamEvent, void>,
+    subscriptionSignal?: AbortSignal,
   ): Promise<void> {
+    const detach = () => {
+      if (this.streams.get(initialRunId)?.abortController === subscriptionController) {
+        this.detachRun(initialRunId);
+      }
+    };
+    if (subscriptionSignal?.aborted) {
+      detach();
+      return;
+    }
+    subscriptionSignal?.addEventListener('abort', detach, { once: true });
     let runId = initialRunId;
     let drained = false;
     let finishStatus: 'completed' | 'error' | 'stopped' = 'completed';
@@ -685,6 +710,8 @@ export class StreamManager {
       if (!current || current.abortController !== subscriptionController) return;
       caughtError = err;
       finishStatus = err instanceof Error && err.name === 'AbortError' ? 'stopped' : 'error';
+    } finally {
+      subscriptionSignal?.removeEventListener('abort', detach);
     }
     const finalState = this.finalizeConsumption(
       runId,
@@ -704,7 +731,7 @@ export class StreamManager {
     });
     void flushPerfEvents();
     // 已完成的子运行也通过现有订阅接口读取终态投影，不依赖轮询捕捉短暂活动状态。
-    await Promise.all([...discoveredChatRuns].map((childRunId) => this.resumeStream(childRunId)));
+    await Promise.all([...discoveredChatRuns].map((childRunId) => this.resumeStream(childRunId, subscriptionSignal)));
   }
 
   private async consumeTranscriptPatchOnly(

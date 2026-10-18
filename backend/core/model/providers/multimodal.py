@@ -1,4 +1,5 @@
 import base64
+from html import escape
 from io import BytesIO
 
 from PIL import Image
@@ -108,3 +109,14 @@ def to_gemini_parts(content: Any) -> List[Dict[str, Any]]:
             text = block.get("text") or str(block)
             parts.append({"text": text})
     return parts
+
+
+def standalone_tool_content(message: Dict[str, Any]) -> str:
+    """独立工具信息保留来源，不能被提升为用户指令。"""
+    return (
+        '<codex_delegation>\n'
+        f'  <source_thread_id>{escape(message["source_conversation_id"])}</source_thread_id>\n'
+        f'  <source_run_id>{escape(message["source_run_id"])}</source_run_id>\n'
+        f'  <input>{escape(str(message["content"]))}</input>\n'
+        '</codex_delegation>'
+    )

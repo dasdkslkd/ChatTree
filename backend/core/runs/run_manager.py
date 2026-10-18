@@ -729,6 +729,19 @@ class RunManager:
             and (conversation_id is None or record.conversation_id == conversation_id)
         ]
 
+    def conversation_streams(self, conversation_id: str) -> list[dict[str, Any]]:
+        """对话快照统一使用活动运行的实时投影。"""
+        streams = []
+        for run in self.list_active(conversation_id):
+            if not run.get("target_node_id"):
+                continue
+            snapshot = self.timeline_snapshot(run["run_id"])
+            streams.append({
+                **snapshot["state"], "revision": snapshot["revision"],
+                "conversation_id": conversation_id, "target_node_id": run["target_node_id"],
+            })
+        return streams
+
     def list_active_cancellation_children(
         self,
         *,
@@ -1130,7 +1143,9 @@ class RunManager:
             "tool_approval",
         }:
             return True
-        return record_type == "message_committed" and bool(payload.get("tool_calls"))
+        return record_type == "message_committed" and (
+            bool(payload.get("tool_calls")) or payload.get("subtype") == "delegation"
+        )
 
 
 __all__ = [

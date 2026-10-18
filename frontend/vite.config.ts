@@ -2,8 +2,10 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
+import { createRequire } from 'node:module'
 
 const launcherProxyTarget = process.env.VITE_LAUNCHER_PROXY_TARGET || 'http://127.0.0.1:8000'
+const require = createRequire(import.meta.url)
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -44,6 +46,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
+      // 解析器在工作线程中也使用依赖提供的纯 JavaScript 实现，避免浏览器入口访问文档对象。
+      'decode-named-character-reference': require.resolve('decode-named-character-reference'),
     },
   },
   server: {

@@ -31,7 +31,7 @@ function testToolApprovalActionUsesDtoToolCallId() {
   assert.match(api, /node_id: nodeId/);
   assert.match(page, /messageApi\.approveTool\(conversationId,\s*item\.tool_call_id,\s*item\.node_id\)/);
   assert.match(page, /messageApi\.rejectTool\(conversationId,\s*item\.tool_call_id,\s*item\.node_id\)/);
-  assert.match(page, /streamManager\.resumeStream\(item\.run_id\)/);
+  assert.match(page, /streamManager\.resumeStream\(item\.run_id,\s*conversationSubscriptionRef/);
   assert.match(page, /缺少 run_id/);
   assert.doesNotMatch(page, /pendingApproval|pending approval|toolApprovals/);
 }

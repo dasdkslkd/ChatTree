@@ -225,6 +225,8 @@ def default_permission_rules() -> List[PermissionRule]:
     return [
         PermissionRule("default-allow-web", "allow", "tool", "web", source="default"),
         PermissionRule("default-allow-tools", "allow", "tool", "tools", source="default"),
+        PermissionRule("default-allow-read-main", "allow", "tool", "read_main_conversation", source="default"),
+        PermissionRule("default-allow-notify-main", "allow", "tool", "notify_main_conversation", source="default"),
         PermissionRule("default-allow-agent", "allow", "tool", "agent", source="default"),
         PermissionRule("default-allow-create-task", "allow", "tool", "create_task", source="default"),
         PermissionRule("default-allow-set-task-step", "allow", "tool", "set_task_step", source="default"),

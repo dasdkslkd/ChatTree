@@ -1259,3 +1259,38 @@ def test_proxy_forwards_native_protocol_without_semantic_conversion(monkeypatch)
     assert sent["stream"] is True
     assert sent["response_closed"] is True
     assert sent["client_closed"] is True
+
+
+@pytest.mark.parametrize("protocol", [item.value for item in ModelProtocol])
+def test_standalone_tool_context_preserves_source_in_native_protocols(protocol):
+    message = {
+        "role": "tool", "name": "notify_main_conversation", "subtype": "delegation", "content": "保留 <约束> & 原文",
+        "source_conversation_id": "side-thread", "source_run_id": "side-run",
+    }
+    if protocol in {ModelProtocol.OPENAI_CHAT_COMPLETIONS.value, ModelProtocol.OPENAI_RESPONSES.value}:
+        provider = OpenAICompatibleProvider({}, route(protocol))
+        if protocol == ModelProtocol.OPENAI_RESPONSES.value:
+            _, items = provider._convert_messages_to_responses_input([message])
+            assert items[0]["type"] == "function_call_output"
+            assert items[0]["name"] == message["name"]
+            assert "call_id" not in items[0]
+            content = items[0]["output"]
+        else:
+            items = provider._convert_messages([message])
+            assert items[0]["role"] == "assistant"
+            assert "tool_call_id" not in items[0]
+            content = items[0]["content"]
+    elif protocol == ModelProtocol.ANTHROPIC_MESSAGES.value:
+        _, items = AnthropicProvider({}, route(protocol))._convert_messages([message])
+        assert items[-1]["role"] == "user"
+        content = items[0]["content"]
+    else:
+        _, items = GeminiProvider({}, route(protocol))._convert_messages([message])
+        assert items[0]["role"] == "model"
+        content = items[0]["parts"][0]["text"]
+    from xml.etree.ElementTree import fromstring
+    context = fromstring(content)
+    assert context.tag == "codex_delegation"
+    assert context.findtext("source_thread_id") == "side-thread"
+    assert context.findtext("source_run_id") == "side-run"
+    assert context.findtext("input") == message["content"]

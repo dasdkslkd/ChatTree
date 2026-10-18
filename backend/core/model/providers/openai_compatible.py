@@ -19,7 +19,7 @@ from ...config.types import (
 )
 from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry, report_provider_status
 from .sse import StreamStopped, iter_sse_lines
-from .multimodal import to_openai_responses_content
+from .multimodal import to_openai_responses_content, standalone_tool_content
 
 
 class ProviderHTTPError(RetryableHTTPError):
@@ -1169,11 +1169,13 @@ class OpenAICompatibleProvider(BaseProvider):
                     })
                 continue
             if role == "tool":
-                response_input.append({
-                    "type": "function_call_output",
-                    "call_id": msg.get("tool_call_id") or msg.get("name") or "tool",
-                    "output": responses_content,
-                })
+                output = {"type": "function_call_output", "output": responses_content}
+                if msg.get("subtype") == "delegation":
+                    output["name"] = msg["name"]
+                    output["output"] = standalone_tool_content(msg)
+                else:
+                    output["call_id"] = msg.get("tool_call_id") or msg.get("name") or "tool"
+                response_input.append(output)
                 continue
             if role not in {"user", "assistant", "developer"}:
                 role = "user"
@@ -1299,6 +1301,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 "tool_calls": msg.get("tool_calls"),
                 "tool_call_id": msg.get("tool_call_id"),
             }
+            if role == "tool" and msg.get("subtype") == "delegation":
+                item = {"role": "assistant", "content": standalone_tool_content(msg)}
             if role == "tool" and isinstance(item["content"], list):
                 blocks = item["content"]
                 item["content"] = "\n".join(block["text"] for block in blocks if block["type"] == "text")

@@ -1,16 +1,16 @@
-import ReactMarkdown, { type Components, type Options } from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import type { Root } from 'mdast';
+import { basicRemarkPlugins, remarkParsedTree } from '../../utils/markdownParser';
 
 export interface MarkdownRendererProps {
   children: string;
   components?: Components;
+  parsedTree?: Root;
 }
 
-const remarkPlugins: NonNullable<Options['remarkPlugins']> = [[remarkGfm, { singleTilde: false }]];
-
-export default function MarkdownBasic({ children, components }: MarkdownRendererProps) {
+export default function MarkdownBasic({ children, components, parsedTree }: MarkdownRendererProps) {
   return (
-    <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
+    <ReactMarkdown remarkPlugins={parsedTree ? [[remarkParsedTree, parsedTree]] : basicRemarkPlugins} components={components}>
       {children}
     </ReactMarkdown>
   );

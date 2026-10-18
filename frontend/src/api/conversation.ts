@@ -50,6 +50,11 @@ export const conversationApi = {
     return response.data;
   },
 
+  openSidebar: async (conversationId: string): Promise<Conversation> => {
+    const response = await apiClient.post(`/conversations/${encodeURIComponent(conversationId)}/sidebar`);
+    return response.data;
+  },
+
   // 删除对话
   delete: async (id: string): Promise<void> => {
     await apiClient.delete(`/conversations/${id}`);

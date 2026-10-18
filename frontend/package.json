@@ -49,6 +49,7 @@
     "clsx": "^2.1.1",
     "dagre": "^0.8.5",
     "dayjs": "^1.11.19",
+    "decode-named-character-reference": "^1.2.0",
     "diff": "^9.0.0",
     "katex": "^0.16.27",
     "lucide-react": "^0.575.0",
@@ -65,9 +66,12 @@
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1",
     "remark-math": "^6.0.0",
+    "remark-parse": "^11.0.0",
     "sonner": "^2.0.7",
     "tailwind-merge": "^3.5.0",
     "tailwindcss": "^4.2.0",
+    "unified": "^11.0.5",
+    "unist-util-visit": "^5.1.0",
     "zustand": "^5.0.9"
   },
   "overrides": {

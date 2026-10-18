@@ -1393,3 +1393,26 @@
     animation: none;
   }
 }
+
+/* 侧边对话复用消息渲染，面板间距与输入区沿用应用的专用样式。 */
+.sidebar-conversation { min-width: 0; }
+.sidebar-conversation-hint { padding: 0 12px 12px; }
+.sidebar-conversation-history { padding: 0 12px; }
+.sidebar-conversation-composer { padding: 12px; border-top: 1px solid var(--border); }
+.sidebar-conversation-composer textarea {
+  padding: 8px 10px;
+  border: 1px solid var(--border-heavy);
+  border-radius: 10px;
+  background: var(--bg-input);
+}
+.sidebar-conversation-composer > div { margin-top: 8px; }
+.sidebar-conversation-composer button { min-width: 32px; padding: 6px 10px; }
+
+.sidebar-conversation-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px 8px;
+  color: var(--fg-tertiary);
+  font-size: 12px;
+}

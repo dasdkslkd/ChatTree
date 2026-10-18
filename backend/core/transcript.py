@@ -22,6 +22,7 @@ PLAN_APPROVAL_TOOLS = {"exit_plan_mode"}
 PROCESS_MESSAGE_BLOCKS = {
     "assistant_process_reasoning": "reasoning",
     "assistant_round": "content",
+    "delegation": "content",
 }
 
 
@@ -85,19 +86,70 @@ class TranscriptAssembler:
             "next_cursor": loaded_ids[0] if loaded_ids and branch_ids.index(loaded_ids[0]) > 0 else None,
         }
 
+    def read_turns(
+        self, conversation_id: str, node_id: str,
+        active_streams: list[dict[str, Any]], *, cursor: str | None = None, limit: int = 1,
+    ) -> dict[str, Any]:
+        """按完整轮次读取，消息事实与界面共用同一个投影。"""
+        with self.persistence.connect() as conn:
+            branch = [dict(row) for row in conn.execute(
+                """
+                WITH RECURSIVE branch AS (
+                    SELECT * FROM nodes WHERE conversation_id = ? AND id = ?
+                    UNION ALL
+                    SELECT n.* FROM nodes AS n JOIN branch AS b ON n.id = b.parent_id
+                    WHERE n.conversation_id = ?
+                )
+                SELECT * FROM branch ORDER BY depth
+                """, (conversation_id, node_id, conversation_id),
+            ).fetchall()]
+        branch_ids = [str(node["id"]) for node in branch]
+        if cursor is not None and cursor not in branch_ids:
+            raise ValueError("历史游标不属于当前分支")
+        end = branch_ids.index(cursor) if cursor is not None else len(branch)
+        turns = []
+        next_cursor = None
+        for index in range(end - 1, -1, -1):
+            node = branch[index]
+            with self.persistence.connect() as conn:
+                node_runs = self._load_runs(conn, conversation_id, [str(node["id"])])
+            latest = node_runs[-1] if node_runs else {}
+            metadata = latest.get("metadata") or {}
+            node["tool_permission_mode"] = metadata.get("permission_mode")
+            node["task_context_mode"] = metadata.get("task_context_mode")
+            page = self._snapshot_nodes(conversation_id, node_id, [node], active_streams, runs=node_runs)
+            if not page["items"]:
+                continue
+            status = str(latest.get("status") or "completed")
+            turns.append({
+                "id": str(node["id"]),
+                "status": "inProgress" if status in {"queued", "running", "waiting_approval", "stopping"} else status,
+                "error": (latest.get("metadata") or {}).get("error"),
+                "startedAt": latest.get("created_at", node["created_at"]),
+                "completedAt": latest.get("finished_at"),
+                "items": page["items"],
+            })
+            if len(turns) == limit:
+                next_cursor = str(node["id"]) if index > 1 else None
+                break
+        return {"data": turns, "next_cursor": next_cursor, "branch_node_ids": branch_ids}
+
     def _snapshot_nodes(
         self,
         conversation_id: str,
         tip_node_id: str | None,
         branch: list[Any],
         active_streams: list[dict[str, Any]] | None,
+        *,
+        runs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         node_ids = [str(row["id"]) for row in branch]
         with self.persistence.connect() as conn:
             messages = self._load_messages(conn, conversation_id, node_ids)
             tool_calls, tool_results = self._load_tool_data(conversation_id, node_ids)
             plans = self._load_plans(conn, conversation_id)
-            runs = self._load_runs(conn, conversation_id, node_ids)
+            if runs is None:
+                runs = self._load_runs(conn, conversation_id, node_ids)
             task_notifications = self._load_task_notifications(conn, conversation_id, node_ids)
 
         items: list[dict[str, Any]] = []
@@ -653,12 +705,12 @@ class TranscriptAssembler:
                     self._compact_item(conversation_id, node, boundary, message),
                 ))
             if (
-                message.get("role") == "assistant"
+                message.get("role") in {"assistant", "tool"}
                 and str(message.get("subtype") or "") in PROCESS_MESSAGE_BLOCKS
                 and str(message.get("content") or "").strip()
             ):
                 metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
-                if use_live_stream and str(metadata.get("run_id") or "") == stream_run_id:
+                if use_live_stream and message.get("role") == "assistant" and str(metadata.get("run_id") or "") == stream_run_id:
                     continue
                 timeline.append((self._message_sort_key(message, run_time_by_id), "process_message", message))
         live_entry_tool_call_ids = {
@@ -695,7 +747,7 @@ class TranscriptAssembler:
                 append_process_block({
                     "type": block_type,
                     "id": f"{block_type}:{payload['id']}",
-                    "content": payload.get("content") or "",
+                    "content": ("**侧边对话转达**\n\n" if payload.get("subtype") == "delegation" else "") + (payload.get("content") or ""),
                     "streaming": False,
                 }, str(metadata.get("run_id") or "") or None)
             elif kind == "stream_block":

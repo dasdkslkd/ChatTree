@@ -11,7 +11,7 @@ from ..usage import estimated_usage, usage_from_anthropic, usage_total
 from ...config.types import Message, ModelRoute, StreamChunk, StreamStatus, StreamController
 from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry, report_provider_status
 from .sse import StreamStopped, iter_sse_lines
-from .multimodal import to_anthropic_content
+from .multimodal import to_anthropic_content, standalone_tool_content
 
 
 class AnthropicHTTPError(RetryableHTTPError):
@@ -142,6 +142,8 @@ class AnthropicProvider(BaseProvider):
                         "input": tool_input,
                     })
                 anthropic_messages.append({"role": "assistant", "content": blocks})
+            elif role == "tool" and msg.get("subtype") == "delegation":
+                anthropic_messages.append({"role": "user", "content": to_anthropic_content(standalone_tool_content(msg))})
             elif role == "tool":
                 anthropic_messages.append({
                     "role": "user",

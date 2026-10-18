@@ -13,7 +13,7 @@ from ..usage import estimated_usage, usage_from_gemini, usage_total
 from ...config.types import Message, ModelRoute, StreamChunk, StreamStatus, StreamController
 from .retry import RetryPolicy, RetryableHTTPError, classify_retry_error, run_with_retries, sleep_before_retry, report_provider_status
 from .sse import StreamStopped, iter_sse_lines
-from .multimodal import to_gemini_parts
+from .multimodal import to_gemini_parts, standalone_tool_content
 
 
 class GeminiHTTPError(RetryableHTTPError):
@@ -148,6 +148,9 @@ class GeminiProvider(BaseProvider):
                         args = {"arguments": fn.get("arguments") or ""}
                     parts.append({"functionCall": {"id": tool_call["id"], "name": fn.get("name", ""), "args": args}})
                 gemini_messages.append({"role": "model", "parts": parts})
+                continue
+            if role == "tool" and msg.get("subtype") == "delegation":
+                gemini_messages.append({"role": "model", "parts": to_gemini_parts(standalone_tool_content(msg))})
                 continue
             if role == "tool":
                 tool_name = msg.get("name") or msg.get("tool_call_id") or "tool"

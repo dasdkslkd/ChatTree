@@ -498,7 +498,7 @@ class RunEventSequence:
     run_result_seen: bool = False
     open_workflow_phases: list[str] = field(default_factory=list)
     has_final_assistant: bool = False
-    has_prune_summary: bool = False
+    has_context_result: bool = False
 
     def __post_init__(self) -> None:
         self._index = sqlite3.connect("", isolation_level=None, check_same_thread=False)
@@ -581,10 +581,14 @@ class RunEventSequence:
                 boundary_id = str((data.get("data") or {})["boundary_message_id"])
                 if not self._seen("compact_boundary", boundary_id):
                     raise ValueError("compact_summary references an unknown boundary")
+            elif subtype == "sidebar_context":
+                if self.kind != RunKind.DIRECT_RESPONSE.value or self.has_context_result:
+                    raise ValueError("sidebar_context requires a direct_response run with a single context result")
+                self.has_context_result = True
             elif subtype == "prune_summary":
-                if self.kind != RunKind.DIRECT_RESPONSE.value or self.has_prune_summary:
+                if self.kind != RunKind.DIRECT_RESPONSE.value or self.has_context_result:
                     raise ValueError("prune_summary requires a direct_response run with a single summary")
-                self.has_prune_summary = True
+                self.has_context_result = True
             if data["role"] == "assistant":
                 tool_calls = list(data.get("tool_calls") or [])
                 for call in tool_calls:
@@ -690,7 +694,7 @@ class RunEventSequence:
                     RunKind.WORKFLOW_STEP.value,
                     RunKind.DIRECT_RESPONSE.value,
                 } and not self.has_final_assistant and not (
-                    self.kind == RunKind.DIRECT_RESPONSE.value and self.has_prune_summary
+                    self.kind == RunKind.DIRECT_RESPONSE.value and self.has_context_result
                 ):
                     raise ValueError("completed model run requires a final assistant message")
                 if self.kind == RunKind.WORKFLOW.value and self.open_workflow_phases:
@@ -777,13 +781,20 @@ def _validate_message_committed(data: Mapping[str, Any]) -> None:
             "model_state_items",
             "usage",
         }
+    elif role == "tool":
+        common.add("name")
     elif role != "system":
         raise ValueError(f"unsupported message role: {role!r}")
+    if role == "tool":
+        if data.get("subtype") != "delegation":
+            raise ValueError("standalone tool messages require delegation subtype")
     if data.get("subtype") in {"compact_boundary", "compact_summary"}:
         optional.add("usage")
     _exact_fields(data, common, optional, "message_committed")
     _string(data["message_id"], "message_id")
-    _enum(data["role"], {"user", "assistant", "system"}, "role")
+    if role == "tool":
+        _string(data["name"], "name")
+    _enum(data["role"], {"user", "assistant", "system", "tool"}, "role")
     _validate_stored_text(data["content"], "content")
     _enum(data["audience"], {"both", "model", "transcript", "internal"}, "audience")
     _number(data["created_at"], "created_at", minimum=0)
@@ -793,7 +804,7 @@ def _validate_message_committed(data: Mapping[str, Any]) -> None:
     if role == "assistant" and subtype:
         raise ValueError("assistant message must not have subtype")
     if subtype:
-        _enum(subtype, {"compact_boundary", "compact_summary", "prune_summary"}, "subtype")
+        _enum(subtype, {"compact_boundary", "compact_summary", "prune_summary", "delegation", "sidebar_context"}, "subtype")
         if "data" not in data:
             raise ValueError(f"{subtype} requires data")
         _validate_message_subtype(
@@ -871,6 +882,20 @@ def _validate_message_subtype(
     audience: str,
     data: Mapping[str, Any],
 ) -> None:
+    if subtype == "sidebar_context":
+        if role != "system" or audience != "model":
+            raise ValueError("sidebar_context must be a model-only system message")
+        _exact_fields(data, {"source_conversation_id", "source_node_id"}, set(), subtype)
+        _string(data["source_conversation_id"], "source_conversation_id")
+        _string(data["source_node_id"], "source_node_id")
+        return
+    if subtype == "delegation":
+        if role != "tool" or audience != "both":
+            raise ValueError("delegation must be a both-audience tool message")
+        _exact_fields(data, {"source_conversation_id", "source_run_id"}, set(), subtype)
+        _string(data["source_conversation_id"], "source_conversation_id")
+        _string(data["source_run_id"], "source_run_id")
+        return
     if subtype == "compact_boundary":
         if role != "system" or audience != "internal":
             raise ValueError("compact_boundary must be an internal system message")

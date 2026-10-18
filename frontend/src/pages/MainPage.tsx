@@ -1,6 +1,7 @@
 import type { AttachmentReference, BlobReference } from '../types/message';
 import {
   useEffect,
+  startTransition,
   useState,
   useRef,
   useLayoutEffect,
@@ -16,6 +17,7 @@ import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { TextTooltip } from '@/components/ui/text-tooltip';
 import { CommandOutput } from '../components/CommandOutput';
+import { SidebarConversation } from '../components/SidebarConversation';
 import {
   Dialog,
   DialogContent,
@@ -213,7 +215,7 @@ export default function ChatPage() {
   const [isPageVisible, setIsPageVisible] = useState(() => !document.hidden);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [outlineCollapsed, setOutlineCollapsed] = useState(false);
-  const [rightPanelView, setRightPanelView] = useState<'outline' | 'side' | 'tasks' | 'files' | 'review'>('outline');
+  const [rightPanelView, setRightPanelView] = useState<'outline' | 'side' | 'sidebar' | 'tasks' | 'files' | 'review'>('outline');
   const [selectedSideRunId, setSelectedSideRunId] = useState<string | null>(null);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(() =>
     readStoredSidebarWidth(getBrowserStorage(), PROFILE_LEFT_SIDEBAR_STORAGE_KEY, LEFT_SIDEBAR_WIDTH),
@@ -704,6 +706,19 @@ export default function ChatPage() {
   const activeRunStates = useRunManager(currentConversation?.id ?? null);
   const currentConversationIdRef = useRef<string | null>(null);
   currentConversationIdRef.current = currentConversation?.id ?? null;
+  const conversationSubscriptionRef = useRef<{ conversationId: string; controller: AbortController } | null>(null);
+  useEffect(() => {
+    const conversationId = currentConversation?.id;
+    if (!conversationId) return;
+    const controller = new AbortController();
+    conversationSubscriptionRef.current = { conversationId, controller };
+    return () => {
+      controller.abort();
+      for (const run of streamManager.getConversationStates(conversationId)) {
+        if (run.kind === 'chat' && !run.runId.startsWith('client_')) streamManager.detachRun(run.runId);
+      }
+    };
+  }, [currentConversation?.id]);
   const conversationSyncCoordinatorRef = useRef<ConversationSyncCoordinator | null>(null);
   const scheduleConversationSyncRef = useRef<(
     conversationId: string,
@@ -821,7 +836,9 @@ export default function ChatPage() {
             });
           }
         }
-      });
+      }, conversationSubscriptionRef.current?.conversationId === convId
+        ? conversationSubscriptionRef.current.controller.signal
+        : AbortSignal.abort());
     },
     [],
   );
@@ -869,7 +886,11 @@ export default function ChatPage() {
       if (typeof notification.delivery_run_id === 'string') {
         const run = await runsApi.get(notification.delivery_run_id);
         streamManager.trackRun(run);
-        void streamManager.resumeStream(run.run_id).catch((error) => {
+        void streamManager.resumeStream(run.run_id,
+          conversationSubscriptionRef.current?.conversationId === conversationId
+            ? conversationSubscriptionRef.current.controller.signal
+            : AbortSignal.abort(),
+        ).catch((error) => {
           toast.error(getApiErrorMessage(error, '接收通知回复失败'));
         });
         const visible = getCurrentVisibleTranscriptTip();
@@ -1092,6 +1113,7 @@ export default function ChatPage() {
     const conversationId = currentConversation?.id;
     const runId = selectedSideRunId;
     if (!isPageVisible || !conversationId || !runId) return;
+    const subscription = new AbortController();
     const run = streamManager.getConversationStates(conversationId)
       .find((candidate) => candidate.runId === runId);
     if (
@@ -1099,10 +1121,10 @@ export default function ChatPage() {
       && SIDE_RUN_KINDS.has(run.kind)
       && run.kind !== 'subagent'
     ) {
-      void streamManager.resumeStream(run.runId).catch(() => {});
+      void streamManager.resumeStream(run.runId, subscription.signal).catch(() => {});
     }
     return () => {
-      if (run?.kind !== 'subagent') streamManager.detachRun(runId);
+      subscription.abort();
     };
   }, [currentConversation?.id, isPageVisible, selectedSideRunId]);
 
@@ -1585,7 +1607,7 @@ export default function ChatPage() {
     let flushFrame: number | null = null;
     const flushTranscript = () => {
       flushFrame = null;
-      setTranscriptItems(transcriptStateRef.current.items);
+      startTransition(() => setTranscriptItems(transcriptStateRef.current.items));
     };
     const applyPatch = (patch: TranscriptPatch) => {
       const state = transcriptStateRef.current;
@@ -1751,7 +1773,11 @@ export default function ChatPage() {
       const sourceRun = streamManager.getConversationStates(conversationId)
         .find((run) => run.runId === item.run_id);
       if (sourceRun?.kind === 'subagent') return;
-      void streamManager.resumeStream(item.run_id).catch((error) => {
+      void streamManager.resumeStream(item.run_id,
+        conversationSubscriptionRef.current?.conversationId === conversationId
+          ? conversationSubscriptionRef.current.controller.signal
+          : AbortSignal.abort(),
+      ).catch((error) => {
         setToolApprovalError({ [item.id]: error instanceof Error ? error.message : '工具审批后接收流失败' });
       });
     } catch (error) {
@@ -2013,15 +2039,16 @@ export default function ChatPage() {
         if (cancelled) return;
         const counts = new Map<string, number>();
         const currentConversationId = currentConversationIdRef.current;
-        const currentConversationRuns = currentConversationId
-          ? activeStreams.filter((item) => item.conversation_id === currentConversationId)
-          : [];
-        let unresolvedRunCount = 0;
+        const trackedConversationIds = new Set(streamManager.getStreamingConversationIds());
+        if (currentConversationId) trackedConversationIds.add(currentConversationId);
+        const unresolvedRunCounts = await Promise.all([...trackedConversationIds].map((conversationId) => (
+          streamManager.reconcileRuns(
+            conversationId,
+            activeStreams.filter((item) => item.conversation_id === conversationId),
+          )
+        )));
+        const unresolvedRunCount = unresolvedRunCounts.reduce((total, count) => total + count, 0);
         if (currentConversationId) {
-          unresolvedRunCount = await streamManager.reconcileRuns(
-            currentConversationId,
-            currentConversationRuns,
-          );
           void refreshTaskNotifications(currentConversationId);
         }
         if (cancelled) return;
@@ -2034,7 +2061,10 @@ export default function ChatPage() {
           ) {
             continue;
           }
-          void streamManager.resumeStream(item.run_id).catch(() => {});
+          const subscription = conversationSubscriptionRef.current;
+          if (subscription?.conversationId === item.conversation_id) {
+            void streamManager.resumeStream(item.run_id, subscription.controller.signal).catch(() => {});
+          }
         }
         setBackendActiveStreamConversationCounts(counts);
         scheduleNextSync(
@@ -2107,7 +2137,7 @@ export default function ChatPage() {
       unsubscribeStreamState();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [refreshTaskNotifications, scheduleConversationSync]);
+  }, [currentConversation?.id, refreshTaskNotifications, scheduleConversationSync]);
 
   const handleSelectConversation = async (id: string) => {
     if (id === currentConversation?.id && editTargetNodeId) return;
@@ -2465,13 +2495,14 @@ export default function ChatPage() {
     if (item.type === 'run_status') {
       if (!item.run_id) return;
       try {
+        const subscriptionSignal = conversationSubscriptionRef.current?.controller.signal;
         await streamManager.retryRun(item.run_id, async () => {
           transcriptRequestCoordinatorRef.current?.cancelActive();
           const runRevisions = { ...transcriptStateRef.current.runRevisions };
           delete runRevisions[item.run_id!];
           transcriptStateRef.current = { ...transcriptStateRef.current, runRevisions };
           await refreshVisibleTranscriptSnapshot(item.conversation_id);
-        });
+        }, subscriptionSignal);
       } catch (error) {
         toast.error(getApiErrorMessage(error, '重试失败'));
       }
@@ -3408,6 +3439,17 @@ export default function ChatPage() {
                   大纲
                 </Button>
                 <Button
+                  variant={rightPanelView === 'sidebar' ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className="h-8 shrink-0 gap-1.5 px-2 text-xs"
+                  disabled={!currentConversation}
+                  onClick={() => setRightPanelView('sidebar')}
+                  aria-label="侧边对话"
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  侧边对话
+                </Button>
+                <Button
                   variant={rightPanelView === 'side' ? 'secondary' : 'ghost'}
                   size="sm"
                   className="h-8 shrink-0 gap-1.5 px-2 text-xs"
@@ -3498,6 +3540,8 @@ export default function ChatPage() {
                     </TextTooltip>
                   ))}
                 </div>
+              ) : rightPanelView === 'sidebar' ? (
+                currentConversation && <SidebarConversation key={currentConversation.id} parentConversationId={currentConversation.id} />
               ) : rightPanelView === 'review' ? (
                 <ReviewPanel conversationId={currentConversation?.id} items={displayTranscriptItems} roots={fileBrowserRoots} />
               ) : rightPanelView === 'tasks' ? (

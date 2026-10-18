@@ -115,7 +115,7 @@ from ..slash import (
     SlashDispatchResult,
     SlashToolPolicy,
 )
-from ..tools.exposure import ToolExposureContext, is_housekeeping_tool
+from ..tools.exposure import SIDEBAR_TOOLS, ToolExposureContext, is_housekeeping_tool
 from ..tools.perf_attrs import summarize_tool_arguments, summarize_tool_result
 from ..tools.security.permissions import PermissionMode, normalize_permission_mode
 from ..tools.tool_call_scheduler import plan_tool_call_waves, tool_call_function_name
@@ -298,6 +298,7 @@ class ChatManager:
                 ),
                 "multi_agent_mode": row.get("multi_agent_mode") or "explicit_request_only",
                 "workspace": workspace,
+                "sidebar_parent_id": _tool_result_payload(row.get("settings_json")).get("sidebar_parent_id"),
             },
             "nodes": nodes,
             "root_node_id": row.get("root_node_id"),
@@ -372,6 +373,8 @@ class ChatManager:
         prompt_mode: str = "override",
         workspace: Optional[Dict[str, Any]] = None,
         multi_agent_mode: Optional[str] = None,
+        sidebar_parent_id: Optional[str] = None,
+        focus: bool = True,
     ) -> Conversation:
         """
         创建新对话（不实例化模型，只保存配置ID）
@@ -382,6 +385,8 @@ class ChatManager:
             build_default_workspace(cfg.data if isinstance(cfg.data, dict) else None),
         )
         conversation = Conversation(title=title, workspace=workspace_context)
+        if sidebar_parent_id is not None:
+            conversation.metadata["sidebar_parent_id"] = sidebar_parent_id
         conversation.metadata["multi_agent_mode"] = self._normalize_multi_agent_mode(
             multi_agent_mode or _configured_default_multi_agent_mode()
         )
@@ -399,7 +404,8 @@ class ChatManager:
 
         # 直接持久化新对话（不依赖共享 current_conversation 做后续保存）
         self.chat_repository.save(conversation)
-        self.current_conversation = conversation
+        if focus:
+            self.current_conversation = conversation
         logger.info(f"对话创建成功 id: {conversation.metadata['id']}")
         return conversation
 
@@ -692,11 +698,14 @@ class ChatManager:
             model_route=model_route,
         )
         custom_prompt, custom_mode = selected_system_prompt(conversation)
+        is_sidebar = bool(conversation.metadata.get("sidebar_parent_id"))
         latest_user_content = self._latest_user_content(conversation)
         built_messages = PromptBuilder(self._scoped_capability_registry(conversation)).build(
             PromptBuildRequest(
                 base_messages=base_messages,
-                active_skill_names=skill_names,
+                active_skill_names=[] if is_sidebar else skill_names,
+                include_core_prompt=not is_sidebar,
+                include_available_capabilities=not is_sidebar,
                 runtime_context=runtime_prompt_context(
                     "main",
                     conversation,
@@ -711,7 +720,7 @@ class ChatManager:
                     plan_ledger=getattr(self, "plan_ledger", None),
                     plan_session=plan_session,
                 ),
-                extra_sections=workspace_prompt_sections(conversation, self.memory_store),
+                extra_sections=[] if is_sidebar else workspace_prompt_sections(conversation, self.memory_store),
                 custom_system_prompt=custom_prompt,
                 custom_system_prompt_mode=custom_mode,
             )
@@ -1404,6 +1413,12 @@ class ChatManager:
             multi_agent_mode=multi_agent_mode,
             permission_mode=new_node.get("tool_permission_mode") or "default",
         )
+        if preview.metadata.get("sidebar_parent_id"):
+            exposure_context = ToolExposureContext(
+                run_kind="sidebar",
+                permission_mode=new_node.get("tool_permission_mode") or "default",
+                allowed_tools=SIDEBAR_TOOLS,
+            )
         available_tools = self._get_openai_tools_for_workspace(workspace_context, exposure_context)
         tools = None
         max_tool_rounds = 9999
@@ -1422,6 +1437,7 @@ class ChatManager:
             "workspace": workspace_context,
             "file_observations": {},
             "model_route": model_route,
+            "chat_manager": self,
         }
         chat_repository = getattr(self, "chat_repository", None)
         if chat_repository is not None:
@@ -1457,6 +1473,11 @@ class ChatManager:
             })
             tool_round = 0
             model_round_index = 0
+            seen_run_inputs = {
+                str(record["message_id"])
+                for record in self.run_manager.read_records(run_id)
+                if record["record_type"] == "message_committed" and record.get("subtype") == "delegation"
+            } if run_id and self.run_manager else set()
             plan_guard_nudge_count = 0
             max_plan_guard_nudges = 3
 
@@ -1473,6 +1494,14 @@ class ChatManager:
                         tokens_used=tokens_used,
                     ))
                     break
+                has_run_input, last_pre_compact_message_id = await self._consume_run_inputs(
+                    conversation_id, new_node["id"], run_id, messages, seen_run_inputs,
+                    finish=False,
+                )
+                if has_run_input and loop_finished:
+                    assistant_message_id = str(uuid.uuid4())
+                    pending_terminal_chunks.clear()
+                    loop_finished = False
                 if slash_result.tool_policy != SlashToolPolicy.DISABLED:
                     tools = self._filter_tools_for_runtime(
                         available_tools,
@@ -1552,6 +1581,7 @@ class ChatManager:
                         stream_controller=controller,
                         context_messages=messages,
                         tools=tools,
+                        last_pre_compact_message_id=last_pre_compact_message_id,
                     )
                     if auto_result["was_compacted"]:
                         compact_result = auto_result["result"]
@@ -1562,6 +1592,17 @@ class ChatManager:
                         context_estimate = 0
                         input_breakdown = self._input_token_breakdown(messages, tools)
                         live_context_input_tokens = sum(input_breakdown.values())
+                has_run_input, _ = await self._consume_run_inputs(
+                    conversation_id, new_node["id"], run_id, messages, seen_run_inputs,
+                    finish=loop_finished,
+                )
+                if has_run_input:
+                    if loop_finished:
+                        assistant_message_id = str(uuid.uuid4())
+                        pending_terminal_chunks.clear()
+                        loop_finished = False
+                    text_buffers.close()
+                    continue
                 if loop_finished:
                     break
                 round_input_usage = estimated_usage(live_context_input_tokens, 0)
@@ -2375,6 +2416,66 @@ class ChatManager:
         for terminal_chunk in pending_terminal_chunks:
             yield terminal_chunk
 
+    async def send_run_input(
+        self, *, conversation_id: str, source_conversation_id: str,
+        source_run_id: str, content: str, expected_run_id: str,
+    ) -> Dict[str, Any]:
+        """接收和收尾共用对话锁，确认接收后必须进入本次运行。"""
+        async with self._lock_for(conversation_id):
+            conversation = self.get_conversation(conversation_id)
+            if conversation is None:
+                raise ValueError("主对话已删除")
+            controller = self._active_controllers.get(conversation.current_node_id)
+            if controller is None or await controller.is_stopped():
+                raise ValueError("主对话当前分支没有正在接收引导的运行")
+            run_id = controller.run_id
+            if run_id != expected_run_id:
+                raise ValueError("主对话活动运行已变化，未发送引导；请重新读取主对话")
+            if await self.run_manager.is_stop_requested(run_id):
+                raise ValueError("主对话正在停止，未发送引导")
+            message_id = str(uuid.uuid4())
+            events = await self.run_manager.append_event(run_id, canonical_run_event("message_committed", {
+                "message_id": message_id,
+                "role": "tool",
+                "content": self.run_manager.stored_text(content),
+                "name": "notify_main_conversation",
+                "audience": "both",
+                "created_at": time(),
+                "subtype": "delegation",
+                "data": {"source_conversation_id": source_conversation_id, "source_run_id": source_run_id},
+            }))
+            if not events:
+                raise ValueError("主对话已经结束，未发送引导")
+            return {"message_id": message_id, "run_id": run_id, "status": "accepted"}
+
+    async def _consume_run_inputs(
+        self, conversation_id: str, node_id: str, run_id: Optional[str],
+        messages: List[Message], seen: set[str], *, finish: bool,
+    ) -> tuple[bool, Optional[str]]:
+        if not run_id or self.run_manager is None:
+            return False, None
+        async with self._lock_for(conversation_id):
+            records = self.run_manager.read_records(run_id)
+            pending = [
+                record for record in records
+                if record["record_type"] == "message_committed"
+                and record.get("subtype") == "delegation" and record["message_id"] not in seen
+            ]
+            for record in pending:
+                messages.append(Message({
+                    "role": Role.TOOL, "name": record["name"], "subtype": "delegation",
+                    "content": self.run_manager.resolved_text(record["content"]),
+                    **record["data"],
+                }))
+                seen.add(str(record["message_id"]))
+            if finish and not pending:
+                self._active_controllers.pop(node_id, None)
+            last_message_id = next(
+                record["message_id"] for record in reversed(records)
+                if record["record_type"] == "message_committed"
+            )
+            return bool(pending), last_message_id
+
     async def stop_stream(self, node_id: str) -> bool:
         """终止指定节点的流式生成（同步置位停止标志，不用 fire-and-forget task）。"""
         controller = self._active_controllers.get(node_id)
@@ -2925,6 +3026,7 @@ class ChatManager:
         stream_controller: Optional[StreamController] = None,
         context_messages: Optional[List[Message]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        last_pre_compact_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not context_window:
             return {"was_compacted": False}
@@ -2952,6 +3054,7 @@ class ChatManager:
                 stream_controller=stream_controller,
                 context_messages=context_messages,
                 tools=tools,
+                last_pre_compact_message_id=last_pre_compact_message_id,
             )
         else:
             result = await self.compact_conversation(
@@ -3071,6 +3174,7 @@ class ChatManager:
         stream_controller: Optional[StreamController] = None,
         context_messages: Optional[List[Message]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        last_pre_compact_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """流式生成对话摘要，完整结束后提交当前分支的压缩边界。"""
         conversation = self.get_conversation(conversation_id)
@@ -3244,10 +3348,7 @@ class ChatManager:
                 "total_tokens": sum(breakdown.values()), "input_breakdown": breakdown,
             }
             boundary_usage = {"total_tokens": tokens_used}
-            compact_metadata["last_pre_compact_message_id"] = next(
-                record["message_id"] for record in reversed(self.run_manager.read_records(run_id))
-                if record["record_type"] == "message_committed"
-            )
+            compact_metadata["last_pre_compact_message_id"] = last_pre_compact_message_id
         events = [
             canonical_run_event("message_committed", {
                 "message_id": boundary_message_id,
@@ -3613,6 +3714,10 @@ class ChatManager:
                 "content": content,
                 "metadata": metadata,
             }
+            if role == "tool" and msg.get("subtype") == "delegation":
+                out["subtype"] = "delegation"
+                out["source_conversation_id"] = msg["source_conversation_id"]
+                out["source_run_id"] = msg["source_run_id"]
             if msg.get("tool_calls"):
                 out["tool_calls"] = msg["tool_calls"]
             if msg.get("tool_call_id"):
@@ -3655,7 +3760,16 @@ class ChatManager:
             messages_for_node = canonical_messages.get(node_id, [])
             for index in range(len(messages_for_node) - 1, -1, -1):
                 if messages_for_node[index].get("subtype") == "compact_boundary":
+                    # 摘要只覆盖请求开始时的消息，压缩期间收到的引导继续保留在摘要之后。
+                    boundary = messages_for_node[index]
+                    pending_messages = []
+                    for message in messages_for_node[:index]:
+                        if message["id"] == boundary["last_pre_compact_message_id"]:
+                            pending_messages.clear()
+                        else:
+                            pending_messages.append(message)
                     messages_for_node = messages_for_node[index + 1:]
+                    messages_for_node[1:1] = pending_messages
                     break
             latest_prune_summary = next(
                 (message for message in reversed(messages_for_node) if message.get("subtype") == "prune_summary"),
@@ -3728,7 +3842,7 @@ class ChatManager:
                         [result_message for _, result_message in pairs], tool_calls,
                     ):
                         append_message(tool_msg)
-                elif role == Role.SYSTEM.value:
+                elif role in {Role.SYSTEM.value, Role.TOOL.value}:
                     append_message(message)
 
         return self._prepare_multimodal_messages(msg_dict, model_route)
@@ -3872,7 +3986,10 @@ class ChatManager:
         result = format_persisted_tool_result(
             raw_result=raw_result,
             tool_result_id=tool_result_id,
-            preserve_full_result=name == "read" and read_has_explicit_length(arguments or {}),
+            preserve_full_result=(
+                name == "read_main_conversation"
+                or (name == "read" and read_has_explicit_length(arguments or {}))
+            ),
         )
         out = Message(dict(message))
         if image_refs:

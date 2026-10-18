@@ -1012,3 +1012,59 @@ def test_context_window_setting_caps_model_limit(monkeypatch):
         assert manager._effective_context_window(320_000) == 320_000
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_sidebar_guidance_during_compaction_survives_context_rebuild(tmp_path, monkeypatch):
+    manager = _manager(str(tmp_path))
+    monkeypatch.setitem(cfg.data, "context_window", 200_000)
+    conversation = manager.create_conversation("压缩期间接收引导")
+    cid = conversation.metadata["id"]
+    sidebar = manager.create_conversation("侧边对话", sidebar_parent_id=cid)
+    guidance = "先查日志，不修改文件"
+
+    class Provider(CompactProvider):
+        turns = 0
+
+        async def generate_response_stream(self, model, messages, **kwargs):
+            compact = kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS
+            if compact:
+                assert not any(guidance in str(message.get("content")) for message in messages)
+                receipt = await manager.send_run_input(
+                    conversation_id=cid, source_conversation_id=sidebar.metadata["id"],
+                    source_run_id="sidebar-turn", content=guidance, expected_run_id=manager.run_manager.list_active(cid)[0]["run_id"],
+                )
+                assert receipt["status"] == "accepted"
+                text, total = "<summary>已核对原始请求，接下来继续调查。</summary>", 42
+            else:
+                self.turns += 1
+                if self.turns == 1:
+                    text, total = "原始答复", 180_000
+                else:
+                    assert self.turns == 2
+                    assert sum(guidance in str(message.get("content")) for message in messages) == 1
+                    text, total = "按照引导检查日志。", 9
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text=text)
+            yield StreamChunk(
+                status=StreamStatus.COMPLETE,
+                usage_info={"input_tokens": total - 2, "output_tokens": 2, "total_tokens": total, "source": "api"},
+                metadata={"finish_reason": "stop"},
+            )
+
+    manager.model_manager.provider = Provider()
+
+    async def scenario():
+        try:
+            chunks = [chunk async for chunk in stream_run(
+                manager, cid, "原始请求", model_id="fake-model", parent_node_id=conversation.root_node_id,
+            )]
+            assert chunks[-1]["status"] == StreamStatus.COMPLETE
+            records = manager.run_manager.read_records(chunks[-1]["run_id"])
+            assert sum(record.get("subtype") == "delegation" for record in records) == 1
+            assert sum(record.get("subtype") == "compact_summary" for record in records) == 1
+            context = manager._prepare_messages_for_api_with_conversation(manager.get_conversation(cid))
+            assert sum(guidance in str(message.get("content")) for message in context) == 1
+            assert any(message.get("content") == "按照引导检查日志。" for message in context)
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())

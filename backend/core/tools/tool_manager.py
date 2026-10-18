@@ -3,6 +3,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from .base import BaseTool
+from .sidebar_tools import ReadMainConversationTool, NotifyMainConversationTool
 from .code import (
     CodeToolConfig,
     EditFileTool,
@@ -86,6 +87,8 @@ class ToolManager:
         if self._enabled:
             self._register_tools(self._config)
             self.register(ToolInventoryTool(self))
+            self.register(ReadMainConversationTool())
+            self.register(NotifyMainConversationTool())
 
     def _register_tools(self, config: Dict[str, Any]):
         """Register tools based on legacy or redesigned configuration."""

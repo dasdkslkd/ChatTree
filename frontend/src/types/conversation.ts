@@ -18,6 +18,7 @@ export interface Conversation {
   thinking_enabled?: boolean | null;
   multi_agent_mode?: MultiAgentMode;
   current_node_id: string;
+  sidebar_parent_id?: string | null;
   workspace?: WorkspaceContext;
   total_tokens: {
     prompt_tokens: number;

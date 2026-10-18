@@ -30,6 +30,7 @@ class ChatRepository:
         reasoning_effort: str | None = None,
         thinking_enabled: bool | None = None,
         multi_agent_mode: str | None = None,
+        sidebar_parent_id: str | None = None,
     ) -> str:
         conversation_id = conversation_id or str(uuid.uuid4())
         with self.persistence.connect() as conn:
@@ -37,11 +38,11 @@ class ChatRepository:
                 """
                 INSERT INTO conversations (
                   id, title, provider_id, model_id, reasoning_effort,
-                  thinking_enabled, multi_agent_mode, workspace_json,
+                  thinking_enabled, multi_agent_mode, workspace_json, settings_json,
                   created_at, updated_at
                 )
                 VALUES (
-                  ?, ?, ?, ?, ?, ?, COALESCE(?, 'explicit_request_only'), ?,
+                  ?, ?, ?, ?, ?, ?, COALESCE(?, 'explicit_request_only'), ?, ?,
                   strftime('%s', 'now'), strftime('%s', 'now')
                 )
                 """,
@@ -54,6 +55,7 @@ class ChatRepository:
                     None if thinking_enabled is None else int(bool(thinking_enabled)),
                     multi_agent_mode,
                     self._json_field(workspace),
+                    self._json_field({"sidebar_parent_id": sidebar_parent_id}) if sidebar_parent_id else None,
                 ),
             )
         return conversation_id
@@ -69,17 +71,18 @@ class ChatRepository:
         reasoning_effort: str | None = None,
         thinking_enabled: bool | None = None,
         multi_agent_mode: str | None = None,
+        sidebar_parent_id: str | None = None,
     ) -> str:
         with self.persistence.connect() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO conversations (
                   id, title, provider_id, model_id, reasoning_effort,
-                  thinking_enabled, multi_agent_mode, workspace_json,
+                  thinking_enabled, multi_agent_mode, workspace_json, settings_json,
                   created_at, updated_at
                 )
                 VALUES (
-                  ?, ?, ?, ?, ?, ?, COALESCE(?, 'explicit_request_only'), ?,
+                  ?, ?, ?, ?, ?, ?, COALESCE(?, 'explicit_request_only'), ?, ?,
                   strftime('%s', 'now'), strftime('%s', 'now')
                 )
                 ON CONFLICT(id) DO UPDATE SET
@@ -90,6 +93,7 @@ class ChatRepository:
                   thinking_enabled = excluded.thinking_enabled,
                   multi_agent_mode = COALESCE(excluded.multi_agent_mode, conversations.multi_agent_mode),
                   workspace_json = COALESCE(excluded.workspace_json, conversations.workspace_json),
+                  settings_json = COALESCE(excluded.settings_json, conversations.settings_json),
                   updated_at = strftime('%s', 'now')
                 WHERE conversations.deleted_at IS NULL
                 """,
@@ -102,6 +106,7 @@ class ChatRepository:
                     None if thinking_enabled is None else int(bool(thinking_enabled)),
                     multi_agent_mode,
                     self._json_field(workspace),
+                    self._json_field({"sidebar_parent_id": sidebar_parent_id}) if sidebar_parent_id else None,
                 ),
             )
         if not cursor.rowcount:
@@ -117,7 +122,7 @@ class ChatRepository:
             raise KeyError(conversation_id)
         return dict(row)
 
-    def list_conversations(self) -> list[dict[str, Any]]:
+    def list_conversations(self, *, sidebar_parent_id: str | None = None) -> list[dict[str, Any]]:
         with self.persistence.connect() as conn:
             rows = conn.execute(
                 """
@@ -125,9 +130,11 @@ class ChatRepository:
                 FROM conversations
                 LEFT JOIN nodes ON nodes.conversation_id = conversations.id
                 WHERE conversations.deleted_at IS NULL
+                  AND json_extract(conversations.settings_json, '$.sidebar_parent_id') IS ?
                 GROUP BY conversations.id
                 ORDER BY conversations.updated_at DESC, conversations.created_at DESC
-                """
+                """,
+                (sidebar_parent_id,),
             ).fetchall()
         result: list[dict[str, Any]] = []
         for row in rows:
@@ -186,9 +193,19 @@ class ChatRepository:
         with self.persistence.connect() as conn:
             cursor = conn.execute(
                 "UPDATE conversations SET deleted_at = strftime('%s','now') "
-                "WHERE id = ? AND deleted_at IS NULL", (conversation_id,)
+                "WHERE (id = ? OR json_extract(settings_json, '$.sidebar_parent_id') = ?) "
+                "AND deleted_at IS NULL", (conversation_id, conversation_id),
             )
         return cursor.rowcount > 0
+
+    def discard_sidebar_conversations(self) -> int:
+        """侧边会话仅在当前服务生命周期内保留，启动时交给既有回收流程。"""
+        with self.persistence.connect() as conn:
+            cursor = conn.execute(
+                "UPDATE conversations SET deleted_at = strftime('%s','now') "
+                "WHERE json_extract(settings_json, '$.sidebar_parent_id') IS NOT NULL AND deleted_at IS NULL"
+            )
+        return cursor.rowcount
 
     def create_node(
         self,
@@ -478,6 +495,7 @@ class ChatRepository:
             reasoning_effort=metadata.get("reasoning_effort"),
             thinking_enabled=metadata.get("thinking_enabled"),
             multi_agent_mode=metadata.get("multi_agent_mode"),
+            sidebar_parent_id=metadata.get("sidebar_parent_id"),
             workspace=(
                 metadata.get("workspace")
                 if isinstance(metadata.get("workspace"), dict)
@@ -520,6 +538,7 @@ class ChatRepository:
             reasoning_effort=metadata.get("reasoning_effort"),
             thinking_enabled=metadata.get("thinking_enabled"),
             multi_agent_mode=metadata.get("multi_agent_mode"),
+            sidebar_parent_id=metadata.get("sidebar_parent_id"),
             workspace=(
                 metadata.get("workspace")
                 if isinstance(metadata.get("workspace"), dict)

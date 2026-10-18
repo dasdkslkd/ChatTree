@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 const { test } = require('node:test');
+const { startTransition } = require('react');
 
 require.extensions['.ts'] = function loadTs(module, filename) {
   module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
@@ -33,6 +34,7 @@ test('手动重试先刷新规范转录再接收同编号流', async () => {
   assert.equal(applyTranscriptPatch(transcript, resumedPatch).status, 'ignored');
   const transcriptStateRef = { current: transcript };
   const retry = loadHook('useCallback', 'streamManager.retryRun(', {
+    conversationSubscriptionRef: { current: null },
     transcriptStateRef,
     streamManager: {
       async retryRun(runId, onStarted) {
@@ -96,6 +98,8 @@ function harness(run, tip = 'node-old') {
     conversation_id: 'conv-1', node_id: tip, revision: 0, run_revisions: { [run.runId]: 0 }, items: [],
   }) };
   const bindings = {
+    startTransition,
+    conversationSubscriptionRef: { current: { conversationId: 'conv-1', controller: new AbortController() } },
     document: { hidden: false },
     streamManager: {
       async startStream(_convId, _request, _pending, _requestNodeId, _anchorNodeId, onStarted) {
@@ -190,6 +194,7 @@ test('隐藏时取消历史请求，恢复时通过现有同步入口补齐页�
       onFinish: () => () => {},
       subscribe: () => () => {},
       getConversationStates: () => [],
+      getStreamingConversationIds: () => [],
     },
     messageApi: { getAllActiveStreams: async () => [] },
     getActiveStreamPollingDelay: () => null,

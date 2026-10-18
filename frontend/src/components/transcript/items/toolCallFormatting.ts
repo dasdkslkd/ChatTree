@@ -71,6 +71,9 @@ export function summarizeToolCall(
   const args = asObject(tryParseJSON(argsText)) || {};
   const result = asObject(tryParseJSON(outputText));
 
+  if (name === 'read_main_conversation') return '读取主对话实时历史';
+  if (name === 'notify_main_conversation') return '向主对话发送引导';
+
   if (name === 'shell') {
     const command = asString(args.command);
     return command ? truncate(singleLine(command), 80) : 'shell';

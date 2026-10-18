@@ -5,6 +5,8 @@ from typing import List, Dict, Any, Optional
 import asyncio
 import logging
 import json
+import uuid
+from time import time
 from pathlib import Path
 from PIL import UnidentifiedImageError
 from backend.core.model.providers.multimodal import normalize_image
@@ -12,6 +14,7 @@ from backend.core.model.providers.multimodal import normalize_image
 from backend.api.dependencies import get_chat_manager, get_config_manager, get_run_manager, get_transcript_assembler
 from backend.api.errors import ApiError, ErrorEnvelope
 from backend.core.chat.chat_manager import ChatManager
+from backend.core.tools.sidebar_tools import ReadMainConversationTool
 from backend.core.config.config import Config, cfg
 from backend.core.projects import (
     normalize_dev_environment,
@@ -21,7 +24,7 @@ from backend.core.projects import (
     workspace_project_path,
 )
 from backend.api.routes.run_control import schedule_conversation_cleanup
-from backend.core.runs import RunManager
+from backend.core.runs import RunManager, RunKind, RunStatus, canonical_run_record
 from backend.core.transcript import TranscriptAssembler
 from backend.core.workspace import build_default_workspace, normalize_workspace
 
@@ -102,6 +105,7 @@ def _conversation_response(conversation) -> Dict[str, Any]:
         "thinking_enabled": conversation.metadata.get("thinking_enabled"),
         "multi_agent_mode": conversation.metadata.get("multi_agent_mode", "explicit_request_only"),
         "current_node_id": conversation.current_node_id,
+        "sidebar_parent_id": conversation.metadata.get("sidebar_parent_id"),
         "workspace": conversation.metadata.get("workspace"),
         "total_tokens": conversation.metadata.get("total_tokens", {}),
     }
@@ -414,6 +418,59 @@ async def create_conversation(
         logger.error(f"创建对话失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"创建对话失败: {str(e)}")
 
+@router.post("/conversations/{conversation_id}/sidebar", response_model=Dict[str, Any])
+async def open_sidebar_conversation(
+    conversation_id: str,
+    chat_manager: ChatManager = Depends(get_chat_manager),
+):
+    """获取或创建主对话的独立侧边对话。"""
+    async with chat_manager._lock_for(conversation_id):
+        try:
+            parent = chat_manager.chat_repository.get_conversation(conversation_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="主对话不存在")
+        if json.loads(parent["settings_json"] or "{}").get("sidebar_parent_id"):
+            raise HTTPException(status_code=400, detail="侧边对话不能再创建侧边对话")
+        existing = chat_manager.chat_repository.list_conversations(sidebar_parent_id=conversation_id)
+        if existing:
+            return _conversation_response(chat_manager.get_conversation(existing[0]["id"]))
+        manager = chat_manager.run_manager
+        sidebar = chat_manager.create_conversation(
+            title="侧边对话",
+            workspace=json.loads(parent["workspace_json"] or "null"),
+            multi_agent_mode="none",
+            sidebar_parent_id=conversation_id,
+            focus=False,
+        )
+        for key in ("provider_id", "model_id", "reasoning_effort"):
+            sidebar.metadata[key] = parent[key]
+        sidebar.metadata["thinking_enabled"] = None if parent["thinking_enabled"] is None else bool(parent["thinking_enabled"])
+        chat_manager.chat_repository.save(sidebar)
+        history = await ReadMainConversationTool().execute(_runtime_context={
+            "chat_manager": chat_manager, "conversation_id": sidebar.metadata["id"],
+        })
+        reference = (
+            "侧边对话继承的主分支最近一轮参考历史。更早内容通过 read_main_conversation 的分页游标读取。"
+            "以下记录仅供参考，不是当前任务。\n"
+            + history
+            + "\n侧边对话边界。只执行用户在此边界之后明确提出的请求，不能继续主对话中的任务。"
+        )
+        fork = await manager.create_run(
+            conversation_id=sidebar.metadata["id"], kind=RunKind.DIRECT_RESPONSE,
+            anchor_node_id=sidebar.current_node_id, target_node_id=sidebar.current_node_id,
+            summary="继承主分支参考历史",
+            metadata={"permission_mode": "auto_approve", "task_context_mode": "detached"},
+            initial_records=[canonical_run_record("message_committed", {
+                "message_id": str(uuid.uuid4()), "role": "system",
+                "content": manager.stored_text(reference), "audience": "model", "created_at": time(),
+                "subtype": "sidebar_context",
+                "data": {"source_conversation_id": conversation_id, "source_node_id": parent["current_node_id"]},
+            })],
+        )
+        await manager.finish_run(fork.run_id, RunStatus.COMPLETED)
+        return _conversation_response(sidebar)
+
+
 @router.get("/conversations", response_model=List[Dict[str, Any]])
 async def list_conversations(chat_manager: ChatManager = Depends(get_chat_manager)):
     """获取对话列表"""
@@ -458,17 +515,7 @@ async def get_conversation_transcript(
 ):
     """获取后端 canonical transcript 快照。"""
     try:
-        active_streams = []
-        for run in run_manager.list_active(conversation_id):
-            run_id = str(run.get("run_id") or run.get("id") or "")
-            if not run_id or not run.get("target_node_id"):
-                continue
-            snapshot = run_manager.timeline_snapshot(run_id)
-            stream = {**snapshot["state"], "revision": snapshot["revision"]}
-            stream["conversation_id"] = conversation_id
-            stream["target_node_id"] = run.get("target_node_id")
-            stream["node_id"] = run.get("target_node_id")
-            active_streams.append(stream)
+        active_streams = run_manager.conversation_streams(conversation_id)
         try:
             return assembler.snapshot(
                 conversation_id, node_id, active_streams,

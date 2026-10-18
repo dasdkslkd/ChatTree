@@ -37,11 +37,13 @@ let signalFrozenStreamReady;
 let releaseFrozenStream;
 let frozenControllerSignal;
 let beforeStatusReturn;
+let beforeStartReturn;
 let timelineRun;
 let terminalTimeline;
 const messageApi = {
   async startRun() {
     calls.start += 1;
+    await beforeStartReturn?.();
     return {
       run_id: 'run-1',
       created: true,
@@ -499,6 +501,51 @@ async function main() {
       assert.equal(statusManager.areRunsInactive(['run-1']), true);
       assert.deepEqual(cleaned, [0], '终态通知必须携带当前所有权，以便清理已结束的正文缓存');
     }
+
+    scenario = 'frozen';
+    frozenStatus = 'running';
+    calls.attach.length = 0;
+    const lateResumeManager = new StreamManager();
+    const lateResumeOwner = new AbortController();
+    beforeStatusReturn = () => lateResumeOwner.abort();
+    await lateResumeManager.resumeStream('late-resume', lateResumeOwner.signal);
+    beforeStatusReturn = null;
+    assert.deepEqual(calls.attach, [], '切换期间返回的状态请求不能重新占用流连接');
+
+    const lateStartManager = new StreamManager();
+    const lateStartOwner = new AbortController();
+    const lateFinishes = [];
+    lateStartManager.onFinish(info => lateFinishes.push(info));
+    beforeStartReturn = () => lateStartOwner.abort();
+    const accepted = await lateStartManager.startStream('conv-1', { content: '切换时发送' }, null,
+      undefined, undefined, undefined, lateStartOwner.signal);
+    beforeStartReturn = null;
+    assert.equal(accepted.run_id, 'run-1', '切换不取消已经提交的主运行');
+    assert.equal(lateStartManager.getConversationStates('conv-1')[0].status, 'streaming');
+    assert.equal(lateStartManager.getConversationStates('conv-1')[0].abortController, null);
+    assert.deepEqual(calls.attach, []);
+    assert.deepEqual(lateFinishes, [], '释放传输订阅不能冒充运行终态');
+    const activeOwner = new AbortController();
+    const activeReady = new Promise(resolve => { signalFrozenStreamReady = resolve; });
+    const activeSubscription = lateStartManager.resumeStream('run-1', activeOwner.signal);
+    await activeReady;
+    activeOwner.abort();
+    assert.equal(frozenControllerSignal.aborted, true, '切换立即释放已经建立的连接');
+    releaseFrozenStream();
+    await activeSubscription;
+    assert.deepEqual(lateFinishes, []);
+    frozenStatus = 'completed';
+    await lateStartManager.reconcileRuns('conv-1', []);
+    assert.equal(lateFinishes.length, 1, '后台终态校准仍触发完成回调，供队列接续');
+
+    const deletedManager = new StreamManager();
+    deletedManager.trackRun({ run_id: 'deleted-run', conversation_id: 'conv-1', kind: 'chat', status: 'running' });
+    beforeStatusReturn = () => {
+      throw Object.assign(new RetryableApiError('运行已随对话删除'), { status: 404, retryable: false });
+    };
+    assert.equal(await deletedManager.reconcileRuns('conv-1', []), 0);
+    beforeStatusReturn = null;
+    assert.deepEqual(deletedManager.getConversationStates('conv-1'), [], '删除对话后移除失效订阅记录');
 
     console.log('streamManager resume tests passed');
   } finally {
