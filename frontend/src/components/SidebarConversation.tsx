@@ -173,9 +173,6 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
 
   return (
     <section className="sidebar-conversation flex min-h-0 flex-1 flex-col" aria-label="侧边对话">
-      <div className="sidebar-conversation-hint shrink-0 text-xs leading-5" style={{ color: 'var(--fg-tertiary)' }}>
-        继承主分支最近一轮参考，可读取更早历史、实时进展并转达调整方向。此对话在结束或服务重启后清除。
-      </div>
       <div className="sidebar-conversation-actions">
         <span>临时侧边对话</span>
         <Button variant="ghost" size="sm" disabled={!sidebar || sending} onClick={() => void close()} aria-label="结束并清除侧边对话">结束对话</Button>
