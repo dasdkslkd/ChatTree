@@ -1,3 +1,5 @@
+import { executionApi, type ExecutionSnapshot, type ConversationGoal } from '../api/execution';
+import { GoalBar } from '../components/GoalBar';
 import type { AttachmentReference, BlobReference } from '../types/message';
 import {
   useEffect,
@@ -209,6 +211,7 @@ type QueuedMessage = {
   blockingRunIds?: string[];
   content: string;
   request: SendMessageRequest;
+  error?: string | null;
 };
 
 /* ---------- Component ---------- */
@@ -248,6 +251,10 @@ export default function ChatPage() {
   const [attachedImageRefs, setAttachedImageRefs] = useState<Array<{ filename: string; mime_type?: string; blob?: BlobReference }>>([]);
   const attachedFileRefs = useRef<Record<string, AttachmentReference>>({});
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
+  const [goal, setGoal] = useState<ConversationGoal | null>(null);
+  const [goalEditorOpen, setGoalEditorOpen] = useState(false);
+  const goalCursorRef = useRef<{ conversationId: string; nodeId: string } | null>(null);
+  const activeStreamSyncRef = useRef<() => void>(() => {});
   const [hiddenSideRunIdsByConversation, setHiddenSideRunIdsByConversation] = useState<Record<string, string[]>>({});
   const [taskNotifications, setTaskNotifications] = useState<TaskNotificationRecord[]>([]);
   const [activeTask, setActiveTask] = useState<ActiveTaskRecord | null>(null);
@@ -317,7 +324,6 @@ export default function ChatPage() {
   const pendingScrollId = useRef<string | null>(null);
   const sidebarResizeRef = useRef<SidebarResizeSession | null>(null);
   const autoScrollRef = useRef(true);
-  const queuedMessagesRef = useRef<QueuedMessage[]>([]);
   const steeringMessageIdsRef = useRef(new Set<string>());
   const steerSubmissionRef = useRef<{ key: string; messageId: string } | null>(null);
   const [steeringQueuedMessageId, setSteeringQueuedMessageId] = useState<string | null>(null);
@@ -483,12 +489,6 @@ export default function ChatPage() {
   }, []);
 
   const getToolPermissionDraft = useCallback(() => toolPermissionDraftRef.current, []);
-
-  const updateQueuedMessages = useCallback((updater: (messages: QueuedMessage[]) => QueuedMessage[]) => {
-    const next = updater(queuedMessagesRef.current);
-    queuedMessagesRef.current = next;
-    setQueuedMessages(next);
-  }, []);
 
   const isAtBottom = useCallback((threshold = 48) => {
     if (!historyRef.current) return true;
@@ -771,13 +771,30 @@ export default function ChatPage() {
       };
     });
   }, []);
+  const applyExecutionSnapshot = useCallback((conversationId: string, state: ExecutionSnapshot) => {
+    if (conversationId !== currentConversationIdRef.current) return;
+    const selected = useConversationStore.getState();
+    const previous = goalCursorRef.current;
+    if (state.goal && previous?.nodeId !== state.goal.node_id) activeStreamSyncRef.current();
+    if (state.goal && (!previous || previous.conversationId !== conversationId || selected.currentNodeId === previous.nodeId)) {
+      selected.setCurrentNodeIdLocal(state.goal.node_id);
+    }
+    goalCursorRef.current = state.goal ? { conversationId, nodeId: state.goal.node_id } : null;
+    setGoal(state.goal);
+    setQueuedMessages(state.queued_messages.map((message) => ({
+      id: message.id, conversationId, nodeId: message.request.parent_node_id,
+      anchorNodeId: message.request.parent_node_id, content: message.request.content,
+      blockingRunIds: message.blocking_run_ids, request: message.request, error: message.error,
+    })));
+  }, []);
   const applyTaskStateSnapshot = useCallback((
     conversationId: string,
     state: TaskStateSnapshot,
   ) => {
     if (conversationId !== currentConversationIdRef.current) return;
     setActiveTask(state.task);
-  }, []);
+    applyExecutionSnapshot(conversationId, state.execution ?? { goal: null, queued_messages: [] });
+  }, [applyExecutionSnapshot]);
 
   const refreshTaskState = useCallback(async (conversationId: string | null | undefined) => {
     if (!conversationId) {
@@ -796,11 +813,11 @@ export default function ChatPage() {
 
   useEffect(() => {
     const conversationId = currentConversation?.id;
-    if (!conversationId) {
-      setActiveTask(null);
-      return;
-    }
     setActiveTask(null);
+    setGoal(null);
+    setQueuedMessages([]);
+    setGoalEditorOpen(false);
+    if (!conversationId) return;
     const unsubscribe = taskStateCoordinator.subscribe(conversationId, (state) => {
       applyTaskStateSnapshot(conversationId, state);
     });
@@ -1139,9 +1156,9 @@ export default function ChatPage() {
     () => queuedMessages
       .filter((message) =>
         message.conversationId === currentConversation?.id
-        && (!message.nodeId || message.nodeId === selectedBranchTipId)
+        && (!message.nodeId || message.nodeId === selectedBranchTipId || message.blockingRunIds?.includes(currentSteerRunId ?? ''))
       )
-      .map(({ id, content }) => ({ id, content, canSteer: Boolean(currentSteerRunId) && !slashRegistry.match(content) })),
+      .map(({ id, content, error }) => ({ id, content, error, canSteer: Boolean(currentSteerRunId) && !slashRegistry.match(content) })),
     [queuedMessages, currentConversation?.id, selectedBranchTipId, currentSteerRunId],
   );
   const projectVisibility = useMemo(
@@ -1550,69 +1567,35 @@ export default function ChatPage() {
     resetEditState();
     clearCurrentConversation();
   };
-  const sendNextQueuedMessage = useCallback(async (conversationId: string): Promise<boolean> => {
-    const nextMessage = queuedMessagesRef.current.find((message) =>
-      message.conversationId === conversationId && message.content.trim()
-      && (
-        !message.blockingRunIds?.length
-        || streamManager.areRunsInactive(message.blockingRunIds)
-      )
-    );
-    if (!nextMessage) {
-      updateQueuedMessages((messages) =>
-        messages.filter((message) => message.conversationId !== conversationId || message.content.trim())
-      );
-      return false;
-    }
-    if (steeringMessageIdsRef.current.has(nextMessage.id)) return false;
-
-    updateQueuedMessages((messages) => messages.filter((message) => message.id !== nextMessage.id));
-    autoScrollRef.current = true;
-    await startStreaming(
-      conversationId,
-      {
-        ...nextMessage.request,
-        content: nextMessage.content,
-      },
-      nextMessage.content,
-      nextMessage.nodeId || undefined,
-      nextMessage.anchorNodeId ?? nextMessage.nodeId ?? null,
-    );
-    return true;
-  }, [startStreaming, updateQueuedMessages]);
-
   const handleSteerQueuedMessage = useCallback(async () => {
     const head = visibleQueuedMessages[0];
-    const message = queuedMessagesRef.current.find((entry) => entry.id === head?.id);
-    if (!message || !head.canSteer || !currentSteerRunId || steeringMessageIdsRef.current.has(message.id)) return;
-    steeringMessageIdsRef.current.add(message.id);
-    setSteeringQueuedMessageId(message.id);
-    let accepted = false;
+    const conversationId = currentConversationIdRef.current;
+    if (!head?.canSteer || !conversationId || !currentSteerRunId || steeringMessageIdsRef.current.has(head.id)) return;
+    steeringMessageIdsRef.current.add(head.id);
+    setSteeringQueuedMessageId(head.id);
     try {
-      await messageApi.steer(message.conversationId, {
-        expected_run_id: currentSteerRunId, message_id: message.id, content: message.content,
-        import_files: message.request.import_files, image_refs: message.request.image_refs,
-      });
-      updateQueuedMessages((messages) => messages.filter((entry) => entry.id !== message.id));
-      accepted = true;
+      applyExecutionSnapshot(conversationId, await executionApi.steerQueued(conversationId, head.id, currentSteerRunId));
     } catch (error) {
       toast.error(getApiErrorMessage(error, '引导未发送，消息仍保留在队列中'));
     } finally {
-      steeringMessageIdsRef.current.delete(message.id);
+      steeringMessageIdsRef.current.delete(head.id);
       setSteeringQueuedMessageId(null);
     }
-    if (accepted) await sendNextQueuedMessage(message.conversationId);
-  }, [visibleQueuedMessages, currentSteerRunId, updateQueuedMessages, sendNextQueuedMessage]);
+  }, [visibleQueuedMessages, currentSteerRunId, applyExecutionSnapshot]);
 
-  const handleUpdateQueuedMessage = useCallback((id: string, content: string) => {
-    updateQueuedMessages((messages) =>
-      messages.map((message) => message.id === id ? { ...message, content } : message)
-    );
-  }, [updateQueuedMessages]);
+  const handleUpdateQueuedMessage = useCallback(async (id: string, content: string) => {
+    const conversationId = currentConversationIdRef.current;
+    if (!conversationId) return;
+    try { applyExecutionSnapshot(conversationId, await executionApi.editQueued(conversationId, id, content)); }
+    catch (error) { toast.error(getApiErrorMessage(error, '修改排队消息失败')); }
+  }, [applyExecutionSnapshot]);
 
-  const handleDeleteQueuedMessage = useCallback((id: string) => {
-    updateQueuedMessages((messages) => messages.filter((message) => message.id !== id));
-  }, [updateQueuedMessages]);
+  const handleDeleteQueuedMessage = useCallback(async (id: string) => {
+    const conversationId = currentConversationIdRef.current;
+    if (!conversationId) return;
+    try { applyExecutionSnapshot(conversationId, await executionApi.deleteQueued(conversationId, id)); }
+    catch (error) { toast.error(getApiErrorMessage(error, '删除排队消息失败')); }
+  }, [applyExecutionSnapshot]);
 
   if (!conversationSyncCoordinatorRef.current) {
     conversationSyncCoordinatorRef.current = new ConversationSyncCoordinator();
@@ -1894,16 +1877,6 @@ export default function ChatPage() {
   };
 
   const handleStopStreaming = useCallback(() => {
-    if (currentConversation?.id) {
-      const conversationId = currentConversation.id;
-      updateQueuedMessages((messages) => messages.filter((message) =>
-        message.conversationId !== conversationId
-        || (
-          message.nodeId != null
-          && message.nodeId !== selectedBranchTipId
-        )
-      ));
-    }
     const conversationId = currentConversation?.id;
     void (async () => {
       if (conversationId) {
@@ -1924,7 +1897,7 @@ export default function ChatPage() {
         });
       }
     })();
-  }, [currentBranchStoppableRunIds, currentConversation?.id, scheduleConversationSync, selectedBranchTipId, updateQueuedMessages]);
+  }, [currentBranchStoppableRunIds, currentConversation?.id, scheduleConversationSync]);
 
   // 全局注册一次：任意对话的流结束（completed/error/stopped）时，
   // 按 transcript patch 完成状态清理 StreamManager 中该对话的临时状态。
@@ -1946,7 +1919,6 @@ export default function ChatPage() {
         if (shouldPatchMainConversation || !finishedRun || !shouldRenderRunDraft(finishedRun)) {
           streamManager.cleanupIfController(finishedId, controller, runId);
         }
-        await sendNextQueuedMessage(finishedId);
         return;
       }
       if (finishedId === currentConversationIdRef.current) {
@@ -1972,7 +1944,6 @@ export default function ChatPage() {
             ? [...include, 'transcript']
             : [...include],
         });
-        await sendNextQueuedMessage(finishedId);
         return;
       }
 
@@ -1989,12 +1960,10 @@ export default function ChatPage() {
         });
       }
       streamManager.cleanupIfController(finishedId, controller, runId);
-      await sendNextQueuedMessage(finishedId);
     });
     return unsubscribe;
   }, [
     scheduleConversationSync,
-    sendNextQueuedMessage,
     refreshTaskNotifications,
   ]);
 
@@ -2154,6 +2123,7 @@ export default function ChatPage() {
     };
 
     // 续写已在父运行终态前登记；所有终态都立即校准侧栏计数。
+    activeStreamSyncRef.current = () => { void syncBackendActiveStreams(); };
     const unsubscribeFinish = streamManager.onFinish(() => {
       void syncBackendActiveStreams();
     });
@@ -2163,6 +2133,7 @@ export default function ChatPage() {
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       cancelled = true;
+      activeStreamSyncRef.current = () => {};
       clearTimer();
       unsubscribeFinish();
       unsubscribeStreamState();
@@ -2397,6 +2368,7 @@ export default function ChatPage() {
     promptMode?: 'override' | 'append',
     followUpMode: FollowUpMode = useUiPreferencesStore.getState().followUpMode,
     sendParentNodeId?: string | null,
+    goalOptions?: { tokenBudget: number | null; replace: boolean },
   ) => {
     if (!val.trim()) return;
     autoScrollRef.current = true;
@@ -2477,7 +2449,27 @@ export default function ChatPage() {
     });
     const request = sendNodeId ? buildRequest(sendNodeId) : null;
 
-    if (conversationId && request && shouldQueueForMainThread({ currentBranchHasStreamingChat, slashCommand })) {
+    if (conversationId && request && slashCommand?.name === 'goal') {
+      const command = slashMatch?.args.trim() ?? '';
+      if (!goalOptions && (command === '' || command === 'edit')) {
+        setGoalEditorOpen(true);
+      } else if (!goalOptions && (command === 'pause' || command === 'resume')) {
+        applyExecutionSnapshot(conversationId, await executionApi.setGoalStatus(conversationId, command === 'pause' ? 'paused' : 'active'));
+      } else if (!goalOptions && command === 'clear') {
+        applyExecutionSnapshot(conversationId, await executionApi.clearGoal(conversationId));
+      } else {
+        applyExecutionSnapshot(conversationId, await executionApi.setGoal(conversationId, { ...request, content: command },
+          goalOptions?.tokenBudget ?? (goalOptions ? null : goal?.token_budget ?? null), goalOptions?.replace ?? Boolean(goal)));
+      }
+      if (!goalOptions) {
+        if (currentConversationIdRef.current === conversationId) resetEditState();
+        if (getComposerDraft(composerDraftKey)?.text === val) removeComposerDraft(composerDraftKey);
+      }
+      void refreshTaskState(conversationId);
+      return;
+    }
+
+    if (conversationId && request && shouldQueueForMainThread({ currentBranchHasStreamingChat: currentBranchHasStreamingChat || (goal?.status === 'active' && goal.node_id === sendNodeId), slashCommand })) {
       if (followUpMode === 'steer' && !slashCommand) {
         if (!currentSteerRunId) throw new Error('当前任务不支持引导，请使用排队');
         const key = JSON.stringify([conversationId, currentSteerRunId, val, request.import_files, request.image_refs]);
@@ -2496,23 +2488,13 @@ export default function ChatPage() {
         if (getComposerDraft(composerDraftKey)?.text === val) removeComposerDraft(composerDraftKey);
         return;
       }
-      const queuedConversationId = conversationId;
-      const queuedRequest = request;
-      clearAttachments();
-      resetEditState();
-      removeComposerDraft(composerDraftKey);
-      updateQueuedMessages((messages) => [
-        ...messages,
-        {
-          id: createQueuedMessageId(),
-          conversationId: queuedConversationId,
-          nodeId: streamNodeId ?? null,
-          anchorNodeId: sendNodeId ?? null,
-          blockingRunIds: currentBranchStreamingRunIds,
-          content: val,
-          request: queuedRequest,
-        },
-      ]);
+      const state = await executionApi.enqueue(conversationId, createQueuedMessageId(), request, currentBranchStreamingRunIds);
+      applyExecutionSnapshot(conversationId, state);
+      if (currentConversationIdRef.current === conversationId) {
+        clearAttachments();
+        resetEditState();
+      }
+      if (getComposerDraft(composerDraftKey)?.text === val) removeComposerDraft(composerDraftKey);
       return;
     }
 
@@ -2535,6 +2517,24 @@ export default function ChatPage() {
       console.error('发送失败:', err);
     });
   };
+
+  const goalControl = <GoalBar key={currentConversation?.id ?? 'new'} goal={goal} open={goalEditorOpen} onOpenChange={setGoalEditorOpen}
+    onSave={async (objective, tokenBudget) => {
+      const model = useModelStore.getState();
+      await handleSend(`/goal ${objective}`, model.currentModel ?? undefined, model.currentProvider ?? undefined,
+        toolPermissionDraftRef.current.mode, undefined, undefined, 'queue', undefined, { tokenBudget, replace: Boolean(goal) });
+    }}
+    onStatus={async (status) => {
+      const id = currentConversationIdRef.current;
+      if (id) {
+        applyExecutionSnapshot(id, await executionApi.setGoalStatus(id, status));
+        await refreshTaskState(id);
+      }
+    }}
+    onClear={async () => {
+      const id = currentConversationIdRef.current;
+      if (id) applyExecutionSnapshot(id, await executionApi.clearGoal(id));
+    }} />;
 
   const handleSendRef = useRef<typeof handleSend>(handleSend);
   handleSendRef.current = handleSend;
@@ -3306,9 +3306,11 @@ export default function ChatPage() {
                     key={`new:${editTargetNodeId ?? ''}:${editValue ?? ''}`}
                     variant="composer"
                     settingsSlot={projectSettingsSlot}
-                    onSend={handleSend}
+                    headerSlot={goalControl}
+                    onOpenGoal={() => setGoalEditorOpen(true)}
+                  onSend={handleSend}
                     onStop={currentBranchStoppableRunIds.length > 0 ? handleStopStreaming : undefined}
-                    isStreaming={currentBranchHasStreamingChat}
+                    isStreaming={currentBranchHasStreamingChat || (goal?.status === 'active' && goal.node_id === selectedBranchTipId)}
                     canSteer={Boolean(currentSteerRunId)}
                     disabled={currentBranchHasStreamingChat}
                     conversationId={null}
@@ -3412,9 +3414,11 @@ export default function ChatPage() {
               <footer ref={composerRef} className="absolute bottom-4 left-1/2 -translate-x-1/2 max-w-[calc(100%-48px)] z-10" style={{ width: 'min(var(--content-max-width), 100%)' }}>
                 <ChatInput
                   key={`${currentConversation?.id ?? 'new'}:${editTargetNodeId ?? ''}:${editValue ?? ''}`}
+                  headerSlot={goalControl}
+                  onOpenGoal={() => setGoalEditorOpen(true)}
                   onSend={handleSend}
                   onStop={currentBranchStoppableRunIds.length > 0 ? handleStopStreaming : undefined}
-                  isStreaming={currentBranchHasStreamingChat}
+                  isStreaming={currentBranchHasStreamingChat || (goal?.status === 'active' && goal.node_id === selectedBranchTipId)}
                   canSteer={Boolean(currentSteerRunId)}
                   disabled={currentBranchHasStreamingChat}
                   conversationId={currentConversation?.id || null}

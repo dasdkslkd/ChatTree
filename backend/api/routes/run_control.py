@@ -81,6 +81,14 @@ async def stop_run_tree(
 
     stopped: list[str] = []
     failures: list[BaseException] = []
+    execution = getattr(chat_manager, "conversation_execution", None)
+    if execution is not None and run["kind"] == RunKind.CHAT.value:
+        for next_run_id in await execution.pause_for_stop(run):
+            stopped.extend(await stop_run_tree(
+                next_run_id, run_manager=run_manager, chat_manager=chat_manager,
+                subagent_executor=subagent_executor, command_executor=command_executor,
+                workflow_manager=workflow_manager, _seen=seen,
+            ))
     try:
         if await run_manager.request_stop(run_id):
             stopped.append(run_id)

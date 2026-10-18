@@ -101,8 +101,9 @@ export class TaskStateCoordinator {
     do {
       entry.dirty = false;
       latest = await this.api.fetch(conversationId);
+      const changed = entry.state?.version !== latest.version;
       entry.state = latest;
-      this.notify(entry, latest);
+      if (changed) this.notify(entry, latest);
     } while (entry.dirty);
     return latest;
   }
@@ -111,11 +112,13 @@ export class TaskStateCoordinator {
     this.clearTimer(entry);
     const state = entry.state;
     const changed = state !== null && state.version !== entry.lastRefreshedVersion;
+    const autonomous = state?.execution?.goal?.status === 'active' || Boolean(state?.execution?.queued_messages.length);
     entry.lastRefreshedVersion = state?.version ?? null;
-    if (!state || !changed || !shouldContinueRefreshing(state) || entry.listeners.size === 0) {
+    if (!state || (!changed && !autonomous) || !shouldContinueRefreshing(state) || entry.listeners.size === 0) {
       entry.attempt = 0;
       return;
     }
+    if (changed && autonomous) entry.attempt = 0;
     const delay = TASK_STATE_REFRESH_BACKOFF_MS[Math.min(entry.attempt, TASK_STATE_REFRESH_BACKOFF_MS.length - 1)];
     entry.attempt += 1;
     entry.timer = setTimeout(() => {

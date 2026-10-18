@@ -314,6 +314,7 @@ def runtime_prompt_context(
     task_context_mode: str = "attached",
     plan_ledger=None,
     plan_session: Optional[PlanSession] = None,
+    goal_context: str = "",
 ) -> RuntimePromptContext:
     details = runtime_context_details(conversation, permission_mode, task_context_mode)
     if conversation is not None and conversation.metadata.get("sidebar_parent_id"):
@@ -376,6 +377,7 @@ def runtime_prompt_context(
             *multi_agent_lines,
             *task_lines,
             *plan_lines,
+            goal_context,
             "- Preserve selected system prompt semantics: default core prompt, override custom prompt, or appended custom prompt.",
         ]),
         metadata={"runtime_mode": "main"},

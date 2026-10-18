@@ -229,6 +229,9 @@ def default_permission_rules() -> List[PermissionRule]:
         PermissionRule("default-allow-notify-main", "allow", "tool", "notify_main_conversation", source="default"),
         PermissionRule("default-allow-agent", "allow", "tool", "agent", source="default"),
         PermissionRule("default-allow-create-task", "allow", "tool", "create_task", source="default"),
+        PermissionRule("default-allow-create-goal", "allow", "tool", "create_goal", source="default"),
+        PermissionRule("default-allow-get-goal", "allow", "tool", "get_goal", source="default"),
+        PermissionRule("default-allow-update-goal", "allow", "tool", "update_goal", source="default"),
         PermissionRule("default-allow-set-task-step", "allow", "tool", "set_task_step", source="default"),
         PermissionRule("default-allow-cancel-task", "allow", "tool", "cancel_task", source="default"),
         PermissionRule("default-allow-enter-plan-mode", "allow", "tool", "enter_plan_mode", source="default"),
@@ -292,6 +295,9 @@ _BUILTIN_READ_TOOLS = {
 }
 
 _PLAN_ALLOWED_TOOLS = {
+    "create_goal",
+    "get_goal",
+    "update_goal",
     "glob",
     "read",
     "grep",

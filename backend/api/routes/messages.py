@@ -15,9 +15,6 @@ from ..dependencies import (
     get_chat_manager,
     get_command_executor,
     get_run_manager,
-    get_run_start_coordinator,
-    get_subagent_executor,
-    get_workflow_manager,
 )
 from ..run_start import (
     RunStartResponse,
@@ -426,7 +423,7 @@ async def _produce_chat_run(
                 "task_context_mode": request.task_context_mode,
                 "run_id": run.run_id,
                 "reserved_node_id": None if retry_existing_node else run.target_node_id,
-                "suppress_user_message": retry_existing_node,
+                "suppress_user_message": retry_existing_node or run.metadata.get("trigger") == "goal",
                 "append_to_existing_node": retry_existing_node,
                 "initial_retry_count": initial_retry_count,
             },
@@ -656,188 +653,195 @@ async def steer_message(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@router.post(
-    "/conversations/{conversation_id}/messages/runs",
-    response_model=RunStartResponse,
-    responses=run_start_openapi_responses(),
-)
-async def start_message_run(
+async def _start_message_run(
     conversation_id: str,
     body: SendMessageRequest,
-    http_request: Request,
-    idempotency_key: Annotated[str, Depends(require_idempotency_key)],
-    chat_manager: ChatManager = Depends(get_chat_manager),
-    run_manager: RunManager = Depends(get_run_manager),
-    coordinator: RunStartCoordinator = Depends(get_run_start_coordinator),
-    subagent_executor: SubagentExecutor = Depends(get_subagent_executor),
-    workflow_manager: WorkflowManager = Depends(get_workflow_manager),
-):
+    request_id: str,
+    idempotency_key: str,
+    chat_manager: ChatManager,
+    run_manager: RunManager,
+    coordinator: RunStartCoordinator,
+    subagent_executor: SubagentExecutor,
+    workflow_manager: WorkflowManager,
+    metadata: dict | None = None,
+) -> RunStartResult:
     profiler = get_profiler()
     with profiler.span(
         "message.run.start_post",
         conversation_id=conversation_id,
         route="messages",
     ):
-        try:
-            run_manager.validate_run_references(
-                conversation_id,
-                anchor_node_id=body.parent_node_id,
+        run_manager.validate_run_references(
+            conversation_id,
+            anchor_node_id=body.parent_node_id,
+        )
+        _freeze_message_attachments(conversation_id, body, chat_manager)
+        slash_result = SlashCommandDispatcher().dispatch(body.content)
+        if slash_result.kind == SlashDispatchKind.ERROR:
+            raise RunStartValidationError(
+                slash_result.error or "Slash command error"
             )
-            _freeze_message_attachments(conversation_id, body, chat_manager)
-            slash_result = SlashCommandDispatcher().dispatch(body.content)
-            if slash_result.kind == SlashDispatchKind.ERROR:
-                raise RunStartValidationError(
-                    slash_result.error or "Slash command error"
-                )
-            idempotency = RunIdempotency(
-                key=idempotency_key,
-                request_fingerprint=fingerprint_run_request(
-                    operation="message",
-                    conversation_id=conversation_id,
-                    anchor_node_id=body.parent_node_id,
-                    payload=body.model_dump(mode="json"),
-                ),
-            )
-
-            async def winner_anchor_factory(_run: RunRecord) -> str:
-                return await _create_visible_slash_anchor_node(
-                    conversation_id=conversation_id,
-                    request=body,
-                    chat_manager=chat_manager,
-                    slash_result=slash_result,
-                )
-
-            if slash_result.kind == SlashDispatchKind.SUBAGENT:
-                result = await subagent_executor.start_idempotent(
-                    conversation_id=conversation_id,
-                    agent_name="implementer",
-                    input_data=slash_result.args,
-                    idempotency=idempotency,
-                    request_id=http_request.state.request_id,
-                    parent_node_id=body.parent_node_id,
-                    provider_id=body.provider_id,
-                    model_id=body.model_id,
-                    permission_mode=body.tool_permission_mode,
-                    delegated_task=slash_result.args,
-                    original_slash_input=slash_result.original_input,
-                    winner_anchor_factory=winner_anchor_factory,
-                )
-                return run_start_response(result)
-
-            if slash_result.kind == SlashDispatchKind.WORKFLOW:
-                result = await workflow_manager.start_idempotent(
-                    conversation_id=conversation_id,
-                    script=slash_result.args,
-                    args={},
-                    idempotency=idempotency,
-                    request_id=http_request.state.request_id,
-                    parent_node_id=body.parent_node_id,
-                    permission_mode=body.tool_permission_mode,
-                    delegated_task=slash_result.args,
-                    original_slash_input=slash_result.original_input,
-                    winner_anchor_factory=winner_anchor_factory,
-                )
-                return run_start_response(result)
-
-            run_kind = RunKind(str(slash_result.run_kind or RunKind.CHAT.value))
-            anchor_node_id = body.parent_node_id
-            try:
-                tool_permission_mode = await chat_manager.resolve_message_tool_permission_mode(
-                    conversation_id,
-                    body.parent_node_id,
-                    body.tool_permission_mode,
-                )
-            except ValueError as exc:
-                raise RunStartValidationError(str(exc)) from exc
-            target_node_id: str | None = str(uuid4()) if run_kind != RunKind.SIDE_QUESTION else None
-            create_target_node = run_kind != RunKind.SIDE_QUESTION
-            if (
-                slash_result.kind == SlashDispatchKind.DIRECT_RESPONSE
-                and slash_result.canonical_name == "prune-summary"
-            ):
-                prune_target_node_id, _instructions = _parse_prune_summary_args(
-                    slash_result.args,
-                    body.parent_node_id,
-                )
-                anchor_node_id = prune_target_node_id or body.parent_node_id
-                target_node_id = anchor_node_id
-                create_target_node = False
-
-            spec = RunStartSpec(
+        idempotency = RunIdempotency(
+            key=idempotency_key,
+            request_fingerprint=fingerprint_run_request(
+                operation="message",
                 conversation_id=conversation_id,
-                kind=run_kind,
-                anchor_node_id=anchor_node_id,
-                target_node_id=target_node_id,
-                create_target_node=create_target_node,
-                focus_target_node=body.focus_new_node,
-                summary=body.content[:80],
-                metadata=_message_run_metadata(
-                    body,
-                    chat_manager,
-                    conversation_id,
-                    tool_permission_mode=tool_permission_mode,
-                ),
-                idempotency=idempotency,
-                request_id=http_request.state.request_id,
-                initial_records=(
-                    canonical_run_record("message_committed", {
-                        "message_id": str(uuid4()),
-                        "role": "user",
-                        "content": run_manager.stored_text(body.content),
-                        "audience": "internal" if slash_result.canonical_name == "prune-summary" else "both",
-                        "created_at": time(),
-                        **({"import_files": body.import_files} if body.import_files else {}),
-                        **({"image_refs": body.image_refs} if body.image_refs else {}),
-                        "active_skill_names": (
-                            chat_manager.resolve_message_skill_names(
-                                conversation_id, body.parent_node_id, body.content,
-                            ) if run_kind == RunKind.CHAT else []
-                        ),
-                        **(
-                            {"slash_command": _slash_command_metadata(slash_result)}
-                            if not slash_result.is_passthrough
-                            else {}
-                        ),
-                    }),
-                ),
+                anchor_node_id=body.parent_node_id,
+                payload=body.model_dump(mode="json"),
+            ),
+        )
+
+        async def winner_anchor_factory(_run: RunRecord) -> str:
+            return await _create_visible_slash_anchor_node(
+                conversation_id=conversation_id,
+                request=body,
+                chat_manager=chat_manager,
+                slash_result=slash_result,
             )
 
-            async def bootstrap(run: RunRecord) -> asyncio.Task[Any]:
-                if slash_result.kind == SlashDispatchKind.DIRECT_RESPONSE:
-                    producer = (
-                        _produce_prune_summary(
-                            run=run,
-                            conversation_id=conversation_id,
-                            request=body,
-                            slash_result=slash_result,
-                            chat_manager=chat_manager,
-                            run_manager=run_manager,
-                        )
-                        if slash_result.canonical_name == "prune-summary"
-                        else _produce_direct_response(
-                            run=run,
-                            conversation_id=conversation_id,
-                            request=body,
-                            slash_result=slash_result,
-                            chat_manager=chat_manager,
-                            run_manager=run_manager,
-                        )
-                    )
-                else:
-                    producer = _produce_chat_run(
+        if slash_result.kind == SlashDispatchKind.SUBAGENT:
+            result = await subagent_executor.start_idempotent(
+                conversation_id=conversation_id,
+                agent_name="implementer",
+                input_data=slash_result.args,
+                idempotency=idempotency,
+                request_id=request_id,
+                parent_node_id=body.parent_node_id,
+                provider_id=body.provider_id,
+                model_id=body.model_id,
+                permission_mode=body.tool_permission_mode,
+                delegated_task=slash_result.args,
+                original_slash_input=slash_result.original_input,
+                winner_anchor_factory=winner_anchor_factory,
+            )
+            return result
+
+        if slash_result.kind == SlashDispatchKind.WORKFLOW:
+            result = await workflow_manager.start_idempotent(
+                conversation_id=conversation_id,
+                script=slash_result.args,
+                args={},
+                idempotency=idempotency,
+                request_id=request_id,
+                parent_node_id=body.parent_node_id,
+                permission_mode=body.tool_permission_mode,
+                delegated_task=slash_result.args,
+                original_slash_input=slash_result.original_input,
+                winner_anchor_factory=winner_anchor_factory,
+            )
+            return result
+
+        run_kind = RunKind(str(slash_result.run_kind or RunKind.CHAT.value))
+        anchor_node_id = body.parent_node_id
+        try:
+            tool_permission_mode = await chat_manager.resolve_message_tool_permission_mode(
+                conversation_id,
+                body.parent_node_id,
+                body.tool_permission_mode,
+            )
+        except ValueError as exc:
+            raise RunStartValidationError(str(exc)) from exc
+        target_node_id: str | None = str(uuid4()) if run_kind != RunKind.SIDE_QUESTION else None
+        create_target_node = run_kind != RunKind.SIDE_QUESTION
+        if (
+            slash_result.kind == SlashDispatchKind.DIRECT_RESPONSE
+            and slash_result.canonical_name == "prune-summary"
+        ):
+            prune_target_node_id, _instructions = _parse_prune_summary_args(
+                slash_result.args,
+                body.parent_node_id,
+            )
+            anchor_node_id = prune_target_node_id or body.parent_node_id
+            target_node_id = anchor_node_id
+            create_target_node = False
+
+        spec = RunStartSpec(
+            conversation_id=conversation_id,
+            kind=run_kind,
+            anchor_node_id=anchor_node_id,
+            target_node_id=target_node_id,
+            create_target_node=create_target_node,
+            focus_target_node=body.focus_new_node,
+            summary=body.content[:80],
+            metadata={**_message_run_metadata(
+                body,
+                chat_manager,
+                conversation_id,
+                tool_permission_mode=tool_permission_mode,
+            ), **(metadata or {})},
+            idempotency=idempotency,
+            request_id=request_id,
+            initial_records=(
+                canonical_run_record("message_committed", {
+                    "message_id": str(uuid4()),
+                    "role": "user",
+                    "content": run_manager.stored_text(body.content),
+                    "audience": "model" if (metadata or {}).get("trigger") == "goal" else "internal" if slash_result.canonical_name == "prune-summary" else "both",
+                    "created_at": time(),
+                    **({"import_files": body.import_files} if body.import_files else {}),
+                    **({"image_refs": body.image_refs} if body.image_refs else {}),
+                    "active_skill_names": (
+                        chat_manager.resolve_message_skill_names(
+                            conversation_id, body.parent_node_id, body.content,
+                        ) if run_kind == RunKind.CHAT else []
+                    ),
+                    **(
+                        {"slash_command": _slash_command_metadata(slash_result)}
+                        if not slash_result.is_passthrough
+                        else {}
+                    ),
+                }),
+            ),
+        )
+
+        async def bootstrap(run: RunRecord) -> asyncio.Task[Any]:
+            if slash_result.kind == SlashDispatchKind.DIRECT_RESPONSE:
+                producer = (
+                    _produce_prune_summary(
                         run=run,
                         conversation_id=conversation_id,
                         request=body,
+                        slash_result=slash_result,
                         chat_manager=chat_manager,
                         run_manager=run_manager,
                     )
-                return asyncio.create_task(
-                    producer,
-                    name=f"message-producer:{run.run_id}",
+                    if slash_result.canonical_name == "prune-summary"
+                    else _produce_direct_response(
+                        run=run,
+                        conversation_id=conversation_id,
+                        request=body,
+                        slash_result=slash_result,
+                        chat_manager=chat_manager,
+                        run_manager=run_manager,
+                    )
                 )
+            else:
+                producer = _produce_chat_run(
+                    run=run,
+                    conversation_id=conversation_id,
+                    request=body,
+                    chat_manager=chat_manager,
+                    run_manager=run_manager,
+                )
+            return asyncio.create_task(
+                producer,
+                name=f"message-producer:{run.run_id}",
+            )
 
-            return run_start_response(await coordinator.start(spec, bootstrap))
-        except (
+        return await coordinator.start(spec, bootstrap)
+
+
+@router.post("/conversations/{conversation_id}/messages/runs", response_model=RunStartResponse, responses=run_start_openapi_responses())
+async def start_message_run(
+    conversation_id: str, body: SendMessageRequest, http_request: Request,
+    idempotency_key: Annotated[str, Depends(require_idempotency_key)],
+):
+    from ..conversation_execution import execution_for_app
+
+    execution = execution_for_app(http_request.app)
+    try:
+        result = await execution.start_user_message(conversation_id, body.model_dump(mode="json"), idempotency_key, http_request.state.request_id)
+    except (
             RunRequestFingerprintError,
             RunReferenceNotFoundError,
             RunReferenceConversationMismatchError,
@@ -846,5 +850,6 @@ async def start_message_run(
             RunStartSchedulingError,
             RunStartValidationError,
             SubagentConcurrencyLimitError,
-        ) as exc:
-            raise run_start_api_error(exc) from exc
+    ) as exc:
+        raise run_start_api_error(exc) from exc
+    return run_start_response(result)

@@ -4,7 +4,7 @@ import base64
 import binascii
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, Request
 from pydantic import BaseModel, Field
 
 from backend.api.dependencies import get_task_service
@@ -80,12 +80,14 @@ class CancelTaskRequest(BaseModel):
 async def get_task_state(
     conversation_id: str,
     response: Response,
+    request: Request,
     if_none_match: Optional[str] = Header(default=None, alias="If-None-Match"),
     task_service: ActiveTaskService = Depends(get_task_service),
 ):
     state = await build_task_state(
         conversation_id,
         task_service=task_service,
+        execution=getattr(request.app.state, "conversation_execution", None),
     )
     etag = f'"{state["version"]}"'
     if if_none_match == etag:

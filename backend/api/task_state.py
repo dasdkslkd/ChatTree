@@ -24,6 +24,7 @@ async def build_task_state(
     conversation_id: str,
     *,
     task_service: ActiveTaskService,
+    execution=None,
 ) -> Dict[str, Any]:
     task = await task_service.get_active_task(conversation_id)
     task_payload = task.public_dict() if task is not None else None
@@ -35,6 +36,11 @@ async def build_task_state(
         "task": task_payload,
         "flags": flags,
     }
+    if execution is not None:
+        payload["execution"] = execution.snapshot(conversation_id)
+        flags["running"] = flags["running"] or bool(payload["execution"]["queued_messages"]) or bool(
+            payload["execution"]["goal"] and payload["execution"]["goal"]["status"] == "active"
+        )
     payload["version"] = _task_state_version(payload)
     return payload
 

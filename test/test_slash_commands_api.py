@@ -18,6 +18,7 @@ def test_list_slash_commands_exposes_registry_without_side():
     commands = response.json()
     names = [command["name"] for command in commands]
     assert names == [
+        "goal",
         "init",
         "review",
         "refer",
@@ -30,6 +31,11 @@ def test_list_slash_commands_exposes_registry_without_side():
         "prune-summary",
     ]
     assert "side" not in names
+
+    goal = next(command for command in commands if command["name"] == "goal")
+    assert goal["dispatch_kind"] == "local_ui"
+    assert goal["run_kind"] is None
+    assert goal["blocks_main_thread"] is False
 
     refer = next(command for command in commands if command["name"] == "refer")
     assert refer["dispatch_kind"] == "refer_prompt"

@@ -411,6 +411,8 @@ async def _initialize_server() -> None:
     app.state.chat_manager = chat_manager
     app.state.subagent_executor = subagent_executor
     app.state.workflow_manager = workflow_manager
+    from backend.api.conversation_execution import execution_for_app
+    await execution_for_app(app).restore()
     app.state.conversation_cleanup_task = None
     run_manager.add_finish_listener(lambda _run: schedule_conversation_cleanup(app))
     schedule_conversation_cleanup(app)
@@ -428,6 +430,7 @@ async def startup_event() -> None:
     app.state.workflow_manager = None
     app.state.subagent_executor = None
     app.state.run_manager = None
+    app.state.conversation_execution = None
     app.state.tool_manager = None
     try:
         await _initialize_server()

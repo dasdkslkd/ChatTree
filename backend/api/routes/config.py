@@ -227,6 +227,10 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
     )
     register_plan_tools(tool_manager, plan_ledger)
     register_task_tools(tool_manager, task_service)
+    execution = getattr(app.state, "conversation_execution", None)
+    if execution is not None:
+        from ...core.tools.goal_tools import register_goal_tools
+        register_goal_tools(tool_manager, execution)
 
 
 def _runtime_config_for_app(app, config_data: Dict[str, Any]) -> Dict[str, Any]:

@@ -121,6 +121,43 @@ CREATE TABLE IF NOT EXISTS run_records (
 CREATE INDEX IF NOT EXISTS idx_run_records_type_run_index
   ON run_records(record_type, run_id, record_index);
 
+CREATE TABLE IF NOT EXISTS conversation_goals (
+  conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+  goal_id TEXT NOT NULL UNIQUE,
+  node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  objective TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('active', 'paused', 'blocked', 'usage_limited', 'budget_limited', 'complete')),
+  token_budget INTEGER CHECK(token_budget > 0),
+  tokens_used INTEGER NOT NULL DEFAULT 0,
+  time_used_seconds REAL NOT NULL DEFAULT 0,
+  active_since REAL,
+  revision INTEGER NOT NULL DEFAULT 0,
+  no_progress_turns INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '',
+  settings_json TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS queued_messages (
+  ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  request_json TEXT NOT NULL,
+  blocking_run_ids_json TEXT NOT NULL,
+  request_fingerprint TEXT NOT NULL,
+  dispatched_run_id TEXT REFERENCES runs(id) ON DELETE CASCADE,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_queued_messages_conversation ON queued_messages(conversation_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS goal_run_usage (
+  goal_id TEXT NOT NULL REFERENCES conversation_goals(goal_id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  record_index INTEGER NOT NULL DEFAULT -1,
+  PRIMARY KEY(goal_id, run_id)
+);
+
 CREATE TABLE IF NOT EXISTS run_blob_refs (
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   blob_id TEXT NOT NULL REFERENCES blobs(id),

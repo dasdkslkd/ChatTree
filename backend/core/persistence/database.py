@@ -269,6 +269,10 @@ class SQLitePersistence:
                   AND NOT EXISTS (SELECT 1 FROM run_blob_refs WHERE blob_id = blobs.id)
                   AND NOT EXISTS (SELECT 1 FROM active_tasks WHERE detail_blob_id = blobs.id)
                   AND NOT EXISTS (SELECT 1 FROM active_task_steps WHERE detail_blob_id = blobs.id)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM queued_messages q, json_tree(q.request_json) item
+                    WHERE q.dispatched_run_id IS NULL AND item.key = 'blob_id' AND item.value = blobs.id
+                  )
                 RETURNING id
                 """,
                 (blob_id,),
@@ -325,6 +329,8 @@ class SQLitePersistence:
                     if not isinstance(row, list) or len(row) != 3:
                         raise ValueError("V2 run journal is not supported")
                     self._collect_blob_ids(row[2], referenced)
+            for row in conn.execute("SELECT request_json FROM queued_messages WHERE dispatched_run_id IS NULL"):
+                self._collect_blob_ids(json.loads(row[0]), referenced)
             rows = conn.execute("SELECT id, path FROM blobs").fetchall()
             stale = [row for row in rows if str(row["id"]) not in referenced]
             if stale:

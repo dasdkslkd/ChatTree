@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 
 from backend.api.dependencies import get_chat_manager, get_run_manager, get_subagent_executor, get_workflow_manager
 from backend.api.routes import messages as messages_route
@@ -156,24 +155,6 @@ class _TestTranscriptPatchSession:
 class _TestTranscriptAssembler:
     def patch_session(self, run):
         return _TestTranscriptPatchSession()
-
-
-def _run_start_request() -> Request:
-    return Request(
-        {
-            "type": "http",
-            "method": "POST",
-            "path": "/api/v1/conversations/conversation-1/messages/runs",
-            "headers": [],
-            "query_string": b"",
-            "server": ("test", 80),
-            "client": ("test", 123),
-            "scheme": "http",
-            "root_path": "",
-            "http_version": "1.1",
-            "state": {"request_id": "request-slash-test"},
-        }
-    )
 
 
 def _system_text(messages):
@@ -1766,14 +1747,14 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
 
         subagent = FakeSubagentExecutor()
         chat = FakeChatManager()
-        response = await messages_route.start_message_run(
+        result = await messages_route._start_message_run(
             conversation_id="conversation-1",
             body=SendMessageRequest(
                 content="/fork inspect prompts",
                 parent_node_id="node-1",
                 tool_permission_mode="modify_only",
             ),
-            http_request=_run_start_request(),
+            request_id="request-slash-test",
             idempotency_key="fork-slash-test",
             chat_manager=chat,
             run_manager=RunManager(),
@@ -1789,7 +1770,7 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(subagent.kwargs["parent_node_id"], "node-1")
         self.assertEqual(subagent.anchor_node_id, "slash-node-1")
         self.assertEqual(subagent.kwargs["permission_mode"], "modify_only")
-        self.assertEqual(response.status_code, 202)
+        self.assertTrue(result.created)
 
     async def test_workflow_slash_starts_workflow_run_without_chat_run(self):
         class FakeChatManager:
@@ -1821,14 +1802,14 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
 
         workflow = FakeWorkflowManager()
         chat = FakeChatManager()
-        response = await messages_route.start_message_run(
+        result = await messages_route._start_message_run(
             conversation_id="conversation-1",
             body=SendMessageRequest(
                 content="/workflow return 1",
                 parent_node_id="node-1",
                 tool_permission_mode="ask_always",
             ),
-            http_request=_run_start_request(),
+            request_id="request-slash-test",
             idempotency_key="workflow-slash-test",
             chat_manager=chat,
             run_manager=RunManager(),
@@ -1842,7 +1823,7 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(workflow.kwargs["parent_node_id"], "node-1")
         self.assertEqual(workflow.anchor_node_id, "slash-node-1")
         self.assertEqual(workflow.kwargs["permission_mode"], "ask_always")
-        self.assertEqual(response.status_code, 202)
+        self.assertTrue(result.created)
 
 class RunLifecycleContractTests(unittest.IsolatedAsyncioTestCase):
     async def test_child_run_started_uses_control_event_not_transcript_patch(self):

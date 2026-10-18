@@ -1,5 +1,6 @@
 import { apiClient } from './client';
 import type { ActiveTaskRecord } from '../types/task';
+import type { ExecutionSnapshot } from './execution';
 
 export interface TaskStateFlags {
   running: boolean;
@@ -8,6 +9,7 @@ export interface TaskStateFlags {
 export interface TaskStateSnapshot {
   conversation_id: string;
   task: ActiveTaskRecord | null;
+  execution?: ExecutionSnapshot;
   flags: TaskStateFlags;
   version: string;
 }
@@ -26,6 +28,7 @@ function normalizeTaskState(data: unknown, conversationId: string): TaskStateSna
       ? candidate.conversation_id
       : conversationId,
     task: candidate.task ?? null,
+    ...(candidate.execution ? { execution: candidate.execution } : {}),
     flags: {
       running: Boolean(candidate.flags?.running),
     },

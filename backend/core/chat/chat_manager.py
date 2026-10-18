@@ -230,6 +230,7 @@ class ChatManager:
         self.prompts = prompts
         self.tool_manager = tool_manager
         self.task_service = task_service
+        self.conversation_execution = None
         self.plan_ledger = plan_ledger
         self.memory_store = memory_store
         self.run_manager = run_manager
@@ -1528,6 +1529,11 @@ class ChatManager:
                 round_tool_calls: List[Dict[str, Any]] = []
                 round_output_items: List[Dict[str, Any]] = []
                 current_plan = await self._current_plan(conversation_id, new_node["id"])
+                goal = self.conversation_execution.goal_for_run(run_id) if self.conversation_execution is not None else None
+                tool_run_context["goal_id"] = goal["goal_id"] if goal else None
+                tool_run_context["goal_revision"] = goal["revision"] if goal else None
+                if goal and goal["status"] == "budget_limited":
+                    tools = [tool for tool in (tools or []) if tool["function"]["name"] in {"get_goal", "update_goal"}] or None
                 defer_round_content = (
                     new_node.get("tool_permission_mode") == "plan"
                     and current_plan is not None
@@ -1553,6 +1559,7 @@ class ChatManager:
                         task_context_mode=self._current_node_task_context_mode(prompt_conversation),
                         plan_ledger=getattr(self, "plan_ledger", None),
                         plan_session=current_plan,
+                        goal_context=self.conversation_execution.prompt(goal) if self.conversation_execution is not None else "",
                     ),
                 )
                 # provider 引用已在循环前捕获（见上方 get_model）。即便此刻 config 变更

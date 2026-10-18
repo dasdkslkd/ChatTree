@@ -12,6 +12,13 @@ from .types import (
 def built_in_slash_definitions() -> list[SlashCommandDefinition]:
     return [
         SlashCommandDefinition(
+            name="goal", description="设置、查看、编辑、暂停、恢复或清除当前目标",
+            dispatch_kind=SlashDispatchKind.LOCAL_UI, tool_policy=SlashToolPolicy.DISABLED,
+            persistence_policy=SlashPersistencePolicy.NONE, run_kind=None,
+            usage_args_label="目标内容，或 edit / pause / resume / clear",
+            stream_target_policy="none", blocks_main_thread=False,
+        ),
+        SlashCommandDefinition(
             name="init",
             aliases=(),
             description="create project agent instructions",

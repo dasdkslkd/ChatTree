@@ -150,11 +150,32 @@ async function testSchedulesBackoffThenStopsWhenVersionStabilizes() {
     timers.restore();
   }
 }
+async function testGoalKeepsObservingWithoutRepublishingUnchangedState() {
+  const timers = mockTimers();
+  const seen = [];
+  const active = runningSnapshot('goal-active');
+  active.execution = { goal: { status: 'active' }, queued_messages: [] };
+  const paused = snapshot('goal-paused', { execution: { goal: { status: 'paused' }, queued_messages: [] } });
+  const states = [active, active, paused];
+  try {
+    const coordinator = new TaskStateCoordinator({ fetch: async () => states.shift() });
+    coordinator.subscribe('conv-1', (state) => seen.push(state.version));
+    await coordinator.refresh('conv-1');
+    await timers.fireNext();
+    assert.deepEqual(timers.timers.map((timer) => timer.delay), [2000]);
+    assert.deepEqual(seen, ['goal-active']);
+    await timers.fireNext();
+    assert.deepEqual(timers.timers, []);
+    assert.deepEqual(seen, ['goal-active', 'goal-paused']);
+  } finally { timers.restore(); }
+}
+
 (async () => {
   await testPublishesFetchedStateToSubscribers();
   await testCoalescesInvalidationDuringFetchIntoFreshRead();
   await testStopsSchedulingWhenVersionUnchanged();
   await testSchedulesBackoffThenStopsWhenVersionStabilizes();
+  await testGoalKeepsObservingWithoutRepublishingUnchangedState();
   console.log('task state coordinator tests passed');
 })().catch((error) => {
   console.error(error);

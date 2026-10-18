@@ -160,7 +160,7 @@ function harness(run, tip = 'node-old') {
   };
 }
 
-test('隐藏时丢弃详细过程，完成后保留队列执行并只跟随原分支', async () => {
+test('隐藏时丢弃详细过程，排队由后端执行，界面只跟随原分支', async () => {
   for (const tip of ['node-old', 'sibling', null]) {
     const app = harness({ runId: 'chat', kind: 'chat', anchorNodeId: tip === null ? null : 'node-old', targetNodeId: 'node-new' }, tip);
     app.document.hidden = true;
@@ -170,7 +170,7 @@ test('隐藏时丢弃详细过程，完成后保留队列执行并只跟随原�
     assert.deepEqual(app.snapshots, []);
     await app.finish();
     assert.deepEqual(app.requests, [], '隐藏期间结束任务不拉取详细内容');
-    assert.deepEqual(app.queued, ['conv-1'], '后台完成后继续发送排队消息');
+    assert.deepEqual(app.queued, [], '页面完成回调不再自行发送排队消息');
     assert.equal(app.cleaned.length, 1);
     assert.equal(app.store.currentNodeId, tip === 'sibling' ? 'sibling' : 'node-new');
   }
@@ -185,6 +185,7 @@ test('隐藏时取消历史请求，恢复时通过现有同步入口补齐页�
     removeEventListener() {},
   };
   const dispose = loadHook('useEffect', 'const syncBackendActiveStreams', {
+    activeStreamSyncRef: { current: () => {} },
     document: visibility,
     window: { clearTimeout() {} },
     currentConversationIdRef: { current: 'conv-1' },
@@ -461,6 +462,27 @@ test('离开对话或清空节点选择时取消等待中的历史校准', () =>
       setTranscriptItems() {}, setTranscriptError() {}, setTranscriptLoading() {}, setTranscriptHasOlder() {},
     })();
     assert.equal(cancelled, 1);
+  }
+});
+
+test('新建或切换对话先清除旧目标与排队，再读取所选对话状态', () => {
+  for (const currentConversation of [null, { id: 'conv-new' }]) {
+    const state = { task: 'old-task', goal: 'old-goal', queue: ['old-message'], editor: true };
+    const reads = [];
+    loadHook('useEffect', 'const unsubscribe = taskStateCoordinator.subscribe', {
+      currentConversation,
+      setActiveTask(value) { state.task = value; },
+      setGoal(value) { state.goal = value; },
+      setQueuedMessages(value) { state.queue = value; },
+      setGoalEditorOpen(value) { state.editor = value; },
+      taskStateCoordinator: {
+        subscribe() { return () => {}; },
+        async refresh(id) { reads.push(id); },
+      },
+      applyTaskStateSnapshot() {},
+    })();
+    assert.deepEqual(state, { task: null, goal: null, queue: [], editor: false });
+    assert.deepEqual(reads, currentConversation ? ['conv-new'] : []);
   }
 });
 

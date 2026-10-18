@@ -129,6 +129,7 @@ def test_builtin_registry_lists_direct_response_commands_without_side():
     names = [definition.name for definition in registry.list()]
 
     assert names == [
+        "goal",
         "init",
         "review",
         "refer",
@@ -141,6 +142,8 @@ def test_builtin_registry_lists_direct_response_commands_without_side():
         "prune-summary",
     ]
     assert registry.get("side") is None
+    assert registry.get("goal").dispatch_kind == SlashDispatchKind.LOCAL_UI
+    assert registry.get("goal").persistence_policy == SlashPersistencePolicy.NONE
     assert registry.get("refer").stream_target_policy == "target_node"
     assert registry.get("btw").stream_target_policy == "anchor_only"
     assert registry.get("review").stream_target_policy == "target_node"

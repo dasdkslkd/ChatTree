@@ -97,7 +97,7 @@ function harness(runs, tip = 'leaf') {
   ];
   const bindings = {
     activeRunStates: runs, selectedBranchTipId: tip, currentBranchNodeIds: getBranchNodeIds(nodes, tip),
-    currentConversation: { id: 'conv' }, getStoppableRunIdsForSelectedBranch, isRunBlockingSelectedBranch,
+    goal: null, currentConversation: { id: 'conv' }, getStoppableRunIdsForSelectedBranch, isRunBlockingSelectedBranch,
     useMemo: (callback) => callback(), useCallback: (callback) => callback, useEffect: (callback) => callback(),
     streamManager: { async stopRun(id) { stopped.push(id); }, getConversationStates: () => [] },
     updateQueuedMessages(update) { queue = update(queue); }, setBackendActiveStreamConversationCounts(update) { update(new Map()); },
@@ -145,7 +145,7 @@ test('摘要单独运行时，两处消息框显示停止按钮且不阻塞发�
     app.render().button.props.onClick();
     await new Promise(setImmediate);
     assert.deepEqual(app.stopped, ['summary']);
-    assert.deepEqual(app.queue.map((message) => message.id), ['sibling', 'other']);
+    assert.equal(app.queue.length, 3, '排队状态等待后端权威快照更新');
     assert.equal(app.sent.length, 2);
     assert.equal(app.syncs[0].reason, 'stop-streaming');
   }
@@ -179,45 +179,30 @@ test('默认引导只作用于主运行，斜杠命令仍显示排队', () => {
   }
 });
 
-test('队头引导确认后才出队，连续点击和结束竞态不会重复发送，失败保留队列', async () => {
-  const handlers = ['sendNextQueuedMessage', 'handleSteerQueuedMessage'].map((name) =>
-    `const ${declarations.find((node) => node.name.getText(pageSource) === name).getText(pageSource)};`).join('\n');
+test('队头引导由后端确认出队，连续点击只提交一次，失败保留状态', async () => {
+  const handler = `const ${declarations.find((node) => node.name.getText(pageSource) === 'handleSteerQueuedMessage').getText(pageSource)};`;
   for (const rejected of [false, true]) {
-    const ref = { current: [
-      { id: 'head', conversationId: 'conv', content: '补充方向', request: { import_files: [{ filename: '资料' }] }, blockingRunIds: ['chat'] },
-      { id: 'next', conversationId: 'conv', content: '后续任务', request: {}, blockingRunIds: ['chat'] },
-      { id: 'other', conversationId: 'other', content: '其他对话', request: {}, blockingRunIds: ['other-run'] },
-    ] };
     let complete, fail;
     const pending = new Promise((resolve, reject) => { complete = resolve; fail = reject; });
-    const requests = [], started = [], errors = [];
-    let inactive = false;
-    const controls = execute(`${handlers}\nreturn { steer: handleSteerQueuedMessage, drain: sendNextQueuedMessage };`, {
+    const requests = [], snapshots = [], errors = [];
+    const steer = execute(`${handler}\nreturn handleSteerQueuedMessage;`, {
       useCallback: (callback) => callback,
-      queuedMessagesRef: ref, visibleQueuedMessages: [{ id: 'head', canSteer: true }], currentSteerRunId: 'chat',
-      steeringMessageIdsRef: { current: new Set() }, setSteeringQueuedMessageId() {}, autoScrollRef: { current: false },
-      updateQueuedMessages(update) { ref.current = update(ref.current); },
-      streamManager: { areRunsInactive: () => inactive },
-      startStreaming: async (...args) => { started.push(args); },
-      messageApi: { steer: async (...args) => { requests.push(args); await pending; } },
+      currentConversationIdRef: { current: 'conv' },
+      visibleQueuedMessages: [{ id: 'head', canSteer: true }], currentSteerRunId: 'chat',
+      steeringMessageIdsRef: { current: new Set() }, setSteeringQueuedMessageId() {},
+      applyExecutionSnapshot: (...args) => snapshots.push(args),
+      executionApi: { steerQueued: async (...args) => { requests.push(args); return await pending; } },
       toast: { error: (message) => errors.push(message) }, getApiErrorMessage: (_error, message) => message,
     });
-    const sending = controls.steer();
-    await controls.steer();
-    assert.equal(requests.length, 1);
-    assert.deepEqual(ref.current.map((entry) => entry.id), ['head', 'next', 'other']);
-    assert.equal(requests[0][1].message_id, 'head');
-    assert.deepEqual(requests[0][1].import_files, [{ filename: '资料' }]);
-    inactive = true;
-    assert.equal(await controls.drain('conv'), false);
-    assert.equal(started.length, 0);
+    const sending = steer();
+    await steer();
+    assert.deepEqual(requests, [['conv', 'head', 'chat']]);
+    assert.deepEqual(snapshots, []);
     if (rejected) fail(new Error('目标运行已结束'));
-    else complete();
+    else complete({ goal: null, queued_messages: [] });
     await sending;
-    assert.deepEqual(ref.current.map((entry) => entry.id), rejected ? ['head', 'next', 'other'] : ['other']);
-    assert.equal(started.length, rejected ? 0 : 1);
+    assert.equal(snapshots.length, rejected ? 0 : 1);
     assert.equal(errors.length, Number(rejected));
-    if (!rejected) assert.equal(started[0][1].content, '后续任务');
   }
 });
 

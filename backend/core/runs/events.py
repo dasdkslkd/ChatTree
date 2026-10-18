@@ -86,7 +86,7 @@ _NON_TERMINAL_STATUSES = {
 _CONTEXT_FIELDS = {
     RunKind.CHAT.value: (
         frozenset({"provider_id", "model_id", "permission_mode", "task_context_mode"}),
-        frozenset({"reasoning_effort", "thinking_enabled"}),
+        frozenset({"reasoning_effort", "thinking_enabled", "goal_id", "trigger"}),
     ),
     RunKind.SIDE_QUESTION.value: (
         frozenset({"provider_id", "model_id", "permission_mode", "task_context_mode"}),
@@ -247,6 +247,8 @@ def canonical_journal_context(
             "task_context_mode": source.get("task_context_mode") or "attached",
         }
         _copy_optional(context, source, "reasoning_effort", "thinking_enabled")
+        if kind_value == RunKind.CHAT.value:
+            _copy_optional(context, source, "goal_id", "trigger")
     elif kind_value == RunKind.DIRECT_RESPONSE.value:
         context = {
             "permission_mode": source.get("tool_permission_mode")
@@ -771,6 +773,8 @@ def _validate_context(kind: str, context: Mapping[str, Any]) -> None:
             raise ValueError("direct_response provider_id and model_id must appear together")
     if "permission_mode" in context:
         _enum(context["permission_mode"], set(PERMISSION_MODES), "permission_mode")
+    if "trigger" in context:
+        _enum(context["trigger"], {"goal"}, "trigger")
     if "task_context_mode" in context:
         _enum(context["task_context_mode"], {"attached", "detached"}, "task_context_mode")
     if "context_mode" in context:

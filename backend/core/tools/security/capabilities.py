@@ -46,6 +46,9 @@ DEFAULT_TOOL_CAPABILITIES: Mapping[str, Set[ToolCapability]] = {
     },
     "agent": {ToolCapability.MUTATES_RUNTIME_STATE},
     "create_task": {ToolCapability.MUTATES_RUNTIME_STATE},
+    "create_goal": {ToolCapability.MUTATES_RUNTIME_STATE},
+    "get_goal": {ToolCapability.READ_ONLY, ToolCapability.PARALLEL_SAFE},
+    "update_goal": {ToolCapability.MUTATES_RUNTIME_STATE},
     "set_task_step": {ToolCapability.MUTATES_RUNTIME_STATE},
     "cancel_task": {ToolCapability.MUTATES_RUNTIME_STATE},
 }

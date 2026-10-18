@@ -3,6 +3,11 @@ import type { SlashCommandInfo } from '../types/slash';
 
 const DEFAULT_COMMANDS: SlashCommandInfo[] = [
   {
+    name: 'goal', aliases: [], description: '设置、查看、编辑、暂停、恢复或清除当前目标',
+    supports_inline_args: true, requires_args: false, dispatch_kind: 'local_ui', tool_policy: 'disabled',
+    persistence_policy: 'none', run_kind: null, stream_target_policy: 'none', blocks_main_thread: false, enabled: true,
+  },
+  {
     name: 'init',
     aliases: [],
     description: 'create project agent instructions',

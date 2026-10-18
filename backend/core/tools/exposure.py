@@ -23,6 +23,9 @@ CANONICAL_CODING_TOOLS = {
     "enter_plan_mode",
     "ask_user_question",
     "exit_plan_mode",
+    "create_goal",
+    "get_goal",
+    "update_goal",
 }
 
 SIDEBAR_TOOLS = ("read_main_conversation", "notify_main_conversation")
@@ -214,6 +217,8 @@ class ToolExposureResolver:
 
         if context.run_kind != "sidebar":
             visible -= set(SIDEBAR_TOOLS)
+        if context.run_kind != "chat":
+            visible -= {"create_goal", "get_goal", "update_goal"}
         visible -= self._hidden
         if context.run_kind != "chat" or context.permission_mode in {"plan", "plan_mode"}:
             visible.discard("memory")
@@ -263,7 +268,7 @@ class ToolExposureResolver:
         if profile == "full":
             return descriptor.name not in INTERNAL_MODEL_TOOL_NAMES
         if profile == "minimal":
-            return descriptor.name in {"glob", "grep", "read", "web"}
+            return descriptor.name in {"glob", "grep", "read", "web", "create_goal", "get_goal", "update_goal"}
         return descriptor.name in CANONICAL_CODING_TOOLS
 
     def _explicit_allows(self, descriptor: ToolDescriptor) -> bool:

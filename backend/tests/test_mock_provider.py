@@ -9,7 +9,6 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 
 sys.path.insert(0, ".")
 
@@ -1283,20 +1282,7 @@ def test_mock_provider_wait_agent_uses_compact_tool_result_contract(tmp_path, mo
 
     async def run_keyword():
         coordinator = RunStartCoordinator(run_manager)
-        request = Request({
-            "type": "http",
-            "method": "POST",
-            "path": f"/api/v1/conversations/{conversation.metadata['id']}/messages/runs",
-            "headers": [],
-            "query_string": b"",
-            "server": ("test", 80),
-            "client": ("test", 123),
-            "scheme": "http",
-            "root_path": "",
-            "http_version": "1.1",
-            "state": {"request_id": "mock-wait-agent-contract"},
-        })
-        response = await messages_route.start_message_run(
+        result = await messages_route._start_message_run(
             conversation_id=conversation.metadata["id"],
             body=SendMessageRequest(
                 content=keyword,
@@ -1305,7 +1291,7 @@ def test_mock_provider_wait_agent_uses_compact_tool_result_contract(tmp_path, mo
                 model_id="mock-model",
                 tool_permission_mode="auto_approve",
             ),
-            http_request=request,
+            request_id="mock-wait-agent-contract",
             idempotency_key="mock-wait-agent-contract",
             chat_manager=manager,
             run_manager=run_manager,
@@ -1313,7 +1299,7 @@ def test_mock_provider_wait_agent_uses_compact_tool_result_contract(tmp_path, mo
             subagent_executor=subagent_executor,
             workflow_manager=workflow_manager,
         )
-        started = json.loads(response.body)
+        started = result.run.to_dict()
         producer = coordinator.producer_registry.task_for(started["run_id"])
         assert producer is not None
         await producer
@@ -1402,20 +1388,7 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
     ])
 
     async def run_child():
-        request = Request({
-            "type": "http",
-            "method": "POST",
-            "path": f"/api/v1/conversations/{conversation_id}/messages/runs",
-            "headers": [],
-            "query_string": b"",
-            "server": ("test", 80),
-            "client": ("test", 123),
-            "scheme": "http",
-            "root_path": "",
-            "http_version": "1.1",
-            "state": {"request_id": "mock-fork-route"},
-        })
-        response = await messages_route.start_message_run(
+        result = await messages_route._start_message_run(
             conversation_id=conversation_id,
             body=SendMessageRequest(
                 content="/fork test_child_timeline",
@@ -1424,7 +1397,7 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
                 model_id="mock-model",
                 tool_permission_mode="auto_approve",
             ),
-            http_request=request,
+            request_id="mock-fork-route",
             idempotency_key="mock-fork-route",
             chat_manager=manager,
             run_manager=run_manager,
@@ -1432,7 +1405,7 @@ def test_child_timeline_run_transcript_is_isolated_from_parent(tmp_path, mock_co
             subagent_executor=executor,
             workflow_manager=object(),
         )
-        started = json.loads(response.body)
+        started = result.run.to_dict()
         producer = executor.producer_registry.task_for(started["run_id"])
         assert producer is not None
         await producer

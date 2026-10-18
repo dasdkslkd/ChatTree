@@ -66,6 +66,7 @@ class RunManager:
             persistence.home / "conversations" if persistence is not None else None
         )
         self.task_service: Any = None
+        self.conversation_execution: Any = None
         self._runs: dict[str, RunRecord] = {}
         self._events: dict[str, sqlite3.Connection] = {}
         self._subscribers: dict[str, set[asyncio.Event]] = {}
@@ -188,6 +189,8 @@ class RunManager:
         focus_target_node: bool,
     ) -> tuple[RunRecord, bool]:
         run_kind = kind if isinstance(kind, RunKind) else RunKind(str(kind))
+        if run_kind == RunKind.CHAT and self.conversation_execution is not None:
+            metadata = self.conversation_execution.bind_start_context(conversation_id, anchor_node_id, dict(metadata or {}))
         canonical_journal_context(run_kind, metadata)
         profiler = get_profiler()
         with profiler.span(
@@ -419,6 +422,8 @@ class RunManager:
             signals = list(self._subscribers.get(run_id, set()))
         for signal in signals:
             signal.set()
+        if decoded and self.conversation_execution is not None:
+            self.conversation_execution.record_usage(run_id, decoded)
         return emitted
 
     async def finish_run(

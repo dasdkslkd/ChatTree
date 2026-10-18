@@ -78,12 +78,14 @@ interface Props {
   onFilesPicked?: (files: File[]) => void;
   onRemoveFile?: (filename: string) => void;
   onPreviewImage?: (filename: string) => void;
-  queuedMessages?: Array<{ id: string; content: string; canSteer: boolean }>;
+  queuedMessages?: Array<{ id: string; content: string; canSteer: boolean; error?: string | null }>;
   onSteerQueuedMessage?: () => Promise<void>;
   steeringQueuedMessageId?: string | null;
-  onUpdateQueuedMessage?: (id: string, content: string) => void;
+  onUpdateQueuedMessage?: (id: string, content: string) => Promise<void>;
   onDeleteQueuedMessage?: (id: string) => void;
   settingsSlot?: ReactNode;
+  headerSlot?: ReactNode;
+  onOpenGoal?: () => void;
   toolPermissionDraft?: ToolPermissionDraft;
   getToolPermissionDraft?: () => ToolPermissionDraft;
   onToolPermissionDraftChange?: (draft: ToolPermissionDraft) => void;
@@ -114,6 +116,8 @@ export function ChatInput({
   onSteerQueuedMessage,
   steeringQueuedMessageId,
   settingsSlot,
+  headerSlot,
+  onOpenGoal,
   toolPermissionDraft,
   getToolPermissionDraft,
   onToolPermissionDraftChange,
@@ -146,6 +150,8 @@ export function ChatInput({
   const [selectedPromptTitle, setSelectedPromptTitle] = useState<string | null>(null);
   const [selectedPromptMode, setSelectedPromptMode] = useState<SystemPromptMode>('override');
   const [editingQueuedMessageId, setEditingQueuedMessageId] = useState<string | null>(null);
+  const [queuedEditText, setQueuedEditText] = useState('');
+  const [queueExpanded, setQueueExpanded] = useState(false);
   const [slashCommands, setSlashCommands] = useState<SlashCommandInfo[]>(() => slashRegistry.list());
   const [slashHighlightIndex, setSlashHighlightIndex] = useState(0);
   const [slashDismissedForValue, setSlashDismissedForValue] = useState<string | null>(null);
@@ -568,7 +574,7 @@ export function ChatInput({
                         color: 'var(--icon-accent)',
                       }}
                     >
-                      后台
+                      {command.dispatch_kind === 'local_ui' ? '控制' : '后台'}
                     </span>
                   )}
                 </button>
@@ -583,79 +589,106 @@ export function ChatInput({
           variant === 'compact' && 'chat-input-compact',
         )}
       >
+        {headerSlot}
         {queuedMessages.length > 0 && (
-          <div className="flex flex-col gap-1.5 px-3 pt-2 pb-1">
-            {queuedMessages.map((message, index) => {
-              const isEditing = editingQueuedMessageId === message.id;
-              return (
-                <div
-                  key={message.id}
-                  className="flex items-start gap-2 rounded-xl px-2.5 py-2 text-xs"
-                  style={{
-                    background: 'color-mix(in srgb, var(--accent-soft) 54%, transparent)',
-                    border: '0.5px solid color-mix(in srgb, var(--icon-accent) 28%, transparent)',
-                    color: 'var(--fg-secondary)',
-                  }}
-                >
-                  <span className="shrink-0 pt-0.5 font-medium" style={{ color: 'var(--icon-accent)' }}>
-                    排队 {index + 1}
-                  </span>
-                  {isEditing ? (
-                    <textarea
-                      className="min-h-7 flex-1 resize-none border-0 bg-transparent p-0 outline-none"
-                      style={{ color: 'var(--fg-85)', fontFamily: 'var(--font-sans)' }}
-                      value={message.content}
-                      onChange={(e) => onUpdateQueuedMessage?.(message.id, e.target.value)}
-                      disabled={steeringQueuedMessageId === message.id}
-                      autoFocus
-                    />
-                  ) : (
-                    <span className="min-w-0 flex-1 whitespace-pre-wrap break-words leading-5">
-                      {message.content}
+          <div className="flex max-h-[min(200px,25vh)] flex-col gap-1.5 px-3 pt-2 pb-1">
+            <Button type="button" variant="ghost" className="h-7 w-full min-w-0 justify-start gap-2 px-2 text-xs"
+              aria-label={queueExpanded ? '收起排队消息' : '展开排队消息'} aria-expanded={queueExpanded}
+              onClick={() => setQueueExpanded(!queueExpanded)}>
+              <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', !queueExpanded && '-rotate-90')} />
+              <span className="shrink-0">排队 {queuedMessages.length} 条</span>
+              {!queueExpanded && <span className="min-w-0 flex-1 truncate text-left font-normal"
+                style={{ color: queuedMessages[0].error ? 'var(--destructive)' : 'var(--fg-tertiary)' }}>
+                {queuedMessages[0].error || queuedMessages[0].content}
+              </span>}
+            </Button>
+            {queueExpanded && <div className="flex min-h-0 flex-col gap-1.5 overflow-y-auto custom-scrollbar">
+              {queuedMessages.map((message, index) => {
+                const isEditing = editingQueuedMessageId === message.id;
+                return (
+                  <div
+                    key={message.id}
+                    className="flex shrink-0 items-start gap-2 rounded-xl px-2.5 py-2 text-xs"
+                    style={{
+                      background: 'color-mix(in srgb, var(--accent-soft) 54%, transparent)',
+                      border: '0.5px solid color-mix(in srgb, var(--icon-accent) 28%, transparent)',
+                      color: 'var(--fg-secondary)',
+                    }}
+                  >
+                    <span className="shrink-0 pt-0.5 font-medium" style={{ color: 'var(--icon-accent)' }}>
+                      排队 {index + 1}
                     </span>
-                  )}
-                  {index === 0 && message.canSteer && onSteerQueuedMessage && (
-                    <button
-                      type="button"
-                      className="shrink-0 rounded-md px-2 py-1 cursor-pointer disabled:opacity-50"
-                      style={{ background: 'var(--accent-soft)', color: 'var(--icon-accent)' }}
-                      disabled={Boolean(steeringQueuedMessageId) || !message.content.trim()}
-                      onClick={() => { void onSteerQueuedMessage(); }}
-                      aria-label="将队头消息用于引导当前任务"
-                    >
-                      {steeringQueuedMessageId === message.id ? '发送中' : '引导'}
-                    </button>
-                  )}
-                  <TextTooltip content={isEditing ? '完成编辑' : '编辑'}>
-                    <button
-                      type="button"
-                      className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
-                      style={{ color: 'var(--fg-tertiary)' }}
-                      onClick={() => setEditingQueuedMessageId(isEditing ? null : message.id)}
-                      aria-label={`${isEditing ? '完成编辑' : '编辑'}排队消息 ${index + 1}`}
-                      disabled={steeringQueuedMessageId === message.id}
-                    >
-                      {isEditing ? <Check className="h-3.5 w-3.5" /> : <Pencil className="h-3.5 w-3.5" />}
-                    </button>
-                  </TextTooltip>
-                  <TextTooltip content="删除">
-                    <button
-                      type="button"
-                      className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
-                      style={{ color: 'var(--fg-tertiary)' }}
-                      onClick={() => {
-                        if (editingQueuedMessageId === message.id) setEditingQueuedMessageId(null);
-                        onDeleteQueuedMessage?.(message.id);
-                      }}
-                      aria-label={`删除排队消息 ${index + 1}`}
-                      disabled={steeringQueuedMessageId === message.id}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </TextTooltip>
-                </div>
-              );
-            })}
+                    {isEditing ? (
+                      <textarea
+                        className="min-h-7 min-w-0 flex-1 resize-none border-0 bg-transparent p-0 outline-none"
+                        style={{ color: 'var(--fg-85)', fontFamily: 'var(--font-sans)' }}
+                        value={queuedEditText}
+                        onChange={(e) => setQueuedEditText(e.target.value)}
+                        disabled={steeringQueuedMessageId === message.id}
+                        autoFocus
+                      />
+                    ) : (
+                      <span className="min-w-0 flex-1 leading-5">
+                        <TextTooltip content={message.content}>
+                          <span className="block truncate">{message.content}</span>
+                        </TextTooltip>
+                        {message.error && <TextTooltip content={message.error}>
+                          <span className="mt-1 block truncate" role="alert" style={{ color: 'var(--destructive)' }}>{message.error}</span>
+                        </TextTooltip>}
+                      </span>
+                    )}
+                    {index === 0 && message.canSteer && onSteerQueuedMessage && (
+                      <button
+                        type="button"
+                        className="shrink-0 rounded-md px-2 py-1 cursor-pointer disabled:opacity-50"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--icon-accent)' }}
+                        disabled={Boolean(steeringQueuedMessageId) || isEditing || !message.content.trim()}
+                        onClick={() => { void onSteerQueuedMessage(); }}
+                        aria-label="将队头消息用于引导当前任务"
+                      >
+                        {steeringQueuedMessageId === message.id ? '发送中' : '引导'}
+                      </button>
+                    )}
+                    <TextTooltip content={isEditing ? '完成编辑' : '编辑'}>
+                      <button
+                        type="button"
+                        className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
+                        style={{ color: 'var(--fg-tertiary)' }}
+                        onClick={async () => {
+                          if (isEditing) {
+                            if (!queuedEditText.trim()) return;
+                            await onUpdateQueuedMessage?.(message.id, queuedEditText);
+                            setEditingQueuedMessageId(null);
+                          } else {
+                            setQueuedEditText(message.content);
+                            setEditingQueuedMessageId(message.id);
+                          }
+                        }}
+                        aria-label={`${isEditing ? '完成编辑' : '编辑'}排队消息 ${index + 1}`}
+                        disabled={steeringQueuedMessageId === message.id}
+                      >
+                        {isEditing ? <Check className="h-3.5 w-3.5" /> : <Pencil className="h-3.5 w-3.5" />}
+                      </button>
+                    </TextTooltip>
+                    <TextTooltip content="删除">
+                      <button
+                        type="button"
+                        className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
+                        style={{ color: 'var(--fg-tertiary)' }}
+                        onClick={() => {
+                          if (editingQueuedMessageId === message.id) setEditingQueuedMessageId(null);
+                          onDeleteQueuedMessage?.(message.id);
+                        }}
+                        aria-label={`删除排队消息 ${index + 1}`}
+                        disabled={steeringQueuedMessageId === message.id}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </TextTooltip>
+                  </div>
+                );
+              })}
+            </div>}
           </div>
         )}
         {isEditing && (
@@ -887,7 +920,17 @@ export function ChatInput({
                 提示词
               </button>
             )}
-
+            {onOpenGoal && <button type="button"
+              className="composer-chip flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2 text-xs font-normal cursor-pointer"
+              onClick={onOpenGoal} aria-label="设置目标">
+              <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M20.2 10A9 9 0 1 1 14 3.2" />
+                <path d="M16.8 11A5 5 0 1 1 13 7.1" />
+                <path d="m12 12 9-9m-5 0h5v5" />
+              </svg>
+              目标
+            </button>}
           </div>}
 
           <div className="chat-input-toolbar-end">
