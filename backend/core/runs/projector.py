@@ -253,7 +253,7 @@ def terminal_result(
                 result["result"] = deepcopy(record["data"])
             break
         if record_type == "message_committed" and record.get("role") == "assistant":
-            if not record.get("tool_calls"):
+            if not record.get("tool_calls") and not record.get("interrupted"):
                 result["content"] = resolve_text(record["content"], blobs)
                 break
     return result

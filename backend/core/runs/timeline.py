@@ -59,6 +59,7 @@ class RunTimelineReducer:
         self.status = "running"
         self.assistant_message_id = assistant_message_id
         self.entries: list[dict[str, Any]] = []
+        self.received_input_ids: set[str] = set()
         self._committed_entry_count = 0
         self.tool_calls: list[dict[str, Any]] = []
         self._tool_call_by_ref: dict[int, dict[str, Any]] = {}
@@ -119,6 +120,8 @@ class RunTimelineReducer:
         elif event_type == "message_committed":
             self._apply_message(payload)
             self._committed_entry_count = len(self.entries)
+        elif event_type == "run_input_received":
+            self.received_input_ids.add(str(payload["message_id"]))
         elif event_type == "usage_updated":
             rate = payload.pop("generation_rate", None)
             if rate is not None:
@@ -185,7 +188,7 @@ class RunTimelineReducer:
             elif entry.get("type") == "compact":
                 if entry.get("summary_message_id"):
                     entries.append(dict(entry))
-            elif entry.get("type") == "user_message":
+            elif entry.get("type") in {"user_message", "assistant_answer"}:
                 entries.append(dict(entry))
             else:
                 block = dict(entry.get("block") or {})
@@ -198,6 +201,7 @@ class RunTimelineReducer:
             "status": self.status,
             "assistant_message_id": self.assistant_message_id,
             "entries": entries,
+            "received_input_ids": sorted(self.received_input_ids),
             "tool_calls": calls,
             "result_overrides_by_call_id": self.result_overrides_by_call_id,
             "answer": self.answer,
@@ -242,6 +246,7 @@ class RunTimelineReducer:
         )
         reducer.status = str(state.get("status") or "running")
         reducer.entries = deepcopy(state.get("entries") or [])
+        reducer.received_input_ids = set(state.get("received_input_ids") or [])
         reducer._committed_entry_count = int(snapshot["committed_entry_count"])
         reducer.tool_calls = deepcopy(state.get("tool_calls") or [])
         reducer._tool_call_by_ref = {
@@ -298,13 +303,18 @@ class RunTimelineReducer:
                 "metadata": {"run_id": self.run_id, **deepcopy(payload["data"])},
             }
             return
-        if payload["role"] == "user" and self.run_kind == "subagent":
+        if payload["role"] == "user" and (self.run_kind == "subagent" or payload["message_id"] in self.received_input_ids):
             self._seal_text()
+            if self.answer:
+                self.entries.append({"type": "assistant_answer", "message_id": self.assistant_message_id,
+                                     "content": self.answer})
+                self.answer = ""
             self.entries.append({
                 "type": "user_message",
                 "message_id": str(payload["message_id"]),
                 "content": self._text(payload["content"]),
                 "created_at": payload["created_at"],
+                "import_files": payload.get("import_files", []), "image_refs": payload.get("image_refs", []),
             })
             return
         if payload["role"] != "assistant" or self.prune_summary is not None:
@@ -346,7 +356,7 @@ class RunTimelineReducer:
             if not is_housekeeping_tool(call["name"]):
                 self.tool_calls.append(call)
                 self.entries.append({"type": "tool_call", "call": call})
-        if not tool_calls:
+        if not tool_calls and not payload.get("interrupted"):
             self._promote_answer(content)
         self._active_block_type = None
 

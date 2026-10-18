@@ -28,6 +28,7 @@ TRANSIENT_EVENT_TYPES = frozenset({
 RECORD_TYPES = frozenset({
     "run_opened",
     "message_committed",
+    "run_input_received",
     "usage_committed",
     "tool_execution_started",
     "tool_result_committed",
@@ -384,6 +385,10 @@ def validate_record_payload(record_type: str, payload: Mapping[str, Any]) -> Non
         _validate_run_opened(data)
     elif record_type == "message_committed":
         _validate_message_committed(data)
+    elif record_type == "run_input_received":
+        _validate_message_committed(data)
+        if data["role"] != "user" or data["audience"] != "both":
+            raise ValueError("run input must be a both-audience user message")
     elif record_type == "usage_committed":
         _exact_fields(data, {"usage", "created_at"}, set(), record_type)
         _validate_usage(data["usage"])
@@ -569,6 +574,12 @@ class RunEventSequence:
             raise ValueError("run_opened must precede all other records")
         if self.run_result_seen and record_type != "run_finished":
             raise ValueError("run_result must be followed by run_finished")
+        if record_type == "run_input_received":
+            message_id = str(data["message_id"])
+            if self._seen("input", message_id) or self._seen("message", message_id):
+                raise ValueError(f"input already received: {message_id}")
+            self._remember("input", message_id)
+            return
         if record_type == "message_committed":
             message_id = str(data["message_id"])
             if self._seen("message", message_id):
@@ -600,7 +611,9 @@ class RunEventSequence:
                         raise ValueError(f"tool_call_id may appear only once: {call_id}")
                     self.declared_count += 1
                     self._remember("tool_call", call_id)
-                self.has_final_assistant = not tool_calls
+                self.has_final_assistant = not tool_calls and not data.get("interrupted", False)
+            elif data["role"] == "user" and self._seen("input", message_id):
+                self.has_final_assistant = False
             return
         if record_type == "tool_execution_started":
             ref = int(data["ref"])
@@ -780,6 +793,7 @@ def _validate_message_committed(data: Mapping[str, Any]) -> None:
             "tool_calls",
             "model_state_items",
             "usage",
+            "interrupted",
         }
     elif role == "tool":
         common.add("name")
@@ -819,6 +833,8 @@ def _validate_message_committed(data: Mapping[str, Any]) -> None:
         raise ValueError("data is only valid for registered message subtypes")
     if "reasoning" in data:
         _validate_stored_text(data["reasoning"], "reasoning")
+    if "interrupted" in data and not isinstance(data["interrupted"], bool):
+        raise ValueError("interrupted must be a boolean")
     if "round_index" in data:
         _non_negative_integer(data["round_index"], "round_index")
     if "model_route_id" in data:

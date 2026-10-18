@@ -136,11 +136,20 @@ class RunCommandTool(common._CodeTool):
             return common._json({"command_run_id": run_id})
 
         initial_wait = max(0.0, float(self.config.shell_initial_wait_seconds))
+        controller = runtime_context.get("stream_controller")
         try:
-            await command_executor.wait(
+            waiting = command_executor.wait(
                 run_id,
                 timeout=None if runtime_context.get("run_kind") == "subagent" else initial_wait,
             )
+            if controller is not None:
+                interrupted, _ = await controller.wait_with_input(waiting)
+                if interrupted:
+                    await command_executor.run_manager.update_cancellation_parent(run_id, None)
+                    await command_executor.run_manager.update_metadata(run_id, {"shell_auto_backgrounded": True})
+                    return common._json({"command_run_id": run_id, "wait_interrupted": True})
+            else:
+                await waiting
         except asyncio.TimeoutError:
             if hasattr(command_executor, "run_manager"):
                 await command_executor.run_manager.update_cancellation_parent(run_id, None)
@@ -216,11 +225,18 @@ class WaitCommandTool(common._CodeTool):
             return common._error("not_found", "managed command run not found", command_run_id=run_id)
 
         timeout = kwargs.get("timeout_seconds")
+        controller = runtime_context.get("stream_controller")
         try:
-            await command_executor.wait(
+            waiting = command_executor.wait(
                 run_id,
                 timeout=float(timeout) if timeout is not None else 30.0,
             )
+            if controller is not None:
+                interrupted, _ = await controller.wait_with_input(waiting)
+                if interrupted:
+                    return common._json({"command_run_id": run_id, "status": snapshot["status"], "wait_interrupted": True})
+            else:
+                await waiting
         except asyncio.TimeoutError:
             snapshot = command_executor.snapshot(
                 run_id,

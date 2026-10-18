@@ -42,6 +42,7 @@ import { conversationApi } from '../api/conversation';
 import { configApi } from '../api/config';
 import { getApiErrorMessage } from '../api/errors';
 import { messageApi } from '../api/message';
+import { useUiPreferencesStore, type FollowUpMode } from '../store/uiPreferencesStore';
 import { runsApi } from '../api/runs';
 import { taskNotificationsApi, type TaskNotificationRecord } from '../api/taskNotifications';
 import type { TaskStateSnapshot } from '../api/taskState';
@@ -317,6 +318,9 @@ export default function ChatPage() {
   const sidebarResizeRef = useRef<SidebarResizeSession | null>(null);
   const autoScrollRef = useRef(true);
   const queuedMessagesRef = useRef<QueuedMessage[]>([]);
+  const steeringMessageIdsRef = useRef(new Set<string>());
+  const steerSubmissionRef = useRef<{ key: string; messageId: string } | null>(null);
+  const [steeringQueuedMessageId, setSteeringQueuedMessageId] = useState<string | null>(null);
   const toolPermissionDraftRef = useRef<ToolPermissionDraft>(toolPermissionDraft);
   const transcriptRequestCoordinatorRef = useRef<TranscriptRequestCoordinator | null>(null);
   const transcriptStateRef = useRef<TranscriptState>({
@@ -1045,6 +1049,9 @@ export default function ChatPage() {
     [activeRunStates, currentBranchNodeIds, selectedBranchTipId],
   );
   const currentBranchHasStreamingChat = currentBranchStreamingRunIds.length > 0;
+  const currentSteerRunId = activeRunStates.find((run) =>
+    run.kind === 'chat' && currentBranchStreamingRunIds.includes(run.runId)
+  )?.runId;
   const taskPanelItem = useMemo(() => createTaskPanelItem(activeTask), [activeTask]);
   const taskPanelOpenCount = taskPanelItem ? 1 : 0;
   const displayTranscriptItems = transcriptItems;
@@ -1134,8 +1141,8 @@ export default function ChatPage() {
         message.conversationId === currentConversation?.id
         && (!message.nodeId || message.nodeId === selectedBranchTipId)
       )
-      .map(({ id, content }) => ({ id, content })),
-    [queuedMessages, currentConversation?.id, selectedBranchTipId],
+      .map(({ id, content }) => ({ id, content, canSteer: Boolean(currentSteerRunId) && !slashRegistry.match(content) })),
+    [queuedMessages, currentConversation?.id, selectedBranchTipId, currentSteerRunId],
   );
   const projectVisibility = useMemo(
     () => Object.fromEntries(
@@ -1557,6 +1564,7 @@ export default function ChatPage() {
       );
       return false;
     }
+    if (steeringMessageIdsRef.current.has(nextMessage.id)) return false;
 
     updateQueuedMessages((messages) => messages.filter((message) => message.id !== nextMessage.id));
     autoScrollRef.current = true;
@@ -1572,6 +1580,29 @@ export default function ChatPage() {
     );
     return true;
   }, [startStreaming, updateQueuedMessages]);
+
+  const handleSteerQueuedMessage = useCallback(async () => {
+    const head = visibleQueuedMessages[0];
+    const message = queuedMessagesRef.current.find((entry) => entry.id === head?.id);
+    if (!message || !head.canSteer || !currentSteerRunId || steeringMessageIdsRef.current.has(message.id)) return;
+    steeringMessageIdsRef.current.add(message.id);
+    setSteeringQueuedMessageId(message.id);
+    let accepted = false;
+    try {
+      await messageApi.steer(message.conversationId, {
+        expected_run_id: currentSteerRunId, message_id: message.id, content: message.content,
+        import_files: message.request.import_files, image_refs: message.request.image_refs,
+      });
+      updateQueuedMessages((messages) => messages.filter((entry) => entry.id !== message.id));
+      accepted = true;
+    } catch (error) {
+      toast.error(getApiErrorMessage(error, '引导未发送，消息仍保留在队列中'));
+    } finally {
+      steeringMessageIdsRef.current.delete(message.id);
+      setSteeringQueuedMessageId(null);
+    }
+    if (accepted) await sendNextQueuedMessage(message.conversationId);
+  }, [visibleQueuedMessages, currentSteerRunId, updateQueuedMessages, sendNextQueuedMessage]);
 
   const handleUpdateQueuedMessage = useCallback((id: string, content: string) => {
     updateQueuedMessages((messages) =>
@@ -2364,6 +2395,7 @@ export default function ChatPage() {
     toolPermissionMode?: ToolPermissionMode,
     promptId?: string | null,
     promptMode?: 'override' | 'append',
+    followUpMode: FollowUpMode = useUiPreferencesStore.getState().followUpMode,
     sendParentNodeId?: string | null,
   ) => {
     if (!val.trim()) return;
@@ -2446,6 +2478,24 @@ export default function ChatPage() {
     const request = sendNodeId ? buildRequest(sendNodeId) : null;
 
     if (conversationId && request && shouldQueueForMainThread({ currentBranchHasStreamingChat, slashCommand })) {
+      if (followUpMode === 'steer' && !slashCommand) {
+        if (!currentSteerRunId) throw new Error('当前任务不支持引导，请使用排队');
+        const key = JSON.stringify([conversationId, currentSteerRunId, val, request.import_files, request.image_refs]);
+        if (steerSubmissionRef.current?.key !== key) {
+          steerSubmissionRef.current = { key, messageId: createQueuedMessageId() };
+        }
+        await messageApi.steer(conversationId, {
+          expected_run_id: currentSteerRunId, message_id: steerSubmissionRef.current.messageId, content: val,
+          import_files: request.import_files, image_refs: request.image_refs,
+        });
+        if (steerSubmissionRef.current?.key === key) steerSubmissionRef.current = null;
+        if (currentConversationIdRef.current === conversationId) {
+          clearAttachments();
+          resetEditState();
+        }
+        if (getComposerDraft(composerDraftKey)?.text === val) removeComposerDraft(composerDraftKey);
+        return;
+      }
       const queuedConversationId = conversationId;
       const queuedRequest = request;
       clearAttachments();
@@ -2521,6 +2571,7 @@ export default function ChatPage() {
       undefined,
       undefined,
       toolPermissionMode,
+      undefined,
       undefined,
       undefined,
       parentNodeId,
@@ -3258,6 +3309,7 @@ export default function ChatPage() {
                     onSend={handleSend}
                     onStop={currentBranchStoppableRunIds.length > 0 ? handleStopStreaming : undefined}
                     isStreaming={currentBranchHasStreamingChat}
+                    canSteer={Boolean(currentSteerRunId)}
                     disabled={currentBranchHasStreamingChat}
                     conversationId={null}
                     onValueChange={handleComposerValueChange}
@@ -3275,6 +3327,8 @@ export default function ChatPage() {
                     queuedMessages={visibleQueuedMessages}
                     onUpdateQueuedMessage={handleUpdateQueuedMessage}
                     onDeleteQueuedMessage={handleDeleteQueuedMessage}
+                    onSteerQueuedMessage={handleSteerQueuedMessage}
+                    steeringQueuedMessageId={steeringQueuedMessageId}
                     toolPermissionDraft={toolPermissionDraft}
                     getToolPermissionDraft={getToolPermissionDraft}
                     onToolPermissionDraftChange={updateToolPermissionDraft}
@@ -3361,6 +3415,7 @@ export default function ChatPage() {
                   onSend={handleSend}
                   onStop={currentBranchStoppableRunIds.length > 0 ? handleStopStreaming : undefined}
                   isStreaming={currentBranchHasStreamingChat}
+                  canSteer={Boolean(currentSteerRunId)}
                   disabled={currentBranchHasStreamingChat}
                   conversationId={currentConversation?.id || null}
                   onValueChange={handleComposerValueChange}
@@ -3378,6 +3433,8 @@ export default function ChatPage() {
                   queuedMessages={visibleQueuedMessages}
                   onUpdateQueuedMessage={handleUpdateQueuedMessage}
                   onDeleteQueuedMessage={handleDeleteQueuedMessage}
+                  onSteerQueuedMessage={handleSteerQueuedMessage}
+                  steeringQueuedMessageId={steeringQueuedMessageId}
                   toolPermissionDraft={toolPermissionDraft}
                   getToolPermissionDraft={getToolPermissionDraft}
                   onToolPermissionDraftChange={updateToolPermissionDraft}

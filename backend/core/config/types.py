@@ -1,5 +1,5 @@
 # types.py - 更新类型定义
-from typing import List, Optional, Dict, Any, Union
+from typing import List, Optional, Dict, Any, Union, AsyncIterator, Awaitable, TypeVar
 from enum import Enum
 import asyncio
 from typing_extensions import TypedDict, Required, NotRequired
@@ -203,6 +203,9 @@ class StreamStatus(str, Enum):
     ERROR = "error"
     STOPPED = "stopped"
 
+_T = TypeVar("_T")
+
+
 class StreamController:
     """流控制器，用于终止和管理活跃流"""
     def __init__(self, node_id: str, conversation_id: str, run_id: Optional[str] = None):
@@ -212,6 +215,46 @@ class StreamController:
         self.retry_count = 0
         self._is_stopped = False
         self._lock = asyncio.Lock()
+        self.input_received = asyncio.Event()
+
+    async def wait_with_input(self, operation: Awaitable[_T]) -> tuple[bool, Optional[_T]]:
+        """新用户输入让回等待，不停止等待对象所代表的后台任务。"""
+        task = asyncio.ensure_future(operation)
+        incoming = asyncio.create_task(self.input_received.wait())
+        try:
+            done, _ = await asyncio.wait({task, incoming}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return False, task.result()
+            return True, None
+        finally:
+            for pending in (task, incoming):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, incoming, return_exceptions=True)
+
+    async def response_until_input(self, stream: AsyncIterator["StreamChunk"]) -> AsyncIterator["StreamChunk"]:
+        try:
+            while True:
+                if self.input_received.is_set():
+                    await stream.aclose()
+                    yield StreamChunk(event_type="input_received")
+                    return
+                try:
+                    interrupted, chunk = await self.wait_with_input(anext(stream))
+                except StopAsyncIteration:
+                    return
+                if interrupted:
+                    await stream.aclose()
+                    yield StreamChunk(event_type="input_received")
+                    return
+                yield chunk
+                # 原生状态和完整工具调用在响应结束后输出，须一起提交，不能截成残缺调用。
+                if chunk.get("output_item") or chunk.get("tool_calls"):
+                    async for completed in stream:
+                        yield completed
+                    return
+        finally:
+            await stream.aclose()
     
     async def stop(self):
         """标记为停止"""

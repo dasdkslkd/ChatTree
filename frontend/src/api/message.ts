@@ -74,6 +74,13 @@ async function* postPlanActionStream(
 }
 
 export const messageApi = {
+  steer: async (
+    conversationId: string,
+    data: Pick<SendMessageRequest, 'content' | 'import_files' | 'image_refs'> & { expected_run_id: string; message_id: string },
+  ): Promise<{ message_id: string; run_id: string; status: 'accepted' }> => {
+    const response = await apiClient.post(`/conversations/${encodeURIComponent(conversationId)}/messages/steer`, data);
+    return response.data;
+  },
   startRun: async (
     conversationId: string,
     data: SendMessageRequest,

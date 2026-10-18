@@ -62,16 +62,21 @@ def messages_by_node(
     for node_id, runs in records_by_node.items():
         messages: List[Message] = []
         for run_id, records in runs:
+            received = {record["message_id"] for record in records if record["record_type"] == "run_input_received"}
+            applied = {record["message_id"] for record in records if record["record_type"] == "message_committed"}
             prune_run = is_prune_summary_run(records)
             completed = bool(records and records[-1].get("record_type") == "run_finished"
                              and records[-1]["status"] == "completed")
             for record in records:
-                if record.get("record_type") != "message_committed":
+                pending_input = record.get("record_type") == "run_input_received"
+                if pending_input and record["message_id"] in applied:
+                    continue
+                if record.get("record_type") != "message_committed" and not pending_input:
                     continue
                 if prune_run and (not completed or record.get("subtype") != "prune_summary"):
                     continue
                 role = Role(str(record["role"]))
-                audience = str(record["audience"])
+                audience = "transcript" if pending_input else str(record["audience"])
                 message = Message({
                     "id": str(record["message_id"]),
                     "role": role,
@@ -86,6 +91,8 @@ def messages_by_node(
                     message["is_hidden_from_transcript"] = True
                 if audience == "transcript":
                     message["is_visible_in_transcript_only"] = True
+                if record["message_id"] in received:
+                    message["input_status"] = "accepted" if pending_input else "applied"
                 if record.get("subtype"):
                     message["subtype"] = str(record["subtype"])
                 if isinstance(record.get("data"), dict):
@@ -100,6 +107,8 @@ def messages_by_node(
                     if field_name in record:
                         message[field_name] = record[field_name]
                 if role == Role.ASSISTANT:
+                    if record.get("interrupted"):
+                        message["subtype"] = "assistant_round"
                     if record.get("reasoning") is not None:
                         message["reasoning"] = resolve_text(record["reasoning"], blobs)
                     if record.get("round_index") is not None:

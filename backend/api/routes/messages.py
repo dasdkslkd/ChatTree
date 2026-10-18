@@ -604,6 +604,58 @@ async def _produce_prune_summary(
         await run_manager.finish_run(run.run_id, RunStatus.FAILED, error)
 
 
+def _freeze_message_attachments(conversation_id: str, body: BaseModel, chat_manager: ChatManager) -> None:
+    for field in ("import_files", "image_refs"):
+        attachments = getattr(body, field) or []
+        frozen = []
+        for attachment in attachments:
+            filename = attachment["filename"]
+            if "blob" in attachment:
+                blob_id = attachment["blob"]["blob_id"]
+                try:
+                    _data, mime_type = chat_manager.storage.read_attachment(conversation_id, blob_id)
+                except (KeyError, ValueError) as exc:
+                    raise RunStartValidationError(f"附件不存在：{filename}") from exc
+                reference = {"filename": filename, "blob": chat_manager.storage.blobs.get_reference(blob_id)}
+            elif field == "import_files":
+                reference = chat_manager.storage.get_import_file_reference(conversation_id, filename)
+                if reference is None:
+                    raise RunStartValidationError(f"附件不存在：{filename}")
+                mime_type = reference["blob"]["mime_type"]
+            else:
+                raise RunStartValidationError(f"图片缺少对象引用：{filename}")
+            if (field == "image_refs") != mime_type.startswith("image/"):
+                raise RunStartValidationError(f"附件类型与引用字段不一致：{filename}")
+            frozen.append(reference)
+        setattr(body, field, frozen or None)
+
+
+class SteerMessageRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    expected_run_id: str
+    message_id: str
+    content: str
+    import_files: Optional[List[Dict[str, Any]]] = None
+    image_refs: Optional[List[Dict[str, Any]]] = None
+
+
+@router.post("/conversations/{conversation_id}/messages/steer")
+async def steer_message(
+    conversation_id: str,
+    body: SteerMessageRequest,
+    chat_manager: ChatManager = Depends(get_chat_manager),
+):
+    if not body.content.strip() or not body.message_id.strip():
+        raise HTTPException(status_code=400, detail="引导内容和消息编号不能为空")
+    if SlashCommandDispatcher().dispatch(body.content).kind != SlashDispatchKind.PASSTHROUGH:
+        raise HTTPException(status_code=400, detail="斜杠命令请排队执行")
+    try:
+        _freeze_message_attachments(conversation_id, body, chat_manager)
+        return await chat_manager.send_run_input(conversation_id=conversation_id, **body.model_dump())
+    except (ValueError, RunStartValidationError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post(
     "/conversations/{conversation_id}/messages/runs",
     response_model=RunStartResponse,
@@ -631,29 +683,7 @@ async def start_message_run(
                 conversation_id,
                 anchor_node_id=body.parent_node_id,
             )
-            for field in ("import_files", "image_refs"):
-                attachments = getattr(body, field) or []
-                frozen = []
-                for attachment in attachments:
-                    filename = attachment["filename"]
-                    if "blob" in attachment:
-                        blob_id = attachment["blob"]["blob_id"]
-                        try:
-                            _data, mime_type = chat_manager.storage.read_attachment(conversation_id, blob_id)
-                        except (KeyError, ValueError) as exc:
-                            raise RunStartValidationError(f"附件不存在：{filename}") from exc
-                        reference = {"filename": filename, "blob": chat_manager.storage.blobs.get_reference(blob_id)}
-                    elif field == "import_files":
-                        reference = chat_manager.storage.get_import_file_reference(conversation_id, filename)
-                        if reference is None:
-                            raise RunStartValidationError(f"附件不存在：{filename}")
-                        mime_type = reference["blob"]["mime_type"]
-                    else:
-                        raise RunStartValidationError(f"图片缺少对象引用：{filename}")
-                    if (field == "image_refs") != mime_type.startswith("image/"):
-                        raise RunStartValidationError(f"附件类型与引用字段不一致：{filename}")
-                    frozen.append(reference)
-                setattr(body, field, frozen or None)
+            _freeze_message_attachments(conversation_id, body, chat_manager)
             slash_result = SlashCommandDispatcher().dispatch(body.content)
             if slash_result.kind == SlashDispatchKind.ERROR:
                 raise RunStartValidationError(

@@ -21,6 +21,7 @@ interface TranscriptItemBase {
 }
 
 export interface UserMessageItem extends TranscriptItemBase {
+  input_status?: 'accepted' | 'applied' | 'unapplied';
   type: 'user_message';
   node_id: string;
   parent_node_id: string | null;

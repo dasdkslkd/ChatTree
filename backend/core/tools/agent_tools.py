@@ -294,11 +294,19 @@ class WaitAgentTool(AgentRuntimeTool):
         run_ids = kwargs.get("run_ids")
         if not isinstance(run_ids, list) or not run_ids:
             return _invalid_arguments("run_ids is required")
-        result = await self._agent_runtime.wait_agent(
+        waiting = self._agent_runtime.wait_agent(
             source=self._source(context),
             run_ids=[str(run_id) for run_id in run_ids],
             timeout_seconds=float(kwargs.get("timeout_seconds") or self._agent_runtime.default_wait_timeout_seconds),
         )
+        controller = context.get("stream_controller")
+        if controller is not None:
+            interrupted, result = await controller.wait_with_input(waiting)
+            if interrupted:
+                return _json_result({"runs": [], "interrupted": True,
+                                     "message": "收到新的用户输入，已结束等待；委派任务继续运行。"})
+        else:
+            result = await waiting
         return _json_result(result)
 
 

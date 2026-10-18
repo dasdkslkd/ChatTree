@@ -95,6 +95,11 @@ export function UserMessageItem({
   return (
     <div className="w-full flex flex-col group items-end" role="listitem">
       <div className="flex flex-col max-w-full min-w-0 items-end">
+        {item.input_status && (
+          <span className="mb-1 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+            {item.input_status === 'accepted' ? '引导已接收，等待应用' : item.input_status === 'applied' ? '已应用引导' : '引导未应用，任务已结束'}
+          </span>
+        )}
         {hasAttachments && (
           <div className="flex flex-wrap items-center justify-end gap-1.5 mb-1">
             {importFiles.map((ref) => (
@@ -171,7 +176,7 @@ export function UserMessageItem({
                 </Button>
               </TextTooltip>
             )}
-            {onEdit && (
+            {onEdit && !item.input_status && (
               <TextTooltip content="编辑">
                 <Button
                   variant="ghost"
@@ -184,7 +189,7 @@ export function UserMessageItem({
                 </Button>
               </TextTooltip>
             )}
-            {onDelete && (
+            {onDelete && !item.input_status && (
               <TextTooltip content="删除">
                 <Button
                   variant="ghost"

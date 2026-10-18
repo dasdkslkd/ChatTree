@@ -595,6 +595,7 @@ class TranscriptAssembler:
             for message in messages
             if message.get("role") == "user" and not message.get("hidden")
             and message.get("subtype") not in {"compact_summary", "prune_summary"}
+            and not (message.get("metadata") or {}).get("input_status")
         )
         run_by_id = {
             str(run.get("id") or run.get("run_id") or ""): run
@@ -615,6 +616,7 @@ class TranscriptAssembler:
             or (include_terminal_stream and raw_status == "complete")
         )
         stream_run_id = str((stream or {}).get("run_id") or "") or None
+        has_steering = any((message.get("metadata") or {}).get("input_status") for message in messages)
         latest_run = (node_own_runs or runs)[-1] if runs else {}
         latest_run_metadata = latest_run.get("metadata") if isinstance(latest_run.get("metadata"), dict) else {}
         provider_status = (stream if stream is not None else latest_run_metadata).get("provider_status")
@@ -695,6 +697,15 @@ class TranscriptAssembler:
         }
         messages_by_id = {message["id"]: message for message in messages}
         for message in messages:
+            metadata = message.get("metadata") or {}
+            live_message = use_live_stream and metadata.get("run_id") == stream_run_id
+            if metadata.get("input_status"):
+                if not live_message or metadata["input_status"] == "accepted":
+                    key = ((float("inf"), float("inf"), float(message["created_at"]), 0)
+                           if live_message else self._message_sort_key(message, run_time_by_id))
+                    timeline.append((key, "user_message", message))
+            if has_steering and self._is_visible_assistant_answer(message) and not live_message:
+                timeline.append((self._message_sort_key(message, run_time_by_id), "assistant_answer", message))
             if message.get("subtype") == "compact_summary":
                 metadata = message["metadata"]
                 if use_live_stream and str(metadata.get("run_id") or "") == stream_run_id:
@@ -739,9 +750,25 @@ class TranscriptAssembler:
                     timeline.append(((float("inf"), float(index), 1.0, 0), "tool_call", dict(entry["call"])))
                 elif entry.get("type") == "compact":
                     timeline.append(((float("inf"), float(index), 0.0, 0), "compact", dict(entry)))
+                elif entry.get("type") == "user_message":
+                    message = messages_by_id.get(entry["message_id"])
+                    if message and (message.get("metadata") or {}).get("input_status"):
+                        timeline.append(((float("inf"), float(index), 0.0, 0), "user_message", message))
+                elif entry.get("type") == "assistant_answer" and has_steering:
+                    message = messages_by_id[entry["message_id"]]
+                    timeline.append(((float("inf"), float(index), 0.0, 0), "assistant_answer", message))
         timeline.sort(key=lambda entry: entry[0])
         for _, kind, payload in timeline:
-            if kind == "process_message":
+            if kind == "user_message":
+                append_process_item()
+                item = self._user_item(conversation_id, node, payload)
+                if raw_status not in {"running", "stopping", "finalizing"} and item.get("input_status") == "accepted":
+                    item["input_status"] = "unapplied"
+                items.append(item)
+            elif kind == "assistant_answer":
+                append_process_item()
+                items.append(self._assistant_answer_item(conversation_id, payload, run_by_id))
+            elif kind == "process_message":
                 block_type = PROCESS_MESSAGE_BLOCKS[str(payload.get("subtype") or "")]
                 metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
                 append_process_block({
@@ -764,7 +791,7 @@ class TranscriptAssembler:
             items.append(self._task_notification_item(conversation_id, notification))
         live_assistant_message_id = str((stream or {}).get("assistant_message_id") or "")
         visible_answers = [message for message in messages if self._is_visible_assistant_answer(message)]
-        answer_items = [self._assistant_answer_item(conversation_id, message, run_by_id) for message in visible_answers]
+        answer_items = [] if has_steering else [self._assistant_answer_item(conversation_id, message, run_by_id) for message in visible_answers]
         has_canonical_answer = any(
             not live_assistant_message_id or str(message.get("id") or "") == live_assistant_message_id
             for message in visible_answers
@@ -774,7 +801,7 @@ class TranscriptAssembler:
             and raw_status in {"running", "finalizing", "complete", "stopped", "error"}
             and live_assistant_message_id
             and str(stream.get("answer") or "").strip()
-            and not has_canonical_answer
+            and (not has_canonical_answer or (has_steering and use_live_stream))
         ):
             answer_items.append({
                 "type": "assistant_answer",
@@ -786,6 +813,9 @@ class TranscriptAssembler:
                 "status": self._assistant_answer_status(raw_status),
                 "created_at": None,
             })
+            if has_steering and has_canonical_answer:
+                canonical_answer = next(message for message in visible_answers if message["id"] == live_assistant_message_id)
+                answer_items[-1] = self._assistant_answer_item(conversation_id, canonical_answer, run_by_id)
         if answer_items:
             # 同节点续写共用一个可见回答；保留末次生成的标识和段尾信息。
             item = {**answer_items[-1], "content": "".join(answer["content"] for answer in answer_items)}
@@ -1031,6 +1061,7 @@ class TranscriptAssembler:
             "tool_permission_mode": node["tool_permission_mode"],
             "task_context_mode": node["task_context_mode"] or "attached",
             "created_at": message.get("created_at"),
+            **({"input_status": metadata["input_status"]} if metadata.get("input_status") else {}),
         }
 
     def _prune_summary_item(self, conversation_id: str, message: dict[str, Any]) -> dict[str, Any]:
@@ -1488,7 +1519,7 @@ class TranscriptPatchSession:
             # 是否落日志与是否改变节点历史是两回事；运行状态由 reducer 更新。
             refresh_static=(
                 event.get("event_type") in {
-                    "message_committed", "tool_result_committed", "tool_approval",
+                    "message_committed", "run_input_received", "tool_result_committed", "tool_approval",
                     "run_anchor_bound", "run_target_bound", "permission_mode_changed", "run_finished",
                 }
                 or (event.get("event_type") == "provider_status" and event.get("phase") == "retrying")

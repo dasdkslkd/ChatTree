@@ -54,12 +54,12 @@ function execute(code, bindings) {
 }
 
 const declarations = findNodes(pageSource, ts.isVariableDeclaration);
-const pageSelection = ['currentBranchStreamingRunIds', 'currentBranchStoppableRunIds', 'currentBranchHasStreamingChat', 'handleStopStreaming']
+const pageSelection = ['currentBranchStreamingRunIds', 'currentBranchStoppableRunIds', 'currentBranchHasStreamingChat', 'currentSteerRunId', 'handleStopStreaming']
   .map((name) => `const ${declarations.find((node) => node.name.getText(pageSource) === name).getText(pageSource)};`).join('\n');
 const inputCalls = findNodes(pageSource, (node) => ts.isJsxSelfClosingElement(node) && node.tagName.getText(pageSource) === 'ChatInput');
 assert.equal(inputCalls.length, 2, '覆盖新对话和已有对话两处消息框');
 const inputProps = inputCalls.map((node) => node.attributes.properties
-  .filter((prop) => ['onStop', 'isStreaming', 'disabled'].includes(prop.name.getText(pageSource)))
+  .filter((prop) => ['onStop', 'isStreaming', 'disabled', 'canSteer'].includes(prop.name.getText(pageSource)))
   .map((prop) => `${prop.name.getText(pageSource)}: ${prop.initializer.expression.getText(pageSource)}`).join(','));
 const keyboardEffect = findNodes(pageSource, (node) => ts.isCallExpression(node)
   && node.expression.getText(pageSource) === 'useEffect'
@@ -114,9 +114,11 @@ function harness(runs, tip = 'leaf') {
       modalOpen = modal;
       keydown({ key: 'Escape', target: { tagName: 'DIV' }, ...event });
     },
-    render(value = '', index = 1) {
-      const element = execute(`${inputSource.text.slice(inputStart, inputEnd)}\nreturn <>${textarea.getText(inputSource)}{${buttonExpression[0].getText(inputSource)}}</>;`, {
+    render(value = '', index = 1, defaultFollowUpMode = 'queue') {
+      const modeDeclaration = inputDeclarations.find((node) => node.name.getText(inputSource) === 'followUpMode');
+      const element = execute(`const ${modeDeclaration.getText(inputSource)};\n${inputSource.text.slice(inputStart, inputEnd)}\nreturn <>${textarea.getText(inputSource)}{${buttonExpression[0].getText(inputSource)}}</>;`, {
         ...controls[index], value, isSending: false, variant: 'dock', textareaRef: { current: null },
+        defaultFollowUpMode, followUpOverride: null, slashRegistry: { match: (text) => text.startsWith('/') ? {} : null },
         cn: (...classes) => classes.filter(Boolean).join(' '), Square, ArrowUp, Loader2,
         handleSend: () => sent.push(value),
       });
@@ -165,6 +167,57 @@ test('普通流式、审批等待和摘要并行时，继续复用停止及发�
     app.render().button.props.onClick();
     await new Promise(setImmediate);
     assert.deepEqual(app.stopped, ['chat', 'summary', 'owned']);
+  }
+});
+
+test('默认引导只作用于主运行，斜杠命令仍显示排队', () => {
+  for (const index of [0, 1]) {
+    const app = harness([chatRun]);
+    assert.equal(app.render('补充要求', index, 'steer').button.props['aria-label'], '引导当前任务');
+    assert.equal(app.render('/compact', index, 'steer').button.props['aria-label'], '加入发送队列');
+    assert.equal(harness([summaryRun]).render('补充要求', index, 'steer').button.props['aria-label'], '发送消息');
+  }
+});
+
+test('队头引导确认后才出队，连续点击和结束竞态不会重复发送，失败保留队列', async () => {
+  const handlers = ['sendNextQueuedMessage', 'handleSteerQueuedMessage'].map((name) =>
+    `const ${declarations.find((node) => node.name.getText(pageSource) === name).getText(pageSource)};`).join('\n');
+  for (const rejected of [false, true]) {
+    const ref = { current: [
+      { id: 'head', conversationId: 'conv', content: '补充方向', request: { import_files: [{ filename: '资料' }] }, blockingRunIds: ['chat'] },
+      { id: 'next', conversationId: 'conv', content: '后续任务', request: {}, blockingRunIds: ['chat'] },
+      { id: 'other', conversationId: 'other', content: '其他对话', request: {}, blockingRunIds: ['other-run'] },
+    ] };
+    let complete, fail;
+    const pending = new Promise((resolve, reject) => { complete = resolve; fail = reject; });
+    const requests = [], started = [], errors = [];
+    let inactive = false;
+    const controls = execute(`${handlers}\nreturn { steer: handleSteerQueuedMessage, drain: sendNextQueuedMessage };`, {
+      useCallback: (callback) => callback,
+      queuedMessagesRef: ref, visibleQueuedMessages: [{ id: 'head', canSteer: true }], currentSteerRunId: 'chat',
+      steeringMessageIdsRef: { current: new Set() }, setSteeringQueuedMessageId() {}, autoScrollRef: { current: false },
+      updateQueuedMessages(update) { ref.current = update(ref.current); },
+      streamManager: { areRunsInactive: () => inactive },
+      startStreaming: async (...args) => { started.push(args); },
+      messageApi: { steer: async (...args) => { requests.push(args); await pending; } },
+      toast: { error: (message) => errors.push(message) }, getApiErrorMessage: (_error, message) => message,
+    });
+    const sending = controls.steer();
+    await controls.steer();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(ref.current.map((entry) => entry.id), ['head', 'next', 'other']);
+    assert.equal(requests[0][1].message_id, 'head');
+    assert.deepEqual(requests[0][1].import_files, [{ filename: '资料' }]);
+    inactive = true;
+    assert.equal(await controls.drain('conv'), false);
+    assert.equal(started.length, 0);
+    if (rejected) fail(new Error('目标运行已结束'));
+    else complete();
+    await sending;
+    assert.deepEqual(ref.current.map((entry) => entry.id), rejected ? ['head', 'next', 'other'] : ['other']);
+    assert.equal(started.length, rejected ? 0 : 1);
+    assert.equal(errors.length, Number(rejected));
+    if (!rejected) assert.equal(started[0][1].content, '后续任务');
   }
 });
 

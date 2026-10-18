@@ -4,6 +4,7 @@ import { persist } from 'zustand/middleware';
 export const UI_PREFERENCES_STORAGE_KEY = 'chattree.ui';
 
 const COMPACT_CLASS = 'compact-ui';
+export type FollowUpMode = 'queue' | 'steer';
 
 function applyCompactMode(enabled: boolean): void {
   if (typeof document === 'undefined') return;
@@ -13,6 +14,8 @@ function applyCompactMode(enabled: boolean): void {
 interface UiPreferencesState {
   compactMode: boolean;
   streamCursor: boolean;
+  followUpMode: FollowUpMode;
+  setFollowUpMode: (value: FollowUpMode) => void;
   setCompactMode: (value: boolean) => void;
   setStreamCursor: (value: boolean) => void;
 }
@@ -22,6 +25,8 @@ export const useUiPreferencesStore = create<UiPreferencesState>()(
     (set) => ({
       compactMode: false,
       streamCursor: true,
+      followUpMode: 'queue',
+      setFollowUpMode: (followUpMode) => set({ followUpMode }),
       setCompactMode: (compactMode) => {
         applyCompactMode(compactMode);
         set({ compactMode });

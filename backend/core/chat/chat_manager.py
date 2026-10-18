@@ -1438,6 +1438,7 @@ class ChatManager:
             "file_observations": {},
             "model_route": model_route,
             "chat_manager": self,
+            "stream_controller": controller,
         }
         chat_repository = getattr(self, "chat_repository", None)
         if chat_repository is not None:
@@ -1476,7 +1477,7 @@ class ChatManager:
             seen_run_inputs = {
                 str(record["message_id"])
                 for record in self.run_manager.read_records(run_id)
-                if record["record_type"] == "message_committed" and record.get("subtype") == "delegation"
+                if record["record_type"] == "message_committed"
             } if run_id and self.run_manager else set()
             plan_guard_nudge_count = 0
             max_plan_guard_nudges = 3
@@ -1631,7 +1632,7 @@ class ChatManager:
                     tool_round=tool_round,
                     tool_count=len(tools or []),
                 ):
-                    async for chunk in provider.generate_response_stream(
+                    async for chunk in controller.response_until_input(provider.generate_response_stream(
                         model=target_model,
                         messages=messages,
                         stream_controller=controller,
@@ -1639,7 +1640,10 @@ class ChatManager:
                         tool_choice="auto" if tools else None,
                         reasoning_effort=eff_effort,
                         thinking_enabled=eff_thinking,
-                    ): # type: ignore
+                    )): # type: ignore
+                        if chunk.get("event_type") == "input_received":
+                            round_status = "steered"
+                            break
                         if chunk.get("event_type") == "provider_status":
                             yield chunk
                             continue
@@ -1933,6 +1937,35 @@ class ChatManager:
                 })
                 context_usage = round_usage_info
                 context_estimate = sum(input_breakdown.values()) + self._rough_token_count_for_messages([messages[-1]])
+
+                if round_status == "steered":
+                    # 只保留完整收到的模型输出；引导不取消任务，也不执行残缺工具调用。
+                    messages[-1].pop("tool_calls", None)
+                    for content_chunk in guarded_content_chunks:
+                        yield content_chunk
+                    if round_content.strip() or round_reasoning.strip() or round_output_items:
+                        interrupted_chunk = self._assistant_record_stream_chunk(
+                            message_id=assistant_message_id,
+                            round_index=committed_round_index,
+                            content=round_content, reasoning=round_reasoning,
+                            tool_calls=[], tool_refs={}, model_state_items=round_output_items,
+                            usage=round_usage_info, model_route_id=model_route["route_id"],
+                            audience="both" if round_content.strip() or round_output_items else "transcript", node_id=new_node["id"],
+                            conversation_id=conversation_id, run_id=run_id,
+                        )
+                        interrupted_chunk["payload"]["interrupted"] = True
+                        yield interrupted_chunk
+                        if not round_content.strip() and not round_output_items:
+                            messages.pop()
+                    else:
+                        messages.pop()
+                        yield StreamChunk(
+                            status=StreamStatus.CONTENT, event_type="usage_committed",
+                            payload={"usage": round_usage_info, "created_at": time()},
+                            node_id=new_node["id"], conversation_id=conversation_id, run_id=run_id,
+                        )
+                    assistant_message_id = str(uuid.uuid4())
+                    continue
 
                 if round_status != "completed":
                     if round_status == "error":
@@ -2417,15 +2450,43 @@ class ChatManager:
             yield terminal_chunk
 
     async def send_run_input(
-        self, *, conversation_id: str, source_conversation_id: str,
-        source_run_id: str, content: str, expected_run_id: str,
+        self, *, conversation_id: str, content: str, expected_run_id: str,
+        source_conversation_id: Optional[str] = None, source_run_id: Optional[str] = None,
+        message_id: Optional[str] = None, import_files: Optional[List[Dict[str, Any]]] = None,
+        image_refs: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """接收和收尾共用对话锁，确认接收后必须进入本次运行。"""
+        """接收和收尾共用对话锁；用户输入分别记录接收与应用，侧边转达保留工具身份。"""
         async with self._lock_for(conversation_id):
             conversation = self.get_conversation(conversation_id)
             if conversation is None:
                 raise ValueError("主对话已删除")
-            controller = self._active_controllers.get(conversation.current_node_id)
+            is_user = source_conversation_id is None
+            run = self.run_manager.get_run(expected_run_id)
+            if not run or run["conversation_id"] != conversation_id or run["kind"] != "chat":
+                raise ValueError("目标不是本对话的主运行")
+            payload = {
+                "message_id": message_id or str(uuid.uuid4()),
+                "role": "user" if is_user else "tool",
+                "content": self.run_manager.stored_text(content),
+                "audience": "both", "created_at": time(),
+            }
+            if is_user:
+                if import_files:
+                    payload["import_files"] = import_files
+                if image_refs:
+                    payload["image_refs"] = image_refs
+                existing = next((record for record in self.run_manager.read_records(expected_run_id)
+                                 if record["record_type"] == "run_input_received"
+                                 and record["message_id"] == payload["message_id"]), None)
+                if existing is not None:
+                    if any(existing.get(key) != payload.get(key) for key in ("content", "import_files", "image_refs")):
+                        raise ValueError("消息编号已用于不同的引导内容")
+                    return {"message_id": payload["message_id"], "run_id": expected_run_id, "status": "accepted"}
+            else:
+                payload.update(name="notify_main_conversation", subtype="delegation", data={
+                    "source_conversation_id": source_conversation_id, "source_run_id": source_run_id,
+                })
+            controller = self._active_controllers.get(run["target_node_id"] if is_user else conversation.current_node_id)
             if controller is None or await controller.is_stopped():
                 raise ValueError("主对话当前分支没有正在接收引导的运行")
             run_id = controller.run_id
@@ -2433,20 +2494,14 @@ class ChatManager:
                 raise ValueError("主对话活动运行已变化，未发送引导；请重新读取主对话")
             if await self.run_manager.is_stop_requested(run_id):
                 raise ValueError("主对话正在停止，未发送引导")
-            message_id = str(uuid.uuid4())
-            events = await self.run_manager.append_event(run_id, canonical_run_event("message_committed", {
-                "message_id": message_id,
-                "role": "tool",
-                "content": self.run_manager.stored_text(content),
-                "name": "notify_main_conversation",
-                "audience": "both",
-                "created_at": time(),
-                "subtype": "delegation",
-                "data": {"source_conversation_id": source_conversation_id, "source_run_id": source_run_id},
-            }))
+            events = await self.run_manager.append_event(run_id, canonical_run_event(
+                "run_input_received" if is_user else "message_committed", payload,
+            ))
             if not events:
                 raise ValueError("主对话已经结束，未发送引导")
-            return {"message_id": message_id, "run_id": run_id, "status": "accepted"}
+            if is_user:
+                controller.input_received.set()
+            return {"message_id": payload["message_id"], "run_id": run_id, "status": "accepted"}
 
     async def _consume_run_inputs(
         self, conversation_id: str, node_id: str, run_id: Optional[str],
@@ -2458,19 +2513,34 @@ class ChatManager:
             records = self.run_manager.read_records(run_id)
             pending = [
                 record for record in records
-                if record["record_type"] == "message_committed"
-                and record.get("subtype") == "delegation" and record["message_id"] not in seen
+                if (record["record_type"] == "run_input_received"
+                    or (record["record_type"] == "message_committed" and record.get("subtype") == "delegation"))
+                and record["message_id"] not in seen
             ]
             for record in pending:
+                if record["record_type"] == "run_input_received":
+                    payload = {key: value for key, value in record.items() if key not in {"record_type", "record_index"}}
+                    await self.run_manager.append_event(run_id, canonical_run_event("message_committed", payload))
+                    messages.extend(self._prepare_multimodal_messages([
+                        Message({**payload, "content": self.run_manager.resolved_text(record["content"]),
+                                 "metadata": {"input_source": "user_input"}})
+                    ]))
+                    if record.get("import_files"):
+                        messages.append(self._format_import_file_context_message(conversation_id, record["import_files"]))
+                    seen.add(str(record["message_id"]))
+                    continue
                 messages.append(Message({
                     "role": Role.TOOL, "name": record["name"], "subtype": "delegation",
                     "content": self.run_manager.resolved_text(record["content"]),
                     **record["data"],
                 }))
                 seen.add(str(record["message_id"]))
+            controller = self._active_controllers.get(node_id)
+            if controller is not None:
+                controller.input_received.clear()
             if finish and not pending:
                 self._active_controllers.pop(node_id, None)
-            last_message_id = next(
+            last_message_id = pending[-1]["message_id"] if pending else next(
                 record["message_id"] for record in reversed(records)
                 if record["record_type"] == "message_committed"
             )

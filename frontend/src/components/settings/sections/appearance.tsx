@@ -1,6 +1,7 @@
 import { Monitor, Moon, Palette, Sun } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Switch } from '@/components/ui/switch';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useThemeStore, type ThemePreference } from '@/store/themeStore';
 import { useUiPreferencesStore } from '@/store/uiPreferencesStore';
 
@@ -22,6 +23,8 @@ export function AppearanceSection() {
   const setCompactMode = useUiPreferencesStore((state) => state.setCompactMode);
   const streamCursor = useUiPreferencesStore((state) => state.streamCursor);
   const setStreamCursor = useUiPreferencesStore((state) => state.setStreamCursor);
+  const followUpMode = useUiPreferencesStore((state) => state.followUpMode);
+  const setFollowUpMode = useUiPreferencesStore((state) => state.setFollowUpMode);
 
   return (
     <div className="flex flex-col h-full" style={{ fontFamily: 'var(--font-sans)' }}>
@@ -95,6 +98,24 @@ export function AppearanceSection() {
                 <span className="appearance-row-desc">输出时显示闪烁光标，完成后渐隐</span>
               </span>
               <Switch checked={streamCursor} onCheckedChange={setStreamCursor} aria-label="流式光标" />
+            </div>
+            <div className="appearance-row">
+              <span className="appearance-row-label">
+                运行中默认发送方式
+                <span className="appearance-row-desc">引导调整当前任务；排队在当前任务结束后发送</span>
+              </span>
+              <Select
+                value={followUpMode}
+                onValueChange={(value) => setFollowUpMode(value as 'queue' | 'steer')}
+              >
+                <SelectTrigger size="sm" aria-label="运行中默认发送方式">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="queue">排队</SelectItem>
+                  <SelectItem value="steer">引导</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
           </div>
         </div>

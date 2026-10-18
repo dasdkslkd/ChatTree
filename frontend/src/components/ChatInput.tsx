@@ -25,6 +25,7 @@ import { toast } from '@/utils/toast'
 import { useModelStore } from '../store/modelStore'
 import { usePromptStore } from '../store/promptStore'
 import { useNavigationStore } from '../store/navigationStore'
+import { useUiPreferencesStore, type FollowUpMode } from '../store/uiPreferencesStore'
 import { useConversationStore } from '../store/conversationStore'
 import { slashRegistry } from '../services/slashRegistry'
 import type { ToolPermissionMode } from '../types/message'
@@ -62,9 +63,11 @@ interface Props {
     toolPermissionMode?: ToolPermissionMode,
     promptId?: string | null,
     promptMode?: SystemPromptMode,
+    followUpMode?: FollowUpMode,
   ) => Promise<void>;
   onStop?: () => void;
   isStreaming?: boolean;
+  canSteer?: boolean;
   disabled: boolean;
   conversationId: string | null;
   editValue?: string | null;
@@ -75,7 +78,9 @@ interface Props {
   onFilesPicked?: (files: File[]) => void;
   onRemoveFile?: (filename: string) => void;
   onPreviewImage?: (filename: string) => void;
-  queuedMessages?: Array<{ id: string; content: string }>;
+  queuedMessages?: Array<{ id: string; content: string; canSteer: boolean }>;
+  onSteerQueuedMessage?: () => Promise<void>;
+  steeringQueuedMessageId?: string | null;
   onUpdateQueuedMessage?: (id: string, content: string) => void;
   onDeleteQueuedMessage?: (id: string) => void;
   settingsSlot?: ReactNode;
@@ -92,6 +97,7 @@ export function ChatInput({
   onSend,
   onStop,
   isStreaming,
+  canSteer = false,
   disabled,
   conversationId,
   editValue,
@@ -105,6 +111,8 @@ export function ChatInput({
   queuedMessages = [],
   onUpdateQueuedMessage,
   onDeleteQueuedMessage,
+  onSteerQueuedMessage,
+  steeringQueuedMessageId,
   settingsSlot,
   toolPermissionDraft,
   getToolPermissionDraft,
@@ -114,6 +122,10 @@ export function ChatInput({
   conversation,
   onConversationChange,
 }: Props) {
+  const defaultFollowUpMode = useUiPreferencesStore((state) => state.followUpMode);
+  const [followUpOverride, setFollowUpOverride] = useState<FollowUpMode | null>(null);
+  const followUpMode = canSteer ? followUpOverride ?? defaultFollowUpMode : 'queue';
+  useEffect(() => { setFollowUpOverride(null); }, [conversationId]);
   const { openSettings } = useNavigationStore();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -244,9 +256,11 @@ export function ChatInput({
         pendingToolPermissionMode,
         selectedPromptId,
         selectedPromptId ? selectedPromptMode : undefined,
+        followUpMode,
       );
+      setFollowUpOverride(null);
       setValue('');
-      if (getToolPermissionDraft) {
+      if (getToolPermissionDraft && !(isStreaming && followUpMode === 'steer' && !slashRegistry.match(message))) {
         onToolPermissionDraftChange!(markToolPermissionModeSent(getToolPermissionDraft(), pendingToolPermissionMode));
       }
     } catch (error) {
@@ -592,12 +606,25 @@ export function ChatInput({
                       style={{ color: 'var(--fg-85)', fontFamily: 'var(--font-sans)' }}
                       value={message.content}
                       onChange={(e) => onUpdateQueuedMessage?.(message.id, e.target.value)}
+                      disabled={steeringQueuedMessageId === message.id}
                       autoFocus
                     />
                   ) : (
                     <span className="min-w-0 flex-1 whitespace-pre-wrap break-words leading-5">
                       {message.content}
                     </span>
+                  )}
+                  {index === 0 && message.canSteer && onSteerQueuedMessage && (
+                    <button
+                      type="button"
+                      className="shrink-0 rounded-md px-2 py-1 cursor-pointer disabled:opacity-50"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--icon-accent)' }}
+                      disabled={Boolean(steeringQueuedMessageId) || !message.content.trim()}
+                      onClick={() => { void onSteerQueuedMessage(); }}
+                      aria-label="将队头消息用于引导当前任务"
+                    >
+                      {steeringQueuedMessageId === message.id ? '发送中' : '引导'}
+                    </button>
                   )}
                   <TextTooltip content={isEditing ? '完成编辑' : '编辑'}>
                     <button
@@ -606,6 +633,7 @@ export function ChatInput({
                       style={{ color: 'var(--fg-tertiary)' }}
                       onClick={() => setEditingQueuedMessageId(isEditing ? null : message.id)}
                       aria-label={`${isEditing ? '完成编辑' : '编辑'}排队消息 ${index + 1}`}
+                      disabled={steeringQueuedMessageId === message.id}
                     >
                       {isEditing ? <Check className="h-3.5 w-3.5" /> : <Pencil className="h-3.5 w-3.5" />}
                     </button>
@@ -620,6 +648,7 @@ export function ChatInput({
                         onDeleteQueuedMessage?.(message.id);
                       }}
                       aria-label={`删除排队消息 ${index + 1}`}
+                      disabled={steeringQueuedMessageId === message.id}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -876,6 +905,22 @@ export function ChatInput({
               <ChevronDown className="h-3 w-3 shrink-0" style={{ color: 'var(--fg-tertiary)' }} />
             </button>
             {/* 发送/终止按钮 */}
+            {variant !== 'compact' && isStreaming && canSteer && !slashRegistry.match(value) && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button type="button" className="flex items-center gap-1 rounded-md px-2 py-1 text-xs cursor-pointer"
+                    style={{ color: 'var(--fg-secondary)' }} aria-label="本次发送方式">
+                    {followUpMode === 'steer' ? '引导' : '排队'}<ChevronDown className="h-3 w-3" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuRadioGroup value={followUpMode} onValueChange={(mode) => setFollowUpOverride(mode as FollowUpMode)}>
+                    <DropdownMenuRadioItem value="steer">引导当前任务</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="queue">排队下一轮</DropdownMenuRadioItem>
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
             {onStop && (variant === 'compact' || !value.trim()) ? (
               <button
                 type="button"
@@ -896,7 +941,7 @@ export function ChatInput({
                 className="composer-send h-9 w-9 shrink-0 rounded-full flex items-center justify-center cursor-pointer"
                 onClick={handleSend}
                 disabled={sendDisabled}
-                aria-label={variant === 'compact' ? '发送侧边问题' : isStreaming ? '加入发送队列' : '发送消息'}
+                aria-label={variant === 'compact' ? '发送侧边问题' : isStreaming ? followUpMode === 'steer' && !slashRegistry.match(value) ? '引导当前任务' : '加入发送队列' : '发送消息'}
               >
                 {isSending ? (
                   <Loader2 className="h-4 w-4 animate-spin" />

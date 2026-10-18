@@ -1141,10 +1141,11 @@ class RunManager:
             "tool_execution_started",
             "tool_result_committed",
             "tool_approval",
+            "run_input_received",
         }:
             return True
         return record_type == "message_committed" and (
-            bool(payload.get("tool_calls")) or payload.get("subtype") == "delegation"
+            bool(payload.get("tool_calls")) or payload.get("subtype") == "delegation" or payload.get("role") == "user"
         )
 
 
