@@ -18,7 +18,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { ArrowRight, Bot, Share2, StickyNote, X, Settings, Square, Plus, FileText, Pencil, Trash2, Check, Loader2 } from 'lucide-react'
+import { ArrowUp, ChevronDown, Share2, X, Settings, Square, Plus, FileText, Pencil, Trash2, Check, Loader2 } from 'lucide-react'
 import { getApiErrorMessage } from '../api/errors';
 import { useState, useEffect, useLayoutEffect, useMemo, useRef, useDeferredValue, type ReactNode } from 'react'
 import { toast } from '@/utils/toast'
@@ -28,6 +28,7 @@ import { useNavigationStore } from '../store/navigationStore'
 import { useConversationStore } from '../store/conversationStore'
 import { slashRegistry } from '../services/slashRegistry'
 import type { ToolPermissionMode } from '../types/message'
+import type { Conversation } from '../types/conversation'
 import type { SlashCommandInfo } from '../types/slash'
 import {
   TOOL_PERMISSION_MODE_OPTIONS,
@@ -78,11 +79,13 @@ interface Props {
   onUpdateQueuedMessage?: (id: string, content: string) => void;
   onDeleteQueuedMessage?: (id: string) => void;
   settingsSlot?: ReactNode;
-  toolPermissionDraft: ToolPermissionDraft;
-  getToolPermissionDraft: () => ToolPermissionDraft;
-  onToolPermissionDraftChange: (draft: ToolPermissionDraft) => void;
+  toolPermissionDraft?: ToolPermissionDraft;
+  getToolPermissionDraft?: () => ToolPermissionDraft;
+  onToolPermissionDraftChange?: (draft: ToolPermissionDraft) => void;
   onValueChange?: (value: string) => void;
-  variant?: 'dock' | 'composer';
+  variant?: 'dock' | 'composer' | 'compact';
+  conversation?: Conversation;
+  onConversationChange?: (conversation: Conversation) => void;
 }
 
 export function ChatInput({
@@ -108,6 +111,8 @@ export function ChatInput({
   onToolPermissionDraftChange,
   onValueChange,
   variant = 'dock',
+  conversation,
+  onConversationChange,
 }: Props) {
   const { openSettings } = useNavigationStore();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -120,6 +125,10 @@ export function ChatInput({
   });
   const [modelDialogOpen, setModelDialogOpen] = useState(false);
   const [modelSaving, setModelSaving] = useState(false);
+  const [pendingProvider, setPendingProvider] = useState('');
+  const [pendingModel, setPendingModel] = useState('');
+  const [pendingReasoningEffort, setPendingReasoningEffort] = useState<string | null>(null);
+  const [pendingThinkingEnabled, setPendingThinkingEnabled] = useState<boolean | null>(null);
   const [promptDialogOpen, setPromptDialogOpen] = useState(false);
   const [selectedPromptId, setSelectedPromptId] = useState<string | null>(null);
   const [selectedPromptTitle, setSelectedPromptTitle] = useState<string | null>(null);
@@ -137,26 +146,21 @@ export function ChatInput({
 
   const {
     models,
-    currentProvider,
-    currentModel,
-    currentReasoningEffort,
-    currentThinkingEnabled,
-    pendingProvider,
-    pendingModel,
-    pendingReasoningEffort,
-    pendingThinkingEnabled,
+    currentProvider: mainProvider,
+    currentModel: mainModel,
+    currentReasoningEffort: mainReasoningEffort,
+    currentThinkingEnabled: mainThinkingEnabled,
     config,
     loadModels,
     loadConfig,
     loadMetadata,
     getMetadata,
-    setPendingProvider,
-    setPendingModel,
-    setPendingReasoningEffort,
-    setPendingThinkingEnabled,
     confirmModelSelection,
-    cancelModelSelection,
   } = useModelStore();
+  const currentProvider = conversation ? conversation.provider_id || mainProvider : mainProvider;
+  const currentModel = conversation ? conversation.model_id || mainModel : mainModel;
+  const currentReasoningEffort = conversation ? conversation.reasoning_effort ?? null : mainReasoningEffort;
+  const currentThinkingEnabled = conversation ? conversation.thinking_enabled ?? null : mainThinkingEnabled;
 
   const { prompts, loadPrompts, loadPrompt } = usePromptStore();
   const currentConversation = useConversationStore((s) => s.currentConversation);
@@ -166,10 +170,11 @@ export function ChatInput({
 
   // 初始加载（loadConfig 已由 ServerSessionApp 完成）
   useEffect(() => {
-    loadPrompts();
-  }, [loadPrompts]);
+    if (variant !== 'compact') void loadPrompts();
+  }, [loadPrompts, variant]);
 
   useEffect(() => {
+    if (variant === 'compact') return;
     let cancelled = false;
     slashRegistry.refresh()
       .then((commands) => {
@@ -181,7 +186,7 @@ export function ChatInput({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [variant]);
 
   // 窗口焦点同步配置
   useEffect(() => {
@@ -218,16 +223,17 @@ export function ChatInput({
   const referNodeCompletionState = useMemo(() => getReferNodeCompletionState(deferredValue), [deferredValue]);
 
   useEffect(() => {
-    if (!conversationId || !referNodeCompletionState.active) return;
+    if (variant === 'compact' || !conversationId || !referNodeCompletionState.active) return;
     loadTree(conversationId).catch((err) => {
       console.error('加载节点建议失败:', err);
     });
-  }, [conversationId, currentConversation?.current_node_id, referNodeCompletionState.active, loadTree]);
+  }, [variant, conversationId, currentConversation?.current_node_id, referNodeCompletionState.active, loadTree]);
 
   const handleSend = async () => {
     if (isSending || !value.trim() || (disabled && !isStreaming)) return;
-    const draftAtSend = getToolPermissionDraft();
-    const pendingToolPermissionMode = getPendingToolPermissionMode(draftAtSend);
+    if (variant === 'compact' && isStreaming) return;
+    const draftAtSend = getToolPermissionDraft?.();
+    const pendingToolPermissionMode = draftAtSend ? getPendingToolPermissionMode(draftAtSend) : undefined;
     const message = value;
     setIsSending(true);
     try {
@@ -240,7 +246,9 @@ export function ChatInput({
         selectedPromptId ? selectedPromptMode : undefined,
       );
       setValue('');
-      onToolPermissionDraftChange(markToolPermissionModeSent(getToolPermissionDraft(), pendingToolPermissionMode));
+      if (getToolPermissionDraft) {
+        onToolPermissionDraftChange!(markToolPermissionModeSent(getToolPermissionDraft(), pendingToolPermissionMode));
+      }
     } catch (error) {
       toast.error(getApiErrorMessage(error, '发送失败'));
     } finally {
@@ -289,6 +297,8 @@ export function ChatInput({
       .find((model) => !hidden.has(model)) || '';
     setPendingProvider(provider);
     setPendingModel(firstModel);
+    setPendingReasoningEffort(null);
+    setPendingThinkingEnabled(null);
     loadMetadata(provider);
   };
 
@@ -303,19 +313,28 @@ export function ChatInput({
     if (!pendingProvider || !pendingModel || !dialogModels.includes(pendingModel)) return;
     setModelSaving(true);
     try {
-      if (currentConversation) {
+      const targetConversation = conversation ?? currentConversation;
+      if (targetConversation) {
         await updateConversationModel(
-          currentConversation.id,
+          targetConversation.id,
           pendingModel,
           pendingProvider,
           pendingReasoningEffort,
           pendingThinkingEnabled,
         );
       }
-      const result = confirmModelSelection();
-      if (result) {
-        setModelDialogOpen(false);
+      if (conversation) {
+        onConversationChange!({
+          ...conversation,
+          model_id: pendingModel,
+          provider_id: pendingProvider,
+          reasoning_effort: pendingReasoningEffort,
+          thinking_enabled: pendingThinkingEnabled,
+        });
+      } else {
+        confirmModelSelection(pendingProvider, pendingModel, pendingReasoningEffort, pendingThinkingEnabled);
       }
+      setModelDialogOpen(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存模型设置失败');
     } finally {
@@ -325,7 +344,6 @@ export function ChatInput({
 
   // 取消模型选择
   const handleCancelModel = () => {
-    cancelModelSelection();
     setModelDialogOpen(false);
   };
 
@@ -371,12 +389,12 @@ export function ChatInput({
     ...slashCandidates.map((command) => ({ kind: 'slash' as const, key: `slash:${command.name}`, command })),
     ...referNodeCandidates.map((node) => ({ kind: 'node' as const, key: `node:${node.id}`, node })),
   ];
-  const suggestionOpen = suggestionItems.length > 0 && slashDismissedForValue !== value;
+  const suggestionOpen = variant !== 'compact' && suggestionItems.length > 0 && slashDismissedForValue !== value;
   const highlightedSuggestion = suggestionOpen
     ? suggestionItems[Math.min(slashHighlightIndex, suggestionItems.length - 1)]
     : null;
   const currentPermissionLabel = TOOL_PERMISSION_MODE_OPTIONS
-    .find((option) => option.value === toolPermissionDraft.mode)?.label ?? toolPermissionDraft.mode;
+    .find((option) => option.value === toolPermissionDraft?.mode)?.label ?? toolPermissionDraft?.mode;
 
   // 所选模型的元数据 → 决定是否渲染推理强度/思考开关控件
   const activeMeta = getMetadata(activeDialogProvider, activeDialogModel);
@@ -547,16 +565,9 @@ export function ChatInput({
       )}
       <div
         className={cn(
-          'chat-input-shell flex flex-col overflow-hidden transition-all',
-          variant === 'composer' && 'new-chat-composer-shell',
+          'chat-input-shell flex flex-col overflow-hidden',
+          variant === 'compact' && 'chat-input-compact',
         )}
-        style={{
-          border: '0.5px solid var(--border)',
-          background: 'color-mix(in srgb, var(--bg-input) 90%, transparent)',
-          boxShadow: 'var(--shadow-xl), var(--highlight-top)',
-          backdropFilter: 'blur(12px)',
-          borderRadius: variant === 'composer' ? '20px' : '16px',
-        }}
       >
         {queuedMessages.length > 0 && (
           <div className="flex flex-col gap-1.5 px-3 pt-2 pb-1">
@@ -699,10 +710,7 @@ export function ChatInput({
         )}
         <textarea
           ref={textareaRef}
-          className={cn(
-            'w-full max-h-[200px] border-none outline-none resize-none leading-normal bg-transparent',
-            variant === 'composer' ? 'min-h-[86px] px-5 pt-4 pb-2' : 'min-h-[60px] py-3 px-4',
-          )}
+          className="chat-input-textarea w-full max-h-[200px] border-none outline-none resize-none leading-normal bg-transparent"
           style={{
             fontSize: 'var(--codex-chat-font-size)',
             color: 'var(--fg-85)',
@@ -716,7 +724,8 @@ export function ChatInput({
               setSlashDismissedForValue(null);
             }
           }}
-          autoFocus
+          autoFocus={variant !== 'compact'}
+          aria-label={variant === 'compact' ? '向侧边助手提问' : '消息输入框'}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && e.nativeEvent.isComposing) return;
             if (suggestionOpen) {
@@ -764,17 +773,11 @@ export function ChatInput({
             }
           }}
           disabled={inputDisabled}
-          placeholder={variant === 'composer' ? '随心输入' : '按 Enter 发送，Ctrl+Enter 换行'}
+          placeholder={variant === 'compact' ? '向侧边助手提问…' : variant === 'composer' ? '随心输入' : '按 Enter 发送，Ctrl+Enter 换行'}
           rows={2}
         />
-        <div
-          className={cn(
-            'flex justify-between items-center px-2 py-1',
-            variant === 'composer' && 'new-chat-composer-toolbar',
-          )}
-          style={{ borderTop: '0.5px solid var(--border)', background: 'var(--bg-button-tertiary-hover)' }}
-        >
-          <div className="flex gap-1 items-center min-w-0">
+        <div className="chat-input-toolbar">
+          {variant !== 'compact' && <div className="chat-input-toolbar-start">
             <input
               ref={fileInputRef}
               type="file"
@@ -786,43 +789,44 @@ export function ChatInput({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-7 w-7 p-0"
+                className="h-8 w-8 rounded-full p-0"
                 onClick={handleFilePick}
                 aria-label="上传文件"
               >
-                <Plus className="h-4 w-4" />
+                <Plus className="size-5" />
               </Button>
             </TextTooltip>
             {settingsSlot}
-            {/* 模型选择按钮 */}
-            <button
-              className="composer-chip flex items-center gap-1 text-xs font-normal h-7 px-2 rounded-full cursor-pointer max-w-[210px]"
-              onClick={handleOpenModelDialog}
-            >
-              {isCurrentProxy ? <Share2 className="h-4 w-4 mr-1" style={{ color: 'var(--icon-accent)' }} /> : <Bot className="h-4 w-4 mr-1" />}
-              {currentProvider && currentModel
-                ? (
-                  <span className="truncate flex items-center gap-1.5">
-                    {isCurrentProxy ? (
-                      <>
-                        <span className="truncate" style={{ color: 'var(--icon-accent)' }}>{currentModel}</span>
-                        <span className="text-xs px-1 py-0 rounded-full flex-shrink-0" style={{ background: 'color-mix(in srgb, var(--icon-accent) 15%, transparent)', color: 'var(--icon-accent)' }}>
-                          代理
-                        </span>
-                      </>
-                    ) : (
-                      <span className="truncate">{currentReasoningEffort ? `${currentModel}-${currentReasoningEffort}` : currentModel}</span>
-                    )}
-                  </span>
-                )
-                : '选择模型'}
-            </button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  className="composer-chip composer-permission flex h-8 items-center gap-1.5 rounded-full px-2 text-xs cursor-pointer"
+                  aria-label={`工具权限：${currentPermissionLabel}`}
+                >
+                  {currentPermissionLabel}
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-48">
+                <DropdownMenuRadioGroup
+                  value={toolPermissionDraft!.mode}
+                  onValueChange={(value) => {
+                    onToolPermissionDraftChange!(
+                      selectToolPermissionMode(getToolPermissionDraft!(), value as ToolPermissionMode),
+                    );
+                  }}
+                >
+                  {TOOL_PERMISSION_MODE_OPTIONS.map((option) => (
+                    <DropdownMenuRadioItem key={option.value} value={option.value}>{option.label}</DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
 
             {/* 提示词选择按钮 */}
             {selectedPromptTitle ? (
               <div className="flex items-center gap-1 px-2 py-0.5 rounded-full text-xs max-w-[260px]"
                    style={{ background: 'var(--accent-soft)', color: 'var(--icon-accent)' }}>
-                <StickyNote className="h-3 w-3" />
                 <TextTooltip content="更换提示词">
                   <button
                     className="truncate bg-transparent border-none p-0 text-xs cursor-pointer"
@@ -851,48 +855,31 @@ export function ChatInput({
                 className="composer-chip flex items-center gap-1 text-xs font-normal h-7 px-2 rounded-full cursor-pointer"
                 onClick={() => setPromptDialogOpen(true)}
               >
-                <StickyNote className="h-4 w-4 mr-1" />
                 提示词
               </button>
             )}
 
-          </div>
+          </div>}
 
-          <div className="flex items-center gap-1">
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className="h-7 min-w-[66px] rounded-full px-2 text-xs font-medium flex items-center justify-center cursor-pointer transition-colors"
-                  style={{
-                    color: 'var(--fg-tertiary)',
-                    border: '0.5px solid var(--border)',
-                    background: 'color-mix(in srgb, var(--bg-input) 72%, transparent)',
-                  }}
-                  aria-label={`工具权限：${currentPermissionLabel}`}
-                >
-                  {currentPermissionLabel}
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48">
-                <DropdownMenuRadioGroup
-                  value={toolPermissionDraft.mode}
-                  onValueChange={(value) => {
-                    onToolPermissionDraftChange(
-                      selectToolPermissionMode(getToolPermissionDraft(), value as ToolPermissionMode),
-                    );
-                  }}
-                >
-                  {TOOL_PERMISSION_MODE_OPTIONS.map((option) => (
-                    <DropdownMenuRadioItem key={option.value} value={option.value}>{option.label}</DropdownMenuRadioItem>
-                  ))}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
+          <div className="chat-input-toolbar-end">
+            <button
+              type="button"
+              className="composer-chip composer-model flex h-8 min-w-0 items-center gap-1.5 rounded-full px-2 text-xs cursor-pointer"
+              onClick={handleOpenModelDialog}
+              disabled={disabled && !isStreaming}
+              aria-label={variant === 'compact' ? '选择侧边对话模型' : '选择模型'}
+            >
+              {isCurrentProxy && <Share2 className="h-4 w-4 shrink-0" />}
+              <span className="truncate">{currentModel || '选择模型'}</span>
+              {isCurrentProxy && <span className="shrink-0" style={{ color: 'var(--icon-accent)' }}>代理</span>}
+              {currentReasoningEffort && <span className="shrink-0" style={{ color: 'var(--fg-tertiary)' }}>{currentReasoningEffort}</span>}
+              <ChevronDown className="h-3 w-3 shrink-0" style={{ color: 'var(--fg-tertiary)' }} />
+            </button>
             {/* 发送/终止按钮 */}
-            {onStop && !value.trim() ? (
+            {onStop && (variant === 'compact' || !value.trim()) ? (
               <button
-                className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer transition-all"
+                type="button"
+                className="composer-stop h-9 w-9 shrink-0 rounded-full flex items-center justify-center cursor-pointer"
                 style={{
                   background: 'var(--accent-red)',
                   color: '#fff',
@@ -905,15 +892,16 @@ export function ChatInput({
               </button>
             ) : (
               <button
-                className="composer-send w-7 h-7 rounded-full flex items-center justify-center cursor-pointer"
+                type="button"
+                className="composer-send h-9 w-9 shrink-0 rounded-full flex items-center justify-center cursor-pointer"
                 onClick={handleSend}
                 disabled={sendDisabled}
-                aria-label={isStreaming ? '加入发送队列' : '发送消息'}
+                aria-label={variant === 'compact' ? '发送侧边问题' : isStreaming ? '加入发送队列' : '发送消息'}
               >
                 {isSending ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <ArrowRight className="h-4 w-4" style={{ transform: 'scaleX(1.14)' }} />
+                  <ArrowUp className="h-5 w-5" />
                 )}
               </button>
             )}

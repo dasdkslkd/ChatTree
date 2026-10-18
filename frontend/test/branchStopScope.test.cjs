@@ -4,7 +4,7 @@ const path = require('node:path');
 const ts = require('typescript');
 const { test } = require('node:test');
 const { renderToStaticMarkup } = require('react-dom/server');
-const { Square, ArrowRight, Loader2 } = require('lucide-react');
+const { Square, ArrowUp, Loader2 } = require('lucide-react');
 
 const mainPage = fs.readFileSync(path.join(__dirname, '../src/pages/MainPage.tsx'), 'utf8');
 const stopHandlerMatch = mainPage.match(/const handleStopStreaming = useCallback\(\(\) => \{[\s\S]*?\n  \}, \[/);
@@ -117,7 +117,7 @@ function harness(runs, tip = 'leaf') {
     render(value = '', index = 1) {
       const element = execute(`${inputSource.text.slice(inputStart, inputEnd)}\nreturn <>${textarea.getText(inputSource)}{${buttonExpression[0].getText(inputSource)}}</>;`, {
         ...controls[index], value, isSending: false, variant: 'dock', textareaRef: { current: null },
-        cn: (...classes) => classes.filter(Boolean).join(' '), Square, ArrowRight, Loader2,
+        cn: (...classes) => classes.filter(Boolean).join(' '), Square, ArrowUp, Loader2,
         handleSend: () => sent.push(value),
       });
       return { html: renderToStaticMarkup(element), button: element.props.children[1] };

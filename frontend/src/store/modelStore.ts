@@ -18,14 +18,6 @@ interface ModelState {
   currentReasoningEffort: string | null;
   /** 当前对话已确认的思考开关（null=不发送） */
   currentThinkingEnabled: boolean | null;
-  /** 对话框中临时选择的提供商（未确认） */
-  pendingProvider: string | null;
-  /** 对话框中临时选择的模型（未确认） */
-  pendingModel: string | null;
-  /** 对话框中临时选择的推理强度（未确认） */
-  pendingReasoningEffort: string | null;
-  /** 对话框中临时选择的思考开关（未确认） */
-  pendingThinkingEnabled: boolean | null;
   loading: boolean;
   error: string | null;
 }
@@ -36,23 +28,13 @@ interface ModelActions {
   loadMetadata: (provider: string) => Promise<void>;
   loadConfig: (options?: { force?: boolean }) => Promise<void>;
   updateConfig: (config: ConfigUpdateRequest) => Promise<void>;
-  /** 设置临时提供商（对话框内预览） */
-  setPendingProvider: (provider: string) => void;
-  /** 设置临时模型（对话框内预览） */
-  setPendingModel: (model: string) => void;
-  /** 设置临时推理强度 */
-  setPendingReasoningEffort: (effort: string | null) => void;
-  /** 设置临时思考开关 */
-  setPendingThinkingEnabled: (enabled: boolean | null) => void;
-  /** 将 pending 选择确认为当前值，返回完整选择 */
-  confirmModelSelection: () => {
-    provider: string;
-    model: string;
-    reasoningEffort: string | null;
-    thinkingEnabled: boolean | null;
-  } | null;
-  /** 取消 pending 选择，恢复到 current 值 */
-  cancelModelSelection: () => void;
+  /** 确认主对话的模型选择；预览状态由输入组件独立维护。 */
+  confirmModelSelection: (
+    provider: string,
+    model: string,
+    reasoningEffort: string | null,
+    thinkingEnabled: boolean | null,
+  ) => void;
   /** 读取某 provider/model 的元数据（可能为 undefined） */
   getMetadata: (provider: string | null, model: string | null) => ModelMetadata | undefined;
   /**
@@ -113,10 +95,6 @@ export const useModelStore = create<ModelState & ModelActions>()(
     currentModel: null,
     currentReasoningEffort: null,
     currentThinkingEnabled: null,
-    pendingProvider: null,
-    pendingModel: null,
-    pendingReasoningEffort: null,
-    pendingThinkingEnabled: null,
     loading: false,
     error: null,
 
@@ -204,54 +182,12 @@ export const useModelStore = create<ModelState & ModelActions>()(
       }
     },
 
-    setPendingProvider: (provider) => {
+    confirmModelSelection: (provider, model, reasoningEffort, thinkingEnabled) => {
       set({
-        pendingProvider: provider,
-        pendingModel: null,
-        pendingReasoningEffort: null,
-        pendingThinkingEnabled: null,
-      });
-    },
-
-    setPendingModel: (model) => {
-      set({ pendingModel: model });
-    },
-
-    setPendingReasoningEffort: (effort) => {
-      set({ pendingReasoningEffort: effort });
-    },
-
-    setPendingThinkingEnabled: (enabled) => {
-      set({ pendingThinkingEnabled: enabled });
-    },
-
-    confirmModelSelection: () => {
-      const { pendingProvider, pendingModel, pendingReasoningEffort, pendingThinkingEnabled } = get();
-      if (!pendingProvider || !pendingModel) return null;
-      set({
-        currentProvider: pendingProvider,
-        currentModel: pendingModel,
-        currentReasoningEffort: pendingReasoningEffort,
-        currentThinkingEnabled: pendingThinkingEnabled,
-        pendingProvider: null,
-        pendingModel: null,
-        pendingReasoningEffort: null,
-        pendingThinkingEnabled: null,
-      });
-      return {
-        provider: pendingProvider,
-        model: pendingModel,
-        reasoningEffort: pendingReasoningEffort,
-        thinkingEnabled: pendingThinkingEnabled,
-      };
-    },
-
-    cancelModelSelection: () => {
-      set({
-        pendingProvider: null,
-        pendingModel: null,
-        pendingReasoningEffort: null,
-        pendingThinkingEnabled: null,
+        currentProvider: provider,
+        currentModel: model,
+        currentReasoningEffort: reasoningEffort,
+        currentThinkingEnabled: thinkingEnabled,
       });
     },
 
