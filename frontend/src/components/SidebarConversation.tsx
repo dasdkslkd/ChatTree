@@ -53,9 +53,10 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
     const unsubscribePatch = streamManager.onTranscriptPatch((patch) => {
       const current = sidebarRef.current;
       if (patch.conversation_id !== current?.id) return;
+      // 分页窗口按根到叶排列，节点增量合并需要叶到根。
       const result = applyTranscriptPatch(
         transcriptRef.current, patch,
-        new Set(transcriptRef.current.window?.nodeIds),
+        new Set(transcriptRef.current.window?.nodeIds.slice().reverse()),
       );
       if (result.status === 'snapshot_needed') {
         void coordinator.request({ conversationId: current.id, tipNodeId: current.current_node_id });

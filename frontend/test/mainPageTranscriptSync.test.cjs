@@ -61,20 +61,63 @@ test('手动重试先刷新规范转录再接收同编号流', async () => {
 });
 
 // 执行页面真实的回调与订阅副作用，仅替换界面与网络边界，不复制生产分支逻辑。
-function loadHook(hook, marker, bindings) {
+function loadHook(hook, marker, bindings, hookSource = source) {
   const callbacks = [];
   function visit(node) {
-    if (ts.isCallExpression(node) && node.expression.getText(source) === hook
-      && node.arguments[0].getText(source).includes(marker)) callbacks.push(node.arguments[0]);
+    if (ts.isCallExpression(node) && node.expression.getText(hookSource) === hook
+      && node.arguments[0].getText(hookSource).includes(marker)) callbacks.push(node.arguments[0]);
     ts.forEachChild(node, visit);
   }
-  visit(source);
+  visit(hookSource);
   assert.equal(callbacks.length, 1);
-  const compiled = ts.transpileModule(`const callback = ${callbacks[0].getText(source)};`, {
+  const compiled = ts.transpileModule(`const callback = ${callbacks[0].getText(hookSource)};`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText;
   return new Function(...Object.keys(bindings), `${compiled}; return callback;`)(...Object.values(bindings));
 }
+
+test('侧边对话连续多轮流式更新和终态刷新保持历史顺序', () => {
+  const sidebarSource = ts.createSourceFile('SidebarConversation.tsx', fs.readFileSync(
+    path.join(__dirname, '../src/components/SidebarConversation.tsx'), 'utf8',
+  ), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const sidebarRef = { current: { id: 'sidebar', current_node_id: 'root' } };
+  const transcriptRef = { current: stateFromTranscriptSnapshot({
+    conversation_id: 'sidebar', node_id: 'root', revision: 0, run_revisions: {}, items: [],
+  }) };
+  const onPatch = loadHook('streamManager.onTranscriptPatch', 'applyTranscriptPatch(', {
+    sidebarRef, transcriptRef, applyTranscriptPatch, startTransition, flushFrame: null,
+    requestAnimationFrame: () => 1, setTranscript() {},
+    coordinator: { request() { assert.fail('连续增量不应重新请求历史'); } },
+  }, sidebarSource);
+  const branch = ['root'];
+  const expected = [];
+  for (let turn = 1; turn <= 4; turn += 1) {
+    const node = `turn-${turn}`, run = `run-${turn}`;
+    branch.push(node);
+    sidebarRef.current.current_node_id = node;
+    const user = { id: `user-${turn}`, type: 'user_message', node_id: node };
+    const process = { id: `process-${turn}`, type: 'assistant_process', node_id: node, run_id: run,
+      blocks: [{ id: 'text', type: 'content', content: '开头', streaming: true }] };
+    const page = { conversation_id: 'sidebar', node_id: node, revision: 1, run_revisions: { [run]: 1 },
+      node_ids: [node], branch_node_ids: [...branch], next_cursor: node, items: [user, process] };
+    transcriptRef.current = mergeTranscriptPage(transcriptRef.current, page, false);
+    const windowNodes = [...transcriptRef.current.window.nodeIds];
+    const patch = { conversation_id: 'sidebar', node_id: node, run_id: run, revision: 2, base_revision: 1,
+      reset: false, operations: [{ op: 'append_text', id: process.id, block_id: 'text', text: '继续' }] };
+    onPatch(patch);
+    assert.deepEqual(transcriptRef.current.items.map(item => item.id), [...expected, user.id, process.id]);
+    assert.deepEqual(transcriptRef.current.window.nodeIds, windowNodes, '合并不能反转历史分页窗口');
+    transcriptRef.current = mergeTranscriptPage(transcriptRef.current, page, false);
+    assert.equal(transcriptRef.current.items.at(-1).blocks[0].content, '开头继续', '晚到快照保留实时内容');
+    const answer = { id: `answer-${turn}`, type: 'assistant_answer', node_id: node, content: '完成' };
+    onPatch({ ...patch, revision: 3, base_revision: null, reset: true, terminal: true,
+      operations: [{ op: 'upsert', index: 0, item: user }, { op: 'upsert', index: 1, item: answer }] });
+    expected.push(user.id, answer.id);
+    assert.deepEqual(transcriptRef.current.items.map(item => item.id), expected);
+    transcriptRef.current = mergeTranscriptPage(transcriptRef.current, page, false);
+    assert.deepEqual(transcriptRef.current.items.map(item => item.id), expected, '结束后旧快照不能改动顺序');
+  }
+});
 
 function harness(run, tip = 'node-old') {
   let patchListener;
