@@ -36,6 +36,73 @@ def test_default_search_budget_is_five_minutes(tmp_path):
     assert CodeToolConfig(workspace_roots=[tmp_path], protected_paths=[]).command_timeout_seconds == 300
 
 
+@pytest.mark.parametrize("output", ["files", "content", "count"])
+def test_grep_native_page_does_not_preload_or_walk_unmatched_files(tmp_path, monkeypatch, engine, output):
+    for index in range(5):
+        (tmp_path / f"match-{index}.txt").write_text("needle\n" * 7, encoding="utf-8")
+    (tmp_path / "noise").mkdir()
+    for index in range(64):
+        (tmp_path / "noise" / f"file-{index}.txt").write_text("irrelevant\n", encoding="utf-8")
+    original_read, original_popen = Path.read_bytes, ripgrep.subprocess.Popen
+    reads, processes = [], []
+
+    def read(path):
+        if path.is_relative_to(tmp_path):
+            assert path.parent != tmp_path / "noise"
+            reads.append(path)
+        return original_read(path)
+
+    def popen(argv, **kwargs):
+        assert reads == []
+        process = original_popen(argv, **kwargs)
+        processes.append(process)
+        return process
+
+    def unexpected_walk(*args, **kwargs):
+        pytest.fail("A full native result page must not start an encoding scan")
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(ripgrep.subprocess, "Popen", popen)
+    monkeypatch.setattr(python_fallback, "_iter_glob_candidates", unexpected_walk)
+    result = execute(SearchFilesTool(config(tmp_path)), pattern="needle", output=output, limit=2, offset=1, respect_gitignore=False)
+    assert result["engine"] == engine
+    assert result["count"] == 2
+    assert result["truncated"] is True
+    assert result["next_offset"] == 3
+    assert 1 <= len(reads) <= 4
+    assert all(process.poll() is not None for process in processes)
+    if output == "count":
+        assert all(item["count"] == 7 for item in result["counts"])
+
+
+@pytest.mark.parametrize("output", ["files", "content", "count"])
+def test_grep_decoded_page_stops_reading_remaining_candidates(tmp_path, monkeypatch, engine, output):
+    paths = [tmp_path / f"legacy-{index}.txt" for index in range(5)]
+    for path in paths:
+        path.write_bytes(("编码自适应搜索，包含中文内容与重复匹配。\n" * 7).encode("gbk"))
+    tail = tmp_path / "irrelevant.txt"
+    tail.write_text("irrelevant", encoding="utf-8")
+    original_read = Path.read_bytes
+    reads = []
+
+    def read(path):
+        if path.is_relative_to(tmp_path):
+            assert path != tail
+            reads.append(path)
+        return original_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(python_fallback, "_iter_glob_candidates", lambda *args, **kwargs: iter([*paths, tail]))
+    result = execute(SearchFilesTool(config(tmp_path)), pattern="编码自适应搜索", output=output, limit=2, offset=1)
+    assert result["engine"] == engine
+    assert result["count"] == 2
+    assert result["truncated"] is True
+    assert result["next_offset"] == 3
+    assert 1 <= len(reads) <= 4
+    if output == "count":
+        assert all(item["count"] == 7 for item in result["counts"])
+
+
 def test_fixed_prefix_avoids_python_resolution_of_unrelated_subtrees(tmp_path, monkeypatch, engine):
     for directory in ["unrelated/deep", "tmp/target/nested"]:
         (tmp_path / directory).mkdir(parents=True)

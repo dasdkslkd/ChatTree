@@ -12,7 +12,7 @@ import threading
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from . import common, python_fallback
 from .common import CodeWorkspace
@@ -149,31 +149,8 @@ def _grep_with_rg(
     else:
         targets = [target]
     search_argv = argv
-    utf8_paths: set[Path] = set()
-    decoded_inputs: list[tuple[Path, str]] = []
+    encodings: dict[Path, str] = {}
     skipped_files: set[str] = set()
-    candidates = [root] if single_file is not None else python_fallback._iter_glob_candidates(
-        root, [scan_glob], workspace, exclude_globs=scan_excludes,
-        include_hidden=hidden, respect_gitignore=not no_ignore,
-        ignore_matcher=ignore_matcher, deadline=deadline,
-    )
-    for candidate in candidates:
-        common._check_search_deadline(deadline)
-        if not candidate.is_file():
-            continue
-        try:
-            encoding, text = common._decode_search_text(candidate.read_bytes())
-        except UnicodeError:
-            skipped_files.add(workspace.relative(candidate))
-            continue
-        if encoding == "utf-8":
-            utf8_paths.add(candidate)
-        else:
-            decoded_inputs.append((candidate, text))
-    search_inputs: list[tuple[Optional[Path], Optional[str]]] = []
-    if utf8_paths or not decoded_inputs:
-        search_inputs.append((None, None))
-    search_inputs.extend(decoded_inputs)
 
     matches: List[Dict[str, Any]] = []
     match_index_by_line: dict[tuple[str, int], int] = {}
@@ -206,7 +183,36 @@ def _grep_with_rg(
             },
         )
 
-    for input_path, input_text in search_inputs:
+    def search_inputs() -> Iterator[tuple[Optional[Path], Optional[str]]]:
+        # 先消费原生检索结果；仅当结果不足时，才逐个补查其他编码文件。
+        yield None, None
+        candidates = [root] if single_file is not None else python_fallback._iter_glob_candidates(
+            root, [scan_glob], workspace, exclude_globs=scan_excludes,
+            include_hidden=hidden, respect_gitignore=not no_ignore,
+            ignore_matcher=ignore_matcher, deadline=deadline,
+        )
+        for candidate in candidates:
+            common._check_search_deadline(deadline)
+            emit_progress()
+            if not candidate.is_file() or encodings.get(candidate) == "utf-8":
+                continue
+            relative = workspace.relative(candidate)
+            if relative in skipped_files:
+                continue
+            try:
+                value = candidate.read_bytes()
+                encoding = encodings.get(candidate)
+                if encoding is None:
+                    encoding, text = common._decode_search_text(value)
+                else:
+                    text = value.decode(encoding)
+            except UnicodeError:
+                skipped_files.add(relative)
+                continue
+            if encoding != "utf-8":
+                yield candidate, text
+
+    for input_path, input_text in search_inputs():
         argv = [*search_argv, "--", pattern, *(["-"] if input_text is not None else targets)]
         try:
             proc = subprocess.Popen(
@@ -333,7 +339,7 @@ def _grep_with_rg(
                     except json.JSONDecodeError:
                         invalid_json = True
                         break
-                    if event.get("type") not in {"match", "context"}:
+                    if event.get("type") not in ({"match", "context", "end"} if count_mode else {"match", "context"}):
                         continue
                     data = event.get("data") if isinstance(event.get("data"), dict) else {}
                     path_text = _rg_json_text(data.get("path"))
@@ -341,20 +347,33 @@ def _grep_with_rg(
                         continue
                 if input_path is not None:
                     relative_path = workspace.relative(input_path)
-                elif single_file_relative is not None:
-                    if single_file not in utf8_paths:
-                        continue
-                    relative_path = single_file_relative
                 else:
-                    resolved = (cwd / path_text).resolve()
-                    if resolved not in utf8_paths:
+                    resolved = single_file or (cwd / path_text).resolve()
+                    relative_path = single_file_relative or workspace.relative(resolved)
+                    if relative_path in skipped_files:
                         continue
-                    # 正向通配条件会覆盖底层忽略规则；与文件查找共用最终可见性判定。
-                    if common._should_skip_python_path(
-                        resolved, root, hidden=hidden, no_ignore=no_ignore, ignore_matcher=ignore_matcher,
-                    ):
+                    if resolved not in encodings:
+                        # 正向通配条件会覆盖底层忽略规则；候选仍须通过工作区可见性检查。
+                        if single_file is None and (
+                            not workspace.is_visible(resolved)
+                            or common._should_skip_python_path(
+                                resolved, root, hidden=hidden, no_ignore=no_ignore, ignore_matcher=ignore_matcher,
+                            )
+                        ):
+                            continue
+                        try:
+                            encodings[resolved], _ = common._decode_search_text(resolved.read_bytes())
+                        except UnicodeError:
+                            skipped_files.add(relative_path)
+                            continue
+                    if encodings[resolved] != "utf-8":
                         continue
-                    relative_path = workspace.relative(resolved)
+                if count_mode and event.get("type") == "end":
+                    # 文件结束后再截页，保证已返回文件的计数完整。
+                    if len(counts) > max_results:
+                        truncated = True
+                        break
+                    continue
                 searched_paths.add(relative_path)
                 if files_with_matches:
                     matched_files.add(relative_path)
