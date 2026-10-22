@@ -135,16 +135,19 @@ function groupTranscriptItems(
     groups.push({ kind: 'process', items: pending, duration });
     pending = [];
   };
-  const groupKey = (item: TranscriptItem) =>
-    `${(item as { node_id?: string | null }).node_id ?? ''}:${(item as { run_id?: string | null }).run_id ?? ''}`;
+  const itemRunId = (item: TranscriptItem) => item.type === 'task_notification'
+    ? item.delivery_run_id : 'run_id' in item ? item.run_id : null;
   for (const item of items) {
-    // 压缩只标记原节点内的上下文边界，不结束当前运行的过程分组。
-    if (item.type === 'compact' && pending.length > 0 && item.node_id === pending[0].node_id) {
+    // 压缩与运行中引导属于原节点内的过程，不结束当前分组。
+    if ((item.type === 'compact' || (item.type === 'user_message' && item.input_status))
+      && pending.length > 0 && item.node_id === pending[0].node_id) {
       pending.push(item);
       continue;
     }
     const isProcess = PROCESS_ITEM_TYPES.has(item.type);
-    if (isProcess && (pending.length === 0 || groupKey(item) === groupKey(pending[0]))) {
+    if (isProcess && (pending.length === 0 || (
+      item.node_id === pending[0].node_id && itemRunId(item) === itemRunId(pending[0])
+    ))) {
       pending.push(item);              // 过程类且与组首同 run/node → 并入当前组
     } else {
       flush();                         // 否则结算当前组
@@ -157,7 +160,7 @@ function groupTranscriptItems(
   const ordered: TranscriptGroup[] = [];
   for (const group of groups) {
     const item = group.kind === 'single' ? group.item : group.items[0];
-    const runId = item && 'run_id' in item ? item.run_id : null;
+    const runId = item ? itemRunId(item) : null;
     const pending = runId ? pendingByRunId.get(runId) : undefined;
     if (runId && pending) {
       ordered.push({ kind: 'pending', ...pending });

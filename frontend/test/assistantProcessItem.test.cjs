@@ -178,6 +178,48 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
     { id: 'next-run-process', type: 'assistant_process', node_id: item.node_id, run_id: 'another-run' },
   ], []);
   assert.equal(distinctRuns.length, 2, '同节点的不同运行不能合并');
+  for (const [inputStatus, processStatus] of [
+    ['accepted', 'running'], ['applied', 'running'], ['applied', 'complete'], ['unapplied', 'stopped'],
+  ]) {
+    const processItem = (id) => ({ id, type: 'assistant_process', node_id: 'n', run_id: 'r',
+      status: processStatus, duration_ms: 12000, blocks: [] });
+    const user = { id: 'question', type: 'user_message', node_id: 'n', content: '原始问题' };
+    const guides = [1, 2].map(index => ({ id: `guide-${index}`, type: 'user_message', node_id: 'n',
+      input_status: inputStatus, content: `补充要求 ${index}` }));
+    const notification = { id: 'notice', type: 'task_notification', node_id: 'n',
+      source_run_id: 'child', delivery_run_id: 'r', status: 'delivered' };
+    const relay = { ...processItem('relay'), blocks: [{ id: 'relay-text', type: 'content',
+      content: '**侧边对话转达**\n\n保留原始约束', streaming: false }] };
+    const processItems = [processItem('before'), ...guides, processItem('after'), relay, notification];
+    const answer = { id: 'answer', type: 'assistant_answer', node_id: 'n', content: '最终回答' };
+    const inputGroups = list.groupTranscriptItems([user, ...processItems, answer], []);
+    assert.deepEqual(inputGroups.map(group => group.kind), ['single', 'process', 'single'],
+      '引导、侧栏转达和投递给当前运行的通知不能拆开过程分组');
+    assert.deepEqual(inputGroups[1].items, processItems, '引导状态、通知内容与原始顺序完整保留');
+    assert.equal(inputGroups[1].duration, 12000);
+    const expandedInputRows = list.transcriptRows(inputGroups, { [`fold:before:${processStatus === 'running'}`]: true });
+    assert.equal(expandedInputRows.filter(row => row.kind === 'fold').length, 1);
+    assert.deepEqual(expandedInputRows.filter(row => row.item?.input_status).map(row => row.item.id),
+      guides.map(guide => guide.id), '展开时仍按原位显示每条引导');
+    const collapsedInputRows = list.transcriptRows(inputGroups, { [`fold:before:${processStatus === 'running'}`]: false });
+    assert.deepEqual(collapsedInputRows.map(row => row.key), ['question', 'fold:before', 'answer']);
+    for (const boundary of [
+      { ...guides[0], input_status: undefined }, { ...guides[0], node_id: 'other' },
+    ]) {
+      const boundaryGroups = list.groupTranscriptItems([processItem('before'), boundary, processItem('after')], []);
+      assert.deepEqual(boundaryGroups.map(group => group.kind), ['process', 'single', 'process'],
+        '普通用户消息和其他节点的引导仍是独立边界');
+    }
+    const notificationGroups = list.groupTranscriptItems([notification, processItem('after')], [
+      { id: 'pending', runId: 'r', content: '发送中的问题' },
+    ]);
+    assert.deepEqual(notificationGroups.map(group => group.kind), ['pending', 'process'],
+      '投递通知在过程项之前到达时也按目标运行归组，发送中的问题仍在过程前');
+    const unrelatedNotification = list.groupTranscriptItems([
+      processItem('before'), { ...notification, delivery_run_id: 'other-run' }, processItem('after'),
+    ], []);
+    assert.equal(unrelatedNotification.length, 3, '不同运行的通知不能并入当前运行');
+  }
   const progress = renderToStaticMarkup(React.createElement(renderer.TranscriptItemRenderer, {
     item: { type: 'run_status', status: 'running', message: '正在生成剪枝摘要' },
   }));

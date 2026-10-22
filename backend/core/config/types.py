@@ -177,7 +177,7 @@ class ModelProviderConfig(TypedDict, total=False):
     hidden_models: List[str]  # 被隐藏的模型名称列表
     enabled: bool
     max_concurrent_subagents: int
-    # 订阅登录（与 api_key 二选一）：codex/copilot 走 OAuth；claude/gemini 走 CLI 凭据复用
+    # 订阅登录（与 api_key 二选一）：chatgpt/copilot 使用开放授权；claude 复用命令行凭据
     auth: Dict[str, Any]
     # 覆写 /v1/models 端点；为空时按 base_url 自动构造候选列表
     models_url_override: str

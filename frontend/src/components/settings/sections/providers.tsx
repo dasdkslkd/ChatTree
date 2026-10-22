@@ -32,12 +32,12 @@ import type {
 } from '@/types/model';
 
 const AUTH_OPTIONS: {
-  value: 'api_key' | 'codex' | 'copilot' | 'claude';
+  value: 'api_key' | 'chatgpt' | 'copilot' | 'claude';
   label: string;
   description: string;
 }[] = [
   { value: 'api_key', label: 'API Key', description: '使用 API Key 认证' },
-  { value: 'codex', label: 'ChatGPT Plus/Pro', description: 'OAuth 设备码登录' },
+  { value: 'chatgpt', label: 'ChatGPT Plus/Pro', description: '使用官方订阅授权' },
   { value: 'copilot', label: 'GitHub Copilot', description: 'OAuth 设备码登录' },
   { value: 'claude', label: 'Claude (Anthropic)', description: '从 Claude CLI 导入' },
 ];
@@ -62,19 +62,6 @@ function slugify(text: string): string {
     .replace(/[^a-z0-9一-鿿]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 40);
-}
-
-function formatResetTime(resetAt: unknown): string {
-  if (!resetAt) return '—';
-  const ts = typeof resetAt === 'number' ? resetAt : parseInt(String(resetAt), 10);
-  if (!ts || isNaN(ts)) return String(resetAt);
-  // reset_at 可能是秒或毫秒
-  const ms = ts > 1e12 ? ts : ts * 1000;
-  const diff = ms - Date.now();
-  if (diff <= 0) return '已重置';
-  const hours = Math.floor(diff / 3600000);
-  const mins = Math.floor((diff % 3600000) / 60000);
-  return hours > 0 ? `${hours}小时${mins}分钟后` : `${mins}分钟后`;
 }
 
 export function ProvidersSection() {
@@ -104,6 +91,7 @@ export function ProvidersSection() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [enterpriseDomain, setEnterpriseDomain] = useState('');
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeLoginRef = useRef<{ providerId: string; handle: SubscriptionLoginHandle } | null>(null);
 
   // 额度查询
   const [quotaInfo, setQuotaInfo] = useState<Record<string, unknown> | null>(null);
@@ -418,14 +406,14 @@ export function ProvidersSection() {
     }
   };
 
-  // ── 订阅登录：codex/copilot 走 OAuth 设备码 ──
-  const handleStartSubscriptionLogin = async (subscription: 'codex' | 'copilot') => {
+  // ChatGPT 在浏览器授权后回调；Copilot 继续使用设备码。
+  const handleStartSubscriptionLogin = async (subscription: 'chatgpt' | 'copilot') => {
     const pid = await ensureProviderSaved();
     if (!pid) return;
     setLoginError(null);
-    setEnterpriseDomain('');
     try {
-      const handle = await configApi.startSubscriptionLogin(pid, subscription);
+      const handle = await configApi.startSubscriptionLogin(pid, subscription, enterpriseDomain || undefined);
+      activeLoginRef.current = { providerId: pid, handle };
       setLoginHandle(handle);
       setLoginPolling(true);
       window.open(handle.verification_uri, '_blank');
@@ -438,7 +426,9 @@ export function ProvidersSection() {
   const pollLogin = async (pid: string, subscription: string, handle: SubscriptionLoginHandle) => {
     try {
       const result = await configApi.pollSubscriptionLogin(pid, subscription, handle);
+      if (activeLoginRef.current?.handle !== handle) return;
       if (result.status === 'ok') {
+        activeLoginRef.current = null;
         setLoginPolling(false);
         setLoginHandle(null);
         toast.success('登录成功');
@@ -449,28 +439,39 @@ export function ProvidersSection() {
         if (pc?.auth) {
           setEditForm(f => ({ ...f, auth: pc.auth }));
         }
-        // 自动拉取模型列表
+        if (subscription === 'chatgpt' && !pc?.auth?.scopes?.includes('chatgpt.tokens.use.direct')) {
+          toast.error('已登录，请继续授权订阅使用');
+          return;
+        }
+        // 使用登录账号的授权拉取模型目录。
         try {
           const { models } = await configApi.refreshProviderModels(pid);
+          setEditForm(f => ({ ...f, models }));
           if (models?.length) {
-            setEditForm(f => ({ ...f, models }));
             toast.success(`获取到 ${models.length} 个模型`);
             await loadConfig();
           }
-        } catch {
-          // 模型拉取失败不阻塞
+        } catch (error) {
+          toast.error(getApiErrorMessage(error, '模型目录获取失败'));
         }
         handleFetchQuota(pid);
       } else {
         pollTimerRef.current = setTimeout(() => pollLogin(pid, subscription, handle), (handle.interval || 5) * 1000);
       }
     } catch (e) {
+      if (activeLoginRef.current?.handle !== handle) return;
+      activeLoginRef.current = null;
       setLoginPolling(false);
-      setLoginError(String(e) || '轮询失败');
+      setLoginError(getApiErrorMessage(e, '授权失败'));
     }
   };
 
   const handleCancelLogin = () => {
+    const active = activeLoginRef.current;
+    activeLoginRef.current = null;
+    if (active) void configApi.cancelSubscriptionLogin(active.providerId, active.handle).catch((error) => {
+      toast.error(getApiErrorMessage(error, '取消授权失败'));
+    });
     if (pollTimerRef.current) {
       clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -480,8 +481,8 @@ export function ProvidersSection() {
     setLoginError(null);
   };
 
-  // ── CLI 凭据导入：claude/codex ──
-  const handleImportCliCredentials = async (subscription: 'claude' | 'codex') => {
+  // Claude 保留现有的本地命令行凭据导入。
+  const handleImportCliCredentials = async (subscription: 'claude') => {
     const pid = await ensureProviderSaved();
     if (!pid) return;
     try {
@@ -493,18 +494,6 @@ export function ProvidersSection() {
       const pc = updated.provider?.[pid];
       if (pc?.auth) {
         setEditForm(f => ({ ...f, auth: pc.auth }));
-      }
-      if (subscription === 'codex') {
-        try {
-          const { models } = await configApi.refreshProviderModels(pid);
-          if (models?.length) {
-            setEditForm(f => ({ ...f, models }));
-            toast.success(`获取到 ${models.length} 个模型`);
-            await loadConfig();
-          }
-        } catch {
-          // 模型拉取失败不阻塞
-        }
       }
       handleFetchQuota(pid);
     } catch (error) {
@@ -534,8 +523,8 @@ export function ProvidersSection() {
     try {
       setEditFetchingModels(true);
       const { models } = await configApi.refreshProviderModels(pid);
+      setEditForm(f => ({ ...f, models }));
       if (models?.length) {
-        setEditForm(f => ({ ...f, models }));
         toast.success(`获取到 ${models.length} 个模型`);
       } else {
         toast.error('未获取到模型');
@@ -554,6 +543,9 @@ export function ProvidersSection() {
       if (pollTimerRef.current) {
         clearTimeout(pollTimerRef.current);
       }
+      const active = activeLoginRef.current;
+      activeLoginRef.current = null;
+      if (active) void configApi.cancelSubscriptionLogin(active.providerId, active.handle);
     };
   }, []);
 
@@ -579,6 +571,8 @@ export function ProvidersSection() {
   const currentSubscription = editForm.auth?.subscription;
   const isSubscribed = !!currentSubscription;
   const isLoggedIn = !!editForm.auth?.access;
+  const hasPlanPermission = currentSubscription !== 'chatgpt' || !!editForm.auth?.scopes?.includes('chatgpt.tokens.use.direct');
+  const loginUserCode = loginHandle?.user_code;
   const isReverseProxy = editProviderId ? config?.provider?.[editProviderId]?.source === 'reverse_proxy' : false;
 
   return (
@@ -893,7 +887,7 @@ export function ProvidersSection() {
                       <Select
                         value={currentSubscription || 'api_key'}
                         onValueChange={(v) => {
-                          const sub = v === 'api_key' ? undefined : v as 'codex' | 'copilot' | 'claude';
+                          const sub = v === 'api_key' ? undefined : v as 'chatgpt' | 'copilot' | 'claude';
                           setEditForm(f => ({
                             ...f,
                             auth: sub ? { type: 'oauth', subscription: sub } : undefined,
@@ -926,24 +920,24 @@ export function ProvidersSection() {
                             disabled={editSaving}
                           />
                         )}
-                        {!isLoggedIn && (currentSubscription === 'codex' || currentSubscription === 'copilot') && (
+                        {(!isLoggedIn || !hasPlanPermission) && (currentSubscription === 'chatgpt' || currentSubscription === 'copilot') && (
                           <Button
                             variant="outline"
                             size="sm"
                             className="w-full"
-                            onClick={() => handleStartSubscriptionLogin(currentSubscription as 'codex' | 'copilot')}
+                            onClick={() => handleStartSubscriptionLogin(currentSubscription as 'chatgpt' | 'copilot')}
                             disabled={loginPolling || editSaving}
                           >
                             {loginPolling ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : null}
-                            {loginPolling ? '等待授权...' : '登录'}
+                            {loginPolling ? '等待授权...' : currentSubscription === 'chatgpt' ? (isLoggedIn ? '授权订阅使用' : '使用 ChatGPT 继续') : '登录'}
                           </Button>
                         )}
-                        {!isLoggedIn && (currentSubscription === 'claude' || currentSubscription === 'codex') && (
+                        {!isLoggedIn && currentSubscription === 'claude' && (
                           <Button
                             variant="outline"
                             size="sm"
                             className="w-full"
-                            onClick={() => handleImportCliCredentials(currentSubscription as 'claude' | 'codex')}
+                            onClick={() => handleImportCliCredentials('claude')}
                             disabled={editSaving}
                           >
                             从 CLI 导入凭据
@@ -958,6 +952,7 @@ export function ProvidersSection() {
                             {editForm.auth?.account_email && (
                               <p className="ml-5" style={{ color: 'var(--fg-tertiary)' }}>{editForm.auth.account_email}</p>
                             )}
+                            {!hasPlanPermission && <p className="ml-5" style={{ color: 'var(--fg-secondary)' }}>尚未授权订阅使用</p>}
                           </div>
                         )}
                         {loginError && (
@@ -1103,7 +1098,7 @@ export function ProvidersSection() {
                   <div className="rounded-lg p-2.5 text-xs space-y-2" style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)' }}>
                     <div className="flex items-center justify-between">
                       <span className="font-medium" style={{ color: 'var(--fg-85)' }}>订阅额度</span>
-                      <TextTooltip content="刷新额度">
+                      {currentSubscription !== 'chatgpt' && <TextTooltip content="刷新额度">
                         <button
                           className="hover-row rounded p-1 cursor-pointer disabled:opacity-50"
                           style={{ color: 'var(--icon-accent)', border: 'none' }}
@@ -1113,9 +1108,11 @@ export function ProvidersSection() {
                         >
                           {quotaLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
                         </button>
-                      </TextTooltip>
+                      </TextTooltip>}
                     </div>
-                    {quotaInfo ? (
+                    {currentSubscription === 'chatgpt' ? (
+                      <QuotaDisplay quota={{ subscription: 'chatgpt' }} />
+                    ) : quotaInfo ? (
                       <QuotaDisplay quota={quotaInfo} />
                     ) : (
                       <p style={{ color: 'var(--fg-tertiary)' }}>{quotaLoading ? '查询中...' : '未查询'}</p>
@@ -1159,7 +1156,14 @@ export function ProvidersSection() {
           </DialogHeader>
           {loginHandle && (
             <div className="space-y-4 py-2">
-              <div className="space-y-2">
+              {loginHandle.subscription === 'chatgpt' ? (
+                <div className="space-y-3 text-sm">
+                  <p>请在浏览器中登录，并允许 ChatTree 使用你的 ChatGPT 订阅额度。</p>
+                  <Button variant="outline" onClick={() => window.open(loginHandle.verification_uri, '_blank')}>
+                    <ExternalLink className="h-4 w-4 mr-2" />重新打开授权页面
+                  </Button>
+                </div>
+              ) : <div className="space-y-2">
                 <Label>授权链接</Label>
                 <div className="flex items-center gap-2">
                   <Input readOnly value={loginHandle.verification_uri} className="flex-1 text-xs" />
@@ -1171,23 +1175,23 @@ export function ProvidersSection() {
                     <ExternalLink className="h-3.5 w-3.5" />
                   </Button>
                 </div>
-              </div>
-              <div className="space-y-2">
+              </div>}
+              {loginUserCode && <div className="space-y-2">
                 <Label>用户代码</Label>
                 <div
                   className="text-2xl font-mono font-bold text-center py-4 rounded-lg tracking-[0.3em]"
                   style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)', color: 'var(--fg-85)' }}
                 >
-                  {loginHandle.user_code}
+                  {loginUserCode}
                 </div>
                 <button
                   className="w-full text-xs text-center cursor-pointer"
                   style={{ color: 'var(--icon-accent)', background: 'none', border: 'none' }}
-                  onClick={() => { navigator.clipboard.writeText(loginHandle.user_code); toast.success('已复制'); }}
+                  onClick={() => { navigator.clipboard.writeText(loginUserCode); toast.success('已复制'); }}
                 >
                   点击复制
                 </button>
-              </div>
+              </div>}
               {loginPolling && (
                 <div className="flex items-center justify-center gap-2 text-sm" style={{ color: 'var(--fg-secondary)' }}>
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -1211,37 +1215,12 @@ export function ProvidersSection() {
 // ── 额度格式化显示 ──
 function QuotaDisplay({ quota }: { quota: Record<string, unknown> }) {
   const sub = typeof quota.subscription === 'string' ? quota.subscription : '';
-  if (sub === 'codex' && Array.isArray(quota.windows)) {
+  if (sub === 'chatgpt') {
     return (
-      <div className="space-y-2">
-        {quota.windows.map((window, index) => {
-          const record = typeof window === 'object' && window !== null
-            ? window as Record<string, unknown>
-            : {};
-          const tier = typeof record.tier === 'string' ? record.tier : '窗口';
-          const usedPercent = typeof record.used_percent === 'number' ? record.used_percent : 0;
-          return (
-            <div key={index} className="space-y-1">
-              <div className="flex items-center justify-between">
-                <span style={{ color: 'var(--fg-secondary)' }}>{tier}</span>
-                <span style={{ color: usedPercent >= 80 ? 'var(--accent-red)' : 'var(--accent-green)' }}>
-                  {usedPercent}%
-                </span>
-              </div>
-              <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--bg-button-secondary)' }}>
-                <div
-                  className="h-full rounded-full transition-all"
-                  style={{
-                    width: `${Math.min(usedPercent, 100)}%`,
-                    background: usedPercent >= 80 ? 'var(--accent-red)' : 'var(--accent-green)',
-                  }}
-                />
-              </div>
-              <p style={{ color: 'var(--fg-tertiary)' }}>重置: {formatResetTime(record.reset_at)}</p>
-            </div>
-          );
-        })}
-      </div>
+      <Button variant="outline" size="sm" onClick={() => window.open('https://chatgpt.com/settings/usage', '_blank')}>
+        <ExternalLink className="h-3.5 w-3.5 mr-1" />
+        查看 ChatGPT 用量与应用限额
+      </Button>
     );
   }
   if (sub === 'copilot') {

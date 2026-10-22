@@ -1,13 +1,11 @@
 # auth/subscription.py - 订阅式 provider 登录、模型发现、额度查询
 #
-# 设计迁移自 cc-switch（src-tauri/src/proxy/providers/codex_oauth_auth.rs、
-# copilot_auth.rs）与 opencode（plugin/openai/codex.ts、plugin/github-copilot/）。
+# ChatGPT 使用独立应用授权；Copilot 使用设备码登录；Claude 复用本地凭据。
 #
 # 设计取舍：
 # - 凭据直接存于 config.json 的 provider[id].auth 字段，不引入独立 auth.json
 # - 单账号即可（ChatTree 不是切换器），多账号场景让用户复制 provider
 # - 各订阅通过 subscription 字符串分支，不引入 plugin 体系
-# - Device Code Flow 优先（无需本地回调服务器），Codex/Copilot 均用此方式
 import asyncio
 import base64
 import json
@@ -22,22 +20,11 @@ logger = setup_logger('Subscription')
 
 
 class SubscriptionError(RuntimeError):
-    def __init__(self, message: str, *, status: int = 0) -> None:
+    def __init__(self, message: str, *, status: int = 0, code: str = "") -> None:
         super().__init__(message)
         self.status = status
+        self.code = code
 
-
-# ─── Codex (ChatGPT Plus/Pro) ───────────────────────────────────────────────
-CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
-CODEX_ISSUER = "https://auth.openai.com"
-CODEX_USERCODE_URL = f"{CODEX_ISSUER}/api/accounts/deviceauth/usercode"
-CODEX_TOKEN_POLL_URL = f"{CODEX_ISSUER}/api/accounts/deviceauth/token"
-CODEX_OAUTH_TOKEN_URL = f"{CODEX_ISSUER}/oauth/token"
-CODEX_DEVICE_REDIRECT_URI = f"{CODEX_ISSUER}/deviceauth/callback"
-CODEX_VERIFICATION_URI = f"{CODEX_ISSUER}/codex/device"
-CODEX_API_BASE = "https://chatgpt.com/backend-api/codex"
-CODEX_ORIGINATOR = "codex_cli_rs"
-CODEX_CLIENT_VERSION = "0.144.1"
 
 # ─── GitHub Copilot ─────────────────────────────────────────────────────────
 GITHUB_CLIENT_ID_GITHUB_COM = "Iv1.b507a08c87ecfe98"
@@ -54,31 +41,35 @@ _HTTP_TIMEOUT = 15
 # ═══════════════════════════════════════════════════════════════════════════
 async def start_login(subscription: str, **kwargs) -> Dict[str, Any]:
     """启动 OAuth 登录流程，返回前端需要的 handle 信息。"""
-    if subscription == "codex":
-        return await _codex_start_login()
+    if subscription == "chatgpt":
+        from . import chatgpt
+        return chatgpt.start_login(
+            kwargs["provider_id"], kwargs["auth"], kwargs["host_id"], kwargs["redirect_uri"],
+        )
     if subscription == "copilot":
         return await _copilot_start_login(kwargs.get("enterprise_domain"))
     raise ValueError(f"Unknown subscription: {subscription}")
 
 
-async def poll_login(subscription: str, handle: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+async def poll_login(subscription: str, handle: Dict[str, Any], *, provider_id: str = "") -> Optional[Dict[str, Any]]:
     """轮询登录结果；成功返回 AuthInfo，进行中返回 None，失败抛异常。"""
-    if subscription == "codex":
-        return await _codex_poll_login(handle)
+    if subscription == "chatgpt":
+        from . import chatgpt
+        return chatgpt.poll_login(provider_id, handle)
     if subscription == "copilot":
         return await _copilot_poll_login(handle)
     raise ValueError(f"Unknown subscription: {subscription}")
 
 
-async def get_valid_token(auth: Dict[str, Any]) -> Tuple[str, Dict[str, str]]:
+async def get_valid_token(auth: Dict[str, Any], *, provider_id: str = "") -> Tuple[str, Dict[str, str]]:
     """返回 (access_token, extra_headers)；必要时自动刷新。
 
-    extra_headers 包含订阅专用头（如 Codex 的 originator/client_version/account_id，
-    Copilot 的 X-GitHub-Api-Version 等）。
+    extra_headers 包含订阅专用头，如 Copilot 的 X-GitHub-Api-Version。
     """
     sub = auth.get("subscription")
-    if sub == "codex":
-        return await _codex_get_valid_token(auth)
+    if sub == "chatgpt":
+        from .chatgpt import get_valid_token as get_chatgpt_token
+        return await get_chatgpt_token(auth, provider_id=provider_id)
     if sub == "copilot":
         return await _copilot_get_valid_token(auth)
     # Claude 走 CLI 凭据复用，token 由原 CLI 负责刷新
@@ -86,7 +77,7 @@ async def get_valid_token(auth: Dict[str, Any]) -> Tuple[str, Dict[str, str]]:
     return token, {}
 
 
-def get_valid_token_sync(auth: Dict[str, Any]) -> Tuple[str, Dict[str, str]]:
+def get_valid_token_sync(auth: Dict[str, Any], *, provider_id: str = "") -> Tuple[str, Dict[str, str]]:
     """同步版 get_valid_token，供同步代码路径（如 _headers）使用。
 
     在已有 event loop 中调用时，会在独立线程中运行协程。
@@ -95,43 +86,43 @@ def get_valid_token_sync(auth: Dict[str, Any]) -> Tuple[str, Dict[str, str]]:
         return "", {}
     try:
         asyncio.get_running_loop()
-        # 在已有 event loop 中 — 用独立线程运行协程
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, get_valid_token(auth)).result()
     except RuntimeError:
-        # 无 event loop — 直接 asyncio.run
-        return asyncio.run(get_valid_token(auth))
+        return asyncio.run(get_valid_token(auth, provider_id=provider_id))
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, get_valid_token(auth, provider_id=provider_id)).result()
 
 
-async def fetch_models(auth: Dict[str, Any]) -> list:
+async def fetch_models(auth: Dict[str, Any], *, provider_id: str = "") -> list:
     """动态发现订阅可用模型列表，返回 [{"id": ...}]。"""
     sub = auth.get("subscription")
-    if sub == "codex":
-        return await _codex_fetch_models(auth)
+    if sub == "chatgpt":
+        from .chatgpt import fetch_models as fetch_chatgpt_models
+        return await fetch_chatgpt_models(auth, provider_id=provider_id)
     if sub == "copilot":
         return await _copilot_fetch_models(auth)
     raise ValueError(f"Unknown subscription: {sub}")
 
 
-def fetch_models_sync(auth: Dict[str, Any]) -> list:
+def fetch_models_sync(auth: Dict[str, Any], *, provider_id: str = "") -> list:
     """同步版 fetch_models，供同步代码路径使用。"""
     if not auth.get("subscription"):
         return []
     try:
         asyncio.get_running_loop()
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, fetch_models(auth)).result()
     except RuntimeError:
-        return asyncio.run(fetch_models(auth))
+        return asyncio.run(fetch_models(auth, provider_id=provider_id))
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, fetch_models(auth, provider_id=provider_id)).result()
 
 
 async def query_quota(auth: Dict[str, Any]) -> Dict[str, Any]:
     """查询订阅额度。"""
     sub = auth.get("subscription")
-    if sub == "codex":
-        return await _codex_query_quota(auth)
+    if sub == "chatgpt":
+        from .chatgpt import USAGE_URL
+        return {"subscription": "chatgpt", "usage_url": USAGE_URL}
     if sub == "copilot":
         return await _copilot_query_quota(auth)
     if sub == "claude":
@@ -143,141 +134,7 @@ async def read_cli_credentials(subscription: str) -> Optional[Dict[str, Any]]:
     """从 CLI 工具的本地凭据文件读取，免登录复用。"""
     if subscription == "claude":
         return _read_claude_cli_credentials()
-    if subscription == "codex":
-        return _read_codex_cli_credentials()
     return None
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Codex (ChatGPT Plus/Pro)
-# ═══════════════════════════════════════════════════════════════════════════
-async def _codex_start_login() -> Dict[str, Any]:
-    """申请 device code，返回 handle。"""
-    resp = await _http_post_json(
-        CODEX_USERCODE_URL,
-        body={"client_id": CODEX_CLIENT_ID},
-    )
-    return {
-        "subscription": "codex",
-        "device_auth_id": resp["device_auth_id"],
-        "user_code": resp["user_code"],
-        "verification_uri": CODEX_VERIFICATION_URI,
-        "interval": resp.get("interval", 5),
-        "expires_at": int(time.time() * 1000) + resp.get("expires_in", 900) * 1000,
-    }
-
-
-async def _codex_poll_login(handle: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """轮询 device auth → 拿 authorization_code → 换 tokens → 解析 account_id。"""
-    now_ms = int(time.time() * 1000)
-    if now_ms >= handle["expires_at"]:
-        raise RuntimeError("Device code expired")
-
-    resp = await _http_post_json(
-        CODEX_TOKEN_POLL_URL,
-        body={
-            "device_auth_id": handle["device_auth_id"],
-            "user_code": handle["user_code"],
-        },
-    )
-    # 未完成时 OpenAI 返回 error 字段
-    if resp.get("error") or not resp.get("authorization_code"):
-        return None
-
-    auth_code = resp["authorization_code"]
-    code_verifier = resp.get("code_verifier", "")
-
-    tokens = await _http_post_json(
-        CODEX_OAUTH_TOKEN_URL,
-        body={
-            "grant_type": "authorization_code",
-            "code": auth_code,
-            "redirect_uri": CODEX_DEVICE_REDIRECT_URI,
-            "client_id": CODEX_CLIENT_ID,
-            "code_verifier": code_verifier,
-        },
-    )
-
-    claims = _decode_jwt_claims(tokens.get("id_token", ""))
-    auth_claim = claims.get("https://api.openai.com/auth") or {}
-    expires_at = now_ms + int(tokens.get("expires_in", 3600)) * 1000
-    return {
-        "type": "oauth",
-        "subscription": "codex",
-        "access": tokens["access_token"],
-        "refresh": tokens.get("refresh_token", ""),
-        "expires": expires_at,
-        "account_id": str(
-            auth_claim.get("chatgpt_account_id")
-            or claims.get("chatgpt_account_id")
-            or ""
-        ),
-        "account_name": str(claims.get("name") or claims.get("nickname") or ""),
-        "account_email": str(claims.get("email") or ""),
-    }
-
-
-async def _codex_get_valid_token(auth: Dict[str, Any]) -> Tuple[str, Dict[str, str]]:
-    """返回 Codex access_token + 订阅专用头。
-
-    Codex CLI token 实际有效期常超过 last_refresh + 8 天的保守估计，
-    refresh_token 失效时回退到原 access_token——由 API 401 判定真正过期。
-    """
-    if _should_refresh(auth):
-        try:
-            await _codex_refresh_token(auth)
-        except Exception:
-            if not auth.get("access"):
-                raise
-    return auth["access"], {
-        "ChatGPT-Account-Id": auth.get("account_id", ""),
-        "originator": CODEX_ORIGINATOR,
-        "client_version": CODEX_CLIENT_VERSION,
-    }
-
-
-async def _codex_refresh_token(auth: Dict[str, Any]) -> None:
-    """用 refresh_token 换新的 access_token，直接 mutate auth dict。"""
-    refresh = auth.get("refresh")
-    if not refresh:
-        raise RuntimeError("No refresh_token for Codex")
-    resp = await _http_post_json(
-        CODEX_OAUTH_TOKEN_URL,
-        body={
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-            "client_id": CODEX_CLIENT_ID,
-        },
-    )
-    auth["access"] = resp["access_token"]
-    if resp.get("refresh_token"):
-        auth["refresh"] = resp["refresh_token"]
-    auth["expires"] = int(time.time() * 1000) + int(resp.get("expires_in", 3600)) * 1000
-
-
-async def _codex_fetch_models(auth: Dict[str, Any]) -> list:
-    """GET https://chatgpt.com/backend-api/codex/models 拉取模型 catalog。"""
-    token, extra = await _codex_get_valid_token(auth)
-    url = f"{CODEX_API_BASE}/models?client_version={CODEX_CLIENT_VERSION}"
-    resp = await _http_get_json(url, token=token, extra_headers=extra)
-    return _parse_codex_models(resp)
-
-
-async def _codex_query_quota(auth: Dict[str, Any]) -> Dict[str, Any]:
-    """GET https://chatgpt.com/backend-api/wham/usage 查询额度。"""
-    token, _ = await _codex_get_valid_token(auth)
-    # wham/usage 只需要 Authorization + User-Agent + ChatGPT-Account-Id，
-    # 发 originator/client_version 会被 OpenAI 拒绝
-    headers = {
-        "User-Agent": "codex-cli",
-        "ChatGPT-Account-Id": auth.get("account_id", ""),
-    }
-    resp = await _http_get_json(
-        "https://chatgpt.com/backend-api/wham/usage",
-        token=token,
-        extra_headers=headers,
-    )
-    return _normalize_codex_quota(resp)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -435,62 +292,12 @@ async def _claude_query_quota(auth: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Codex CLI 凭据复用
-# ═══════════════════════════════════════════════════════════════════════════
-def _read_codex_cli_credentials() -> Optional[Dict[str, Any]]:
-    """读取 ~/.codex/auth.json，要求 auth_mode=='chatgpt'。
-
-    Codex CLI 的 access_token 有效期约 8 天；用 last_refresh (RFC3339) 推算 expires，
-    不主动刷新——只有真过期时才由 _should_refresh 触发。
-    """
-    import os
-    from datetime import datetime, timedelta
-    path = os.path.expanduser("~/.codex/auth.json")
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if data.get("auth_mode") != "chatgpt":
-            return None
-        tokens = data.get("tokens") or {}
-        if not tokens.get("access_token"):
-            return None
-        # Codex CLI token 有效期约 8 天；用 last_refresh 推算 expires
-        last_refresh = data.get("last_refresh") or ""
-        try:
-            dt = datetime.fromisoformat(last_refresh.replace("Z", "+00:00"))
-            expires = int((dt + timedelta(days=8)).timestamp() * 1000)
-        except Exception:
-            expires = int(time.time() * 1000) + 7 * 24 * 3600 * 1000
-        claims = _decode_jwt_claims(tokens.get("id_token", ""))
-        auth_claim = claims.get("https://api.openai.com/auth") or {}
-        return {
-            "type": "oauth",
-            "subscription": "codex",
-            "access": tokens["access_token"],
-            "refresh": tokens.get("refresh_token", ""),
-            "expires": expires,
-            "account_id": tokens.get("account_id", "") or str(
-                auth_claim.get("chatgpt_account_id")
-                or claims.get("chatgpt_account_id")
-                or ""
-            ),
-            "account_name": str(claims.get("name") or claims.get("nickname") or ""),
-            "account_email": str(claims.get("email") or ""),
-        }
-    except Exception as e:
-        logger.warning(f"读取 Codex CLI 凭据失败: {e}")
-        return None
-
-
-# ═══════════════════════════════════════════════════════════════════════════
 # 共用工具
 # ═══════════════════════════════════════════════════════════════════════════
 def _should_refresh(auth: Dict[str, Any]) -> bool:
     expires = auth.get("expires", 0)
     if not expires:
-        return True  # 未知过期时间，每次调用都刷新（codex CLI 复用场景）
+        return True
     return int(time.time() * 1000) + _EAGER_REFRESH_MS >= expires
 
 
@@ -503,25 +310,28 @@ def _http_request_with_error(req: urllib.request.Request) -> dict:
         status = e.code
         body = ""
         try:
-            body = e.read().decode("utf-8", errors="replace")[:500]
+            body = e.read().decode("utf-8", errors="replace")
         except Exception:
             pass
-        if status == 401:
-            raise SubscriptionError(f"认证失败，请重新登录 Codex 账号（{status}）", status=status)
-        if status == 403:
-            raise SubscriptionError(f"无权限访问 Codex 服务，请检查订阅状态（{status}）", status=status)
-        if status == 429:
-            raise SubscriptionError(f"Codex 请求过于频繁，请稍后重试（{status}）", status=status)
-        raise SubscriptionError(f"Codex 服务返回错误 {status}：{body or e.reason}", status=status)
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = {}
+        error = payload.get("error") or {}
+        code = error.get("code", "") if isinstance(error, dict) else str(error)
+        message = (
+            error.get("message") if isinstance(error, dict) else payload.get("error_description")
+        ) or payload.get("detail") or body or str(e.reason)
+        raise SubscriptionError(f"订阅服务请求失败（{status}）：{str(message)[:500]}", status=status, code=code)
     except urllib.error.URLError as e:
         reason = str(e.reason) if e.reason else str(e)
         if "timed out" in reason.lower():
-            raise SubscriptionError("无法连接到 Codex 服务：连接超时，请检查网络或使用代理", status=0)
+            raise SubscriptionError("订阅服务连接超时，请检查网络或代理", status=0)
         if "SSL" in reason or "ssl" in reason.lower() or "certificate" in reason.lower():
-            raise SubscriptionError("无法连接到 Codex 服务：SSL 握手失败，可能需要配置代理", status=0)
+            raise SubscriptionError("订阅服务安全连接失败，请检查证书或代理", status=0)
         if "getaddrinfo" in reason.lower() or "name" in reason.lower():
-            raise SubscriptionError("无法解析 Codex 服务域名，请检查 DNS 设置", status=0)
-        raise SubscriptionError(f"无法连接到 Codex 服务：{reason}", status=0)
+            raise SubscriptionError("无法解析订阅服务域名，请检查 DNS（域名系统）设置", status=0)
+        raise SubscriptionError(f"无法连接订阅服务：{reason}", status=0)
 
 
 async def _http_post_json(url: str, body: Dict[str, Any], token: Optional[str] = None, extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
@@ -578,11 +388,6 @@ def _decode_jwt_claims(token: str) -> Dict[str, Any]:
         return {}
 
 
-def _parse_codex_models(resp: Any) -> list:
-    """兼容 4 种 schema：data[]/models[]/models{}/裸数组。"""
-    return _parse_models_universal(resp)
-
-
 def _parse_copilot_models(resp: Any) -> list:
     """Copilot /models 响应：data[]，每条含 id/name/model_picker_enabled。"""
     entries = resp.get("data") if isinstance(resp, dict) else resp
@@ -600,43 +405,6 @@ def _parse_copilot_models(resp: Any) -> list:
             })
     models.sort(key=lambda m: m["id"])
     return models
-
-
-def _parse_models_universal(resp: Any) -> list:
-    """通用模型列表解析：data[]/models[]/models{}/裸数组 + id/slug/model/name 多字段。"""
-    entries: list = []
-    if isinstance(resp, dict):
-        entries = resp.get("data") or resp.get("models") or resp.get("items") or []
-        if isinstance(entries, dict):
-            entries = [{"id": k, **(v if isinstance(v, dict) else {})} for k, v in entries.items()]
-    elif isinstance(resp, list):
-        entries = resp
-
-    models = []
-    for entry in entries:
-        if isinstance(entry, str):
-            if entry.strip():
-                models.append({"id": entry.strip(), "owned_by": None})
-            continue
-        if not isinstance(entry, dict):
-            continue
-        model_id = entry.get("id") or entry.get("slug") or entry.get("model") or entry.get("name")
-        if not model_id:
-            continue
-        model = {
-            "id": str(model_id).strip(),
-            "owned_by": entry.get("owned_by") or entry.get("vendor"),
-        }
-        models.append(model)
-
-    seen = set()
-    unique = []
-    for m in models:
-        if m["id"] not in seen:
-            seen.add(m["id"])
-            unique.append(m)
-    unique.sort(key=lambda m: m["id"])
-    return unique
 
 
 def _normalize_github_domain(enterprise_domain: Optional[str]) -> str:
@@ -659,22 +427,6 @@ def _copilot_api_base(enterprise_domain: Optional[str]) -> str:
     return f"https://copilot-api.{domain}"
 
 
-def _normalize_codex_quota(resp: Dict[str, Any]) -> Dict[str, Any]:
-    """归一化 Codex wham/usage 响应。"""
-    rate_limit = resp.get("rate_limit") or {}
-    result: Dict[str, Any] = {"subscription": "codex", "windows": []}
-    for key in ("primary_window", "secondary_window"):
-        win = rate_limit.get(key)
-        if not win:
-            continue
-        result["windows"].append({
-            "tier": _window_label(win.get("limit_window_seconds", 0)),
-            "used_percent": win.get("used_percent", 0),
-            "reset_at": win.get("reset_at"),
-        })
-    return result
-
-
 def _normalize_copilot_quota(resp: Dict[str, Any]) -> Dict[str, Any]:
     """归一化 Copilot copilot_internal/user 响应。"""
     return {
@@ -690,19 +442,3 @@ def _normalize_claude_quota(resp: Dict[str, Any]) -> Dict[str, Any]:
         "subscription": "claude",
         "windows": resp,  # 直接返回 five_hour/seven_day/seven_day_opus/seven_day_sonnet 等
     }
-
-
-def _window_label(seconds: int) -> str:
-    """把 limit_window_seconds 映射为人类可读 tier 名。"""
-    if seconds <= 0:
-        return "unknown"
-    if seconds == 18000:
-        return "five_hour"
-    if seconds == 604800:
-        return "seven_day"
-    if seconds == 2592000:
-        return "30_day"
-    hours = seconds // 3600
-    if hours >= 24:
-        return f"{hours // 24}_day"
-    return f"{hours}_hour"

@@ -349,6 +349,18 @@ def create_proxy_router(
         methods=list(_PROXY_METHODS),
         name="proxy_server_api",
     )
+    # OAuth 浏览器导航没有应用连接头；仅此固定回调由服务器校验随机状态和授权码。
+    callback_handler = ProxyHandler(
+        resolve_endpoint, http_client, max_body_bytes=max_body_bytes,
+        connect_timeout=connect_timeout,
+    )
+
+    @router.get("/p/{profile_id}/auth/chatgpt/{provider_id}/callback")
+    async def chatgpt_callback(request: Request, profile_id: str, provider_id: str):
+        return await callback_handler(
+            request, profile_id, f"config/providers/{quote(provider_id, safe='')}/auth/callback",
+        )
+
     return router
 
 

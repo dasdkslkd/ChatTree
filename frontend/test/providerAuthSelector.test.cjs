@@ -7,7 +7,7 @@ const source = fs.readFileSync(
   'utf8',
 );
 
-assert.match(source, /value: 'api_key' \| 'codex' \| 'copilot' \| 'claude'/);
+assert.match(source, /value: 'api_key' \| 'chatgpt' \| 'copilot' \| 'claude'/);
 assert.match(source, /value=\{currentSubscription \|\| 'api_key'\}/);
 assert.match(source, /v === 'api_key' \? undefined/);
 assert.doesNotMatch(source, /opt\.value \|\| 'none'/);

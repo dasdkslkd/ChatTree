@@ -23,7 +23,36 @@ from .multimodal import to_openai_responses_content, standalone_tool_content
 
 
 class ProviderHTTPError(RetryableHTTPError):
-    pass
+    def __init__(self, status: int, body: str, headers=None):
+        super().__init__(status, body, headers)
+        try:
+            error = json.loads(body).get("error") or {}
+        except (ValueError, AttributeError):
+            error = {}
+        self.code = error.get("code", "") if isinstance(error, dict) else ""
+        messages = {
+            "subscription_sharing_usage_limit_exceeded": "ChatGPT 订阅或应用额度已达上限，请前往 https://chatgpt.com/settings/usage 查看",
+            "subscription_sharing_user_not_eligible": "当前 ChatGPT 账号或工作区不允许使用订阅额度",
+            "subscription_sharing_usage_unavailable": "ChatGPT 订阅额度暂时无法查询，请稍后重试",
+            "subscription_sharing_unsupported_capability": "ChatGPT 订阅不支持本次请求的能力，请检查模型和请求参数",
+        }
+        if self.code in messages:
+            self.args = (f"{messages[self.code]}（{self.code}）",)
+
+    @classmethod
+    def from_response(cls, response):
+        error = response.get("error") or {
+            "message": "模型输出未完整结束", "code": (response.get("incomplete_details") or {}).get("reason", "incomplete"),
+        }
+        status = {
+            "subscription_sharing_usage_limit_exceeded": 429,
+            "subscription_sharing_usage_unavailable": 503,
+            "subscription_sharing_user_unavailable": 503,
+            "subscription_sharing_user_not_eligible": 403,
+            "subscription_sharing_route_not_supported": 403,
+            "subscription_sharing_invalid_user": 401,
+        }.get(error.get("code"), 400)
+        return cls(status, json.dumps({"error": error}, ensure_ascii=False))
 
 
 class OpenAICompatibleProvider(BaseProvider):
@@ -139,7 +168,7 @@ class OpenAICompatibleProvider(BaseProvider):
         if not auth.get("subscription"):
             return None, {}
         from ...auth import get_valid_token_sync
-        return get_valid_token_sync(auth)
+        return get_valid_token_sync(auth, provider_id=self.route["provider_id"])
 
     def _headers(self, *, stream: bool = False) -> Dict[str, str]:
         headers = {
@@ -147,30 +176,24 @@ class OpenAICompatibleProvider(BaseProvider):
             "User-Agent": self.config.get("custom_user_agent") or "ChatTree",
         }
         token, extra = self._subscription_auth()
-        if token:
+        if token is not None:
             headers["Authorization"] = f"Bearer {token}"
             headers.update(extra)
         else:
             headers["Authorization"] = f"Bearer {self.config.get('api_key', 'ollama')}"
         if stream:
             headers["Accept"] = "text/event-stream"
-        if organization := self.config.get("organization"):
+        if (organization := self.config.get("organization")) and (self.config.get("auth") or {}).get("subscription") != "chatgpt":
             headers["OpenAI-Organization"] = organization
-        if project := self.config.get("project"):
+        if (project := self.config.get("project")) and (self.config.get("auth") or {}).get("subscription") != "chatgpt":
             headers["OpenAI-Project"] = project
-        # Codex 订阅要求 session-id header（codex CLI / opencode 均会发送）
-        auth = self.config.get("auth") or {}
-        if auth.get("subscription") == "codex":
-            import uuid
-            headers["session-id"] = str(uuid.uuid4())
         return headers
 
     def _url(self, path: str) -> str:
         auth = self.config.get("auth") or {}
         sub = auth.get("subscription")
-        # Codex 订阅强制走 chatgpt.com 后端（/v1/responses、/v1/chat/completions 都重写）
-        if sub == "codex" and path in ("/responses", "/chat/completions", "/v1/responses", "/v1/chat/completions"):
-            return "https://chatgpt.com/backend-api/codex/responses"
+        if sub == "chatgpt":
+            return "https://api.openai.com/v1/responses"
         # Copilot 订阅强制走 api.githubcopilot.com
         if sub == "copilot":
             enterprise = auth.get("enterprise_domain", "")
@@ -200,6 +223,22 @@ class OpenAICompatibleProvider(BaseProvider):
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if (self.config.get("auth") or {}).get("subscription") == "chatgpt":
+                    completed = None
+                    for line in resp:
+                        if not line.startswith(b"data: "):
+                            continue
+                        payload = line[6:].strip()
+                        if not payload or payload == b"[DONE]":
+                            continue
+                        event = json.loads(payload)
+                        if event.get("type") in {"response.failed", "response.incomplete", "error"}:
+                            raise ProviderHTTPError.from_response(event.get("response") or {"error": event})
+                        if event.get("type") == "response.completed":
+                            completed = event["response"]
+                    if completed is None:
+                        raise ConnectionError("响应流中断，未收到完成事件")
+                    return completed
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             error_body = exc.read().decode("utf-8", errors="replace")
@@ -605,6 +644,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 last_emitted_tool_calls = ""
                 attempt_had_output = False
                 finish_reason = None
+                response_completed = False
                 try:
                     async for event in self._iter_sse_events(
                         self.route["endpoint"],
@@ -624,10 +664,13 @@ class OpenAICompatibleProvider(BaseProvider):
                             return
 
                         event_type = event.get("type", "")
+                        if event_type == "error" and (self.config.get("auth") or {}).get("subscription") == "chatgpt":
+                            raise ProviderHTTPError.from_response({"error": event})
                         if event_type == "response.created":
                             continue
 
                         if event_type == "response.completed":
+                            response_completed = True
                             response = event.get("response") or {}
                             finish_reason = "stop"
                             for index, item in enumerate(response.get("output") or []):
@@ -710,6 +753,8 @@ class OpenAICompatibleProvider(BaseProvider):
 
                         if event_type in {"response.incomplete", "response.failed"}:
                             response = event.get("response") or {}
+                            if (self.config.get("auth") or {}).get("subscription") == "chatgpt":
+                                raise ProviderHTTPError.from_response(response)
                             if usage := response.get("usage"):
                                 usage_info = usage_from_openai(usage)
                                 total_tokens = usage_total(usage_info, total_tokens)
@@ -801,6 +846,8 @@ class OpenAICompatibleProvider(BaseProvider):
                             event_type="content_delta",
                             text=content,
                         )
+                    if (self.config.get("auth") or {}).get("subscription") == "chatgpt" and not response_completed:
+                        raise ConnectionError("响应流中断，未收到完成事件")
                     if finish_reason is None and not attempt_had_output:
                         raise ConnectionError("upstream stream ended without finish_reason or output")
                     break
@@ -956,7 +1003,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 async for line in iter_sse_lines(
                     self._url(path),
                     self._clean_payload(body),
-                    self._headers(stream=True),
+                    await asyncio.to_thread(self._headers, stream=True),
                     self.config,
                     ProviderHTTPError,
                     stream_controller,
@@ -1120,12 +1167,23 @@ class OpenAICompatibleProvider(BaseProvider):
             request_kwargs["tools"] = [self._openai_tool_to_responses_tool(tool) for tool in tools]
             if tool_choice and tool_choice != "auto":
                 request_kwargs["tool_choice"] = tool_choice
-        # Codex 订阅要求 store=false（参考 codex CLI），且不支持 max_output_tokens 和 temperature（参考 opencode）
+        # ChatGPT 订阅使用公开响应接口，参数与工具格式遵守该授权的支持范围。
         auth = self.config.get("auth") or {}
-        if auth.get("subscription") == "codex":
+        if auth.get("subscription") == "chatgpt":
+            request_kwargs = self._clean_payload(request_kwargs)
             request_kwargs["store"] = False
-            request_kwargs.pop("max_output_tokens", None)
-            request_kwargs.pop("temperature", None)
+            request_kwargs["stream"] = True
+            for field in (
+                "background", "conversation", "max_output_tokens", "max_tool_calls", "metadata",
+                "moderation", "multi_agent", "prompt", "prompt_cache_retention", "safety_identifier",
+                "temperature", "top_logprobs", "top_p", "truncation", "user", "previous_response_id",
+            ):
+                request_kwargs.pop(field, None)
+            if tools:
+                request_kwargs["tools"] = [{
+                    "type": "namespace", "name": "chattree", "description": "ChatTree 本地工具",
+                    "tools": request_kwargs["tools"],
+                }]
         return request_kwargs
 
     def _should_retry_responses_without_temperature(self, request_kwargs: Dict[str, Any]) -> bool:
@@ -1166,6 +1224,7 @@ class OpenAICompatibleProvider(BaseProvider):
                         "call_id": tool_call.get("id"),
                         "name": fn.get("name"),
                         "arguments": fn.get("arguments") or "{}",
+                        **({"namespace": "chattree"} if (self.config.get("auth") or {}).get("subscription") == "chatgpt" else {}),
                     })
                 continue
             if role == "tool":
@@ -1358,7 +1417,7 @@ class OpenAICompatibleProvider(BaseProvider):
         if auth.get("subscription"):
             from ...auth import fetch_models_sync
             try:
-                models = fetch_models_sync(auth)
+                models = fetch_models_sync(auth, provider_id=self.route["provider_id"])
                 return [m["id"] for m in models]
             except Exception as e:
                 logger.error(f"获取订阅模型列表失败: {e}")

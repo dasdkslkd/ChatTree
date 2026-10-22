@@ -44,7 +44,7 @@ class ModelManager:
     def __init__(self):
         self.provider_instances: Dict[Tuple[str, str, bool], BaseProvider] = {}
         self._detected_routes: Dict[
-            Tuple[str, str, str], Tuple[ModelRoute, str]
+            Tuple[str, str, str, str], Tuple[ModelRoute, str]
         ] = {}
         self.model_list: Dict[str, List[str]] = {}
         for provider_id, provider_config in cfg.get_all_providers().items():
@@ -58,11 +58,12 @@ class ModelManager:
         if not provider_config.get("enabled", False):
             raise ModelRouteError(f"供应商 {provider_id} 未启用")
         base_url = str(provider_config.get("base_url") or "").rstrip("/")
-        detected = self._detected_routes.get((provider_id, model_name, base_url))
+        cache_key = (provider_id, model_name, base_url, (provider_config.get("auth") or {}).get("subscription", ""))
+        detected = self._detected_routes.get(cache_key)
         if detected:
             return detected[0]
         route, resolved_base = self._resolve_route(provider_config, provider_id, model_name)
-        self._detected_routes[(provider_id, model_name, base_url)] = (route, resolved_base)
+        self._detected_routes[cache_key] = (route, resolved_base)
         return route
 
     def get_model_metadata(self, provider_id: str, model_name: str) -> ModelMetadata:
@@ -87,7 +88,7 @@ class ModelManager:
         if not provider_config.get("enabled", False):
             raise ModelRouteError(f"供应商 {provider} 未启用")
         base_url = str(provider_config.get("base_url") or "").rstrip("/")
-        cache_key = (provider, model, base_url)
+        cache_key = (provider, model, base_url, (provider_config.get("auth") or {}).get("subscription", ""))
         with profiler.span("model.route_resolve"):
             detected = self._detected_routes.get(cache_key)
             if detected:
@@ -137,6 +138,10 @@ class ModelManager:
         model: str,
     ) -> Tuple[ModelRoute, str]:
         """路由优先级：持久化探测结果 > 供应商级 api_format > 模型元数据默认。"""
+        if (provider_config.get("auth") or {}).get("subscription") == "chatgpt":
+            return self._route_from_entry(provider, model, {
+                "protocol": ModelProtocol.OPENAI_RESPONSES.value,
+            }), "https://api.openai.com/v1"
         entry = (provider_config.get("model_routes") or {}).get(model)
         if isinstance(entry, dict) and entry.get("protocol"):
             route = self._route_from_entry(provider, model, entry)
@@ -159,6 +164,8 @@ class ModelManager:
         provider_config = cfg.get_provider_config(provider)
         if provider_config is None:
             return route, ""
+        if (provider_config.get("auth") or {}).get("subscription") == "chatgpt":
+            return route, "https://api.openai.com/v1"
         return self._probe_api_format(provider_config, route, model)
 
     def _probe_api_format(
@@ -375,7 +382,7 @@ class ModelManager:
         if auth.get("subscription"):
             from ..auth import fetch_models_sync
 
-            models = fetch_models_sync(auth)
+            models = fetch_models_sync(auth, provider_id=provider)
             ids = [item["id"] for item in models]
             self.model_list[provider] = ids
             provider_config["models"] = ids

@@ -1,7 +1,10 @@
 # backend/api/routes/config.py
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse, Response
+from html import escape
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Literal
+from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from ...core.capabilities.bootstrap import build_runtime_config_with_plugin_mcp
 from ...core.agents import AgentMailbox, AgentRuntime
@@ -77,6 +80,7 @@ class AddProviderRequest(BaseModel):
 class SubscriptionLoginRequest(BaseModel):
     subscription: str
     enterprise_domain: Optional[str] = None
+    redirect_uri: str = ""
 
 
 class SubscriptionPollRequest(BaseModel):
@@ -514,13 +518,25 @@ async def start_provider_login(
     request: SubscriptionLoginRequest,
     config_manager: Config = Depends(get_config_manager),
 ):
-    """启动订阅 OAuth 登录，返回 verification_uri + user_code + handle。"""
+    """启动订阅登录，返回浏览器授权地址或设备码。"""
     try:
+        pc = config_manager.data.get("provider", {}).get(provider_id)
+        if pc is None:
+            raise HTTPException(status_code=404, detail=f"提供商 {provider_id} 不存在")
+        host_id = ""
+        if request.subscription == "chatgpt":
+            host_id = config_manager.data.setdefault("chatgpt_host_id", f"urn:uuid:{uuid4()}")
+            config_manager.save()
         handle = await sub_mod.start_login(
             request.subscription,
             enterprise_domain=request.enterprise_domain,
+            provider_id=provider_id,
+            auth=pc.get("auth") if (pc.get("auth") or {}).get("subscription") == "chatgpt" else {},
+            host_id=host_id, redirect_uri=request.redirect_uri,
         )
         return handle
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -535,7 +551,7 @@ async def poll_provider_login(
 ):
     """轮询登录结果；成功则写入 cfg.data['provider'][id]['auth']。"""
     try:
-        auth = await sub_mod.poll_login(request.subscription, request.handle)
+        auth = await sub_mod.poll_login(request.subscription, request.handle, provider_id=provider_id)
         if auth is None:
             return {"status": "pending"}
         if provider_id not in config_manager.data.get("provider", {}):
@@ -550,13 +566,52 @@ async def poll_provider_login(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.get(
+    "/config/providers/{provider_id}/auth/callback", response_class=Response,
+    responses={200: {"content": {"text/html": {"schema": {"type": "string"}}}}},
+)
+async def complete_chatgpt_login(
+    provider_id: str,
+    request: Request,
+    config_manager: Config = Depends(get_config_manager),
+):
+    """浏览器回调由启动器转发；随机状态和校验材料由所属服务器验证。"""
+    from ...core.auth import chatgpt
+    try:
+        if provider_id not in config_manager.data.get("provider", {}):
+            raise ValueError("授权对应的供应商已不存在")
+        auth = await chatgpt.complete_login(provider_id, dict(request.query_params))
+        config_manager.data["provider"][provider_id]["auth"] = auth
+        config_manager.save()
+        cfg.data = config_manager.data
+        message = "授权完成，可以返回 ChatTree。" if chatgpt.PLAN_SCOPE in auth["scopes"] else "登录完成，尚未允许使用订阅额度。请返回 ChatTree 继续授权。"
+        status = 200
+    except Exception as exc:
+        message, status = str(exc), 400
+    return HTMLResponse(
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<title>ChatGPT 授权</title><main style="max-width:36rem;margin:15vh auto;padding:2rem;font-family:system-ui">'
+        f'<h1>ChatGPT 授权</h1><p>{escape(message)}</p></main></html>',
+        status_code=status, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
+@router.post("/config/providers/{provider_id}/auth/cancel")
+async def cancel_provider_login(provider_id: str, request: SubscriptionPollRequest):
+    if request.subscription == "chatgpt":
+        from ...core.auth import chatgpt
+        chatgpt.cancel_login(provider_id, request.handle)
+    return {"status": "ok"}
+
+
 @router.post("/config/providers/{provider_id}/auth/cli-import")
 async def import_cli_credentials(
     provider_id: str,
     request: CliImportRequest,
     config_manager: Config = Depends(get_config_manager),
 ):
-    """从 CLI 工具的本地凭据文件导入（Claude/Codex）。"""
+    """从 Claude 命令行工具的本地凭据文件导入。"""
     try:
         auth = await sub_mod.read_cli_credentials(request.subscription)
         if auth is None:
@@ -601,7 +656,7 @@ async def refresh_provider_models(
     auth = pc.get("auth") or {}
     try:
         if auth.get("subscription"):
-            models = await sub_mod.fetch_models(auth)
+            models = await sub_mod.fetch_models(auth, provider_id=provider_id)
             ids = [m["id"] for m in models]
         else:
             from ...core.model.providers.model_fetch import fetch_models
@@ -612,7 +667,7 @@ async def refresh_provider_models(
                 custom_user_agent=pc.get("custom_user_agent"),
             )
             ids = [m["id"] for m in models]
-        if ids:
+        if ids or auth.get("subscription") == "chatgpt":
             pc["models"] = ids
             config_manager.save()
             cfg.data = config_manager.data

@@ -1,6 +1,7 @@
 # config.py - 配置管理（动态提供商）
 import os
 import json
+import tempfile
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from backend.core.home import resolve_chattree_home
@@ -123,10 +124,20 @@ class Config:
         }
 
     def _save_data(self, data: Dict[str, Any]):
-        """直接写入指定数据"""
+        """原子替换配置，避免轮换后的订阅凭据被部分写入。"""
         os.makedirs(os.path.dirname(self.config_path) or '.', exist_ok=True)
-        with open(self.config_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w', encoding='utf-8', newline='\n',
+                dir=os.path.dirname(self.config_path) or '.', delete=False,
+            ) as f:
+                temporary = f.name
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(temporary, self.config_path)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
 
     def save(self):
         """保存当前配置到磁盘"""

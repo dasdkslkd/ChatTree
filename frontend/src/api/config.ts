@@ -1,11 +1,11 @@
-import { apiClient } from './client';
+import { apiClient, profileContext } from './client';
 import type { BuiltinWebStatus, ConfigData, ConfigUpdateRequest, AddProviderRequest, ToolInventoryStatus, CapabilityInventory, ProjectCapabilityConfig, ProjectSettingsResponse } from '../types/model';
 
-// 订阅登录 handle（device code flow 返回）
+// 订阅登录句柄；ChatGPT 使用浏览器回调，Copilot 使用设备码。
 export interface SubscriptionLoginHandle {
   subscription: string;
   verification_uri: string;
-  user_code: string;
+  user_code?: string;
   interval: number;
   expires_at: number;
   [key: string]: unknown;
@@ -48,11 +48,22 @@ export const configApi = {
     subscription: string,
     enterpriseDomain?: string,
   ): Promise<SubscriptionLoginHandle> => {
+    const callback = new URL(
+      `/p/${encodeURIComponent(profileContext.profileId)}/auth/chatgpt/${encodeURIComponent(providerId)}/callback`,
+      window.location.origin,
+    );
+    callback.hostname = '127.0.0.1';
     const response = await apiClient.post(
       `/config/providers/${encodeURIComponent(providerId)}/auth/login`,
-      { subscription, enterprise_domain: enterpriseDomain },
+      { subscription, enterprise_domain: enterpriseDomain, redirect_uri: callback.href },
     );
     return response.data;
+  },
+
+  cancelSubscriptionLogin: async (providerId: string, handle: SubscriptionLoginHandle): Promise<void> => {
+    await apiClient.post(`/config/providers/${encodeURIComponent(providerId)}/auth/cancel`, {
+      subscription: handle.subscription, handle,
+    });
   },
 
   // 轮询订阅登录结果

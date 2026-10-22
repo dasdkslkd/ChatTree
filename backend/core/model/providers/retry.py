@@ -143,6 +143,8 @@ def classify_retry_error(error: BaseException, policy: RetryPolicy | None = None
     status = getattr(error, "status", None)
     if isinstance(status, int):
         retry_after = _retry_after_seconds(getattr(error, "headers", None))
+        if getattr(error, "code", "") == "subscription_sharing_usage_limit_exceeded":
+            return RetryDecision(False, "rate_limit", status, retry_after)
         if status in RETRYABLE_HTTP_STATUSES:
             if status == 429 or status == 529:
                 category = "rate_limit"
