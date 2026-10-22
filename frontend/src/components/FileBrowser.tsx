@@ -17,7 +17,7 @@ import { useThemeStore } from '../store/themeStore';
 import { MarkdownView } from './markdown/MarkdownView';
 import { SyntaxHighlighter, oneDark, oneLight } from './markdown/languages';
 import { Button } from './ui/button';
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { Input } from './ui/input';
 import { TextTooltip } from './ui/text-tooltip';
 import { FileContextMenu, type ContextMenuItem } from './FileContextMenu';
@@ -444,15 +444,17 @@ export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
                     }}
                   >
                     <span className="truncate">{file.name}</span>
-                    <span
-                      role="button"
-                      tabIndex={-1}
-                      onClick={(event) => { event.stopPropagation(); closeFile(file.path); }}
-                      aria-label={`关闭 ${file.name}`}
-                      className="shrink-0 rounded opacity-0 hover:bg-[var(--bg-button-tertiary-hover)] group-hover:opacity-100"
-                    >
-                      <X className="h-3 w-3" style={{ color: 'var(--fg-tertiary)' }} />
-                    </span>
+                    <TextTooltip content={`关闭 ${file.name}`}>
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        onClick={(event) => { event.stopPropagation(); closeFile(file.path); }}
+                        aria-label={`关闭 ${file.name}`}
+                        className="shrink-0 rounded opacity-0 hover:bg-[var(--bg-button-tertiary-hover)] group-hover:opacity-100"
+                      >
+                        <X className="h-3 w-3" style={{ color: 'var(--fg-tertiary)' }} />
+                      </span>
+                    </TextTooltip>
                   </button>
                 </TextTooltip>
               );
@@ -462,15 +464,17 @@ export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
             )}
           </div>
         </div>
-        <Button
-          variant={treeOpen ? 'secondary' : 'ghost'}
-          size="icon-sm"
-          className="mx-1 shrink-0"
-          onClick={() => setTreeOpen((open) => !open)}
-          aria-label="切换文件树"
-        >
-          <FolderTree className="h-4 w-4" />
-        </Button>
+        <TextTooltip content="切换文件树">
+          <Button
+            variant={treeOpen ? 'secondary' : 'ghost'}
+            size="icon-sm"
+            className="mx-1 shrink-0"
+            onClick={() => setTreeOpen((open) => !open)}
+            aria-label="切换文件树"
+          >
+            <FolderTree className="h-4 w-4" />
+          </Button>
+        </TextTooltip>
       </div>
 
       {/* 主体：左侧文件查看 + 右侧文件树，中间分割线可拖动 */}
@@ -526,16 +530,16 @@ export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
         open={!!deleteTarget}
         onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
       >
-        <DialogContent>
+        <DialogContent className="max-w-[420px]">
           <DialogHeader>
             <DialogTitle>删除确认</DialogTitle>
+            <DialogDescription>
+              确定删除「{deleteTarget?.name}」吗？此操作不可撤销。
+            </DialogDescription>
           </DialogHeader>
-          <div className="text-sm" style={{ color: 'var(--fg-85)' }}>
-            确定删除「{deleteTarget?.name}」吗？此操作不可撤销。
-          </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteTarget(null)}>取消</Button>
-            <Button onClick={confirmDelete} disabled={busy}>删除</Button>
+            <Button variant="destructive" onClick={confirmDelete} disabled={busy}>删除</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

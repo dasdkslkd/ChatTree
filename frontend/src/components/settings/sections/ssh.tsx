@@ -1,8 +1,8 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
-import { Loader2, Save, Link2, RefreshCw } from 'lucide-react';
+import { InlineConfirmTextarea } from '@/components/ui/inline-confirm-input';
+import { Loader2, Link2, RefreshCw } from 'lucide-react';
 import { toast } from '@/utils/toast';
 import { createLauncherApi, type LauncherProfileStatus } from '@/api/launcher';
 import { ChatTreeApiError } from '@/api/errors';
@@ -62,10 +62,13 @@ export function SshHostsSection() {
 
   useEffect(() => { void load(); }, [load]);
 
-  const handleSave = async () => {
+  const handleSaveText = async (next: string) => {
+    if (saving) return;
+    setSaving(true);
+    const previous = text;
+    setText(next);
     try {
-      setSaving(true);
-      const snapshot = await launcher.saveSshConfig(text);
+      const snapshot = await launcher.saveSshConfig(next);
       setPath(snapshot.path);
       setText(snapshot.text);
       setHosts(snapshot.hosts);
@@ -73,6 +76,7 @@ export function SshHostsSection() {
       await refreshStatuses(snapshot.hosts);
       toast.success('SSH config 已保存');
     } catch {
+      setText(previous);
       toast.error('保存 SSH config 失败');
     } finally {
       setSaving(false);
@@ -154,14 +158,12 @@ export function SshHostsSection() {
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-3">
             <Label className="text-sm" style={{ color: 'var(--fg-85)' }}>~/.ssh/config</Label>
-            <Button size="sm" onClick={handleSave} disabled={saving}>
-              {saving ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
-              保存
-            </Button>
+            {saving && <span className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>保存中...</span>}
           </div>
-          <Textarea
+          <InlineConfirmTextarea
             value={text}
-            onChange={(event) => setText(event.target.value)}
+            onConfirm={handleSaveText}
+            disabled={saving}
             className="min-h-[220px] resize-y font-mono text-xs leading-relaxed"
             spellCheck={false}
           />

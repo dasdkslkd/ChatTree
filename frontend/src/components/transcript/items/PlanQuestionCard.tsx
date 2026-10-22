@@ -1,4 +1,5 @@
 import { Check, Loader2, MessageSquare } from 'lucide-react';
+import { cn } from '@/lib/utils';
 import type { PlanQuestionItem, TranscriptPlanQuestionAnswerHandler } from '../../../types/transcript';
 
 export function PlanQuestionCard({
@@ -70,20 +71,22 @@ export function PlanQuestionCard({
                   {options.map((option, optionIndex) => {
                     const label = (option.label || '').trim();
                     if (!label) return null;
+                    const selected = drafts[index].trim() === label;
                     return (
                       <button
                         key={`${label}-${optionIndex}`}
                         type="button"
-                        className="inline-flex min-h-7 max-w-full items-center justify-start gap-1 rounded-md border px-2 py-1 text-left text-xs transition-colors"
-                        style={{
-                          borderColor: 'var(--border)',
-                          background: 'var(--bg-button-secondary)',
-                          color: 'var(--fg-85)',
-                        }}
+                        className={cn(
+                          'inline-flex min-h-7 max-w-full items-center justify-start gap-1 rounded-md border px-2 py-1 text-left text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed',
+                          selected
+                            ? 'border-[var(--icon-accent)] bg-[var(--accent-soft)]'
+                            : 'bg-[var(--bg-button-secondary)] hover:bg-[var(--bg-button-tertiary-hover)]',
+                        )}
+                        style={{ color: 'var(--fg-85)' }}
                         onClick={() => setDraft(index, label)}
                         disabled={planActionPending !== null}
                       >
-                        {drafts[index].trim() === label ? <Check className="h-3.5 w-3.5 shrink-0" /> : <span className="h-3.5 w-3.5 shrink-0" />}
+                        {selected ? <Check className="h-3.5 w-3.5 shrink-0" /> : <span className="h-3.5 w-3.5 shrink-0" />}
                         <span className="min-w-0 truncate">{label}</span>
                       </button>
                     );
@@ -112,11 +115,8 @@ export function PlanQuestionCard({
             {planErrorByItem[item.id] && <div className="text-xs" style={{ color: 'var(--destructive)' }}>{planErrorByItem[item.id]}</div>}
             <button
               type="button"
-              className="inline-flex h-7 w-fit items-center gap-1 rounded-md px-2 text-xs transition-colors"
-              style={{
-                background: 'var(--bg-button-secondary)',
-                color: 'var(--fg-85)',
-              }}
+              className="inline-flex h-7 w-fit items-center gap-1 rounded-md px-2 text-xs transition-colors bg-[var(--bg-button-secondary)] hover:bg-[var(--bg-button-tertiary-hover)] disabled:opacity-50 disabled:cursor-not-allowed"
+              style={{ color: 'var(--fg-85)' }}
               onClick={() => { void submit(); }}
               disabled={planActionPending !== null || !allAnswered}
             >

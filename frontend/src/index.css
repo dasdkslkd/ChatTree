@@ -732,6 +732,11 @@
   gap: 5px;
 }
 
+.view-toggle-btn:hover:not(.is-active) {
+  background: var(--bg-button-tertiary-hover);
+  color: var(--fg-secondary);
+}
+
 .view-toggle-btn.is-active {
   background: var(--bg-surface);
   color: var(--fg-85);
@@ -951,6 +956,16 @@
   color: var(--fg-secondary);
 }
 
+.queue-steer-btn {
+  background: var(--accent-soft);
+  color: var(--icon-accent);
+  transition: background-color var(--transition-basic);
+}
+
+.queue-steer-btn:hover:not(:disabled) {
+  background: var(--bg-button-tertiary-hover);
+}
+
 .composer-model {
   max-width: 240px;
   color: var(--fg-85);
@@ -968,6 +983,15 @@
 
 .chip-remove:hover {
   color: var(--accent-red);
+}
+
+/* 输入框内的圆形终止按钮。 */
+.composer-stop {
+  transition: filter var(--transition-basic);
+}
+
+.composer-stop:hover {
+  filter: brightness(0.92);
 }
 
 /* 输入框内的圆形发送按钮。 */

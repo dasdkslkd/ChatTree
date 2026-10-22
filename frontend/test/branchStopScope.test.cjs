@@ -6,6 +6,10 @@ const { test } = require('node:test');
 const { renderToStaticMarkup } = require('react-dom/server');
 const { Square, ArrowUp, Loader2 } = require('lucide-react');
 
+function TextTooltip({ children }) {
+  return children;
+}
+
 const mainPage = fs.readFileSync(path.join(__dirname, '../src/pages/MainPage.tsx'), 'utf8');
 const stopHandlerMatch = mainPage.match(/const handleStopStreaming = useCallback\(\(\) => \{[\s\S]*?\n  \}, \[/);
 
@@ -67,6 +71,7 @@ const keyboardEffect = findNodes(pageSource, (node) => ts.isCallExpression(node)
 const inputDeclarations = findNodes(inputSource, ts.isVariableDeclaration);
 const inputStart = inputDeclarations.find((node) => node.name.getText(inputSource) === 'inputDisabled').parent.parent.getStart(inputSource);
 const inputEnd = inputDeclarations.find((node) => node.name.getText(inputSource) === 'referNodeCandidates').parent.parent.getStart(inputSource);
+const sendLabelDeclaration = inputDeclarations.find((node) => node.name.getText(inputSource) === 'sendLabel');
 const buttonExpression = findNodes(inputSource, (node) => ts.isConditionalExpression(node)
   && node.getText(inputSource).includes('aria-label="终止生成"'));
 assert.equal(buttonExpression.length, 1, '发送和停止应共用唯一控制区');
@@ -116,13 +121,15 @@ function harness(runs, tip = 'leaf') {
     },
     render(value = '', index = 1, defaultFollowUpMode = 'queue') {
       const modeDeclaration = inputDeclarations.find((node) => node.name.getText(inputSource) === 'followUpMode');
-      const element = execute(`const ${modeDeclaration.getText(inputSource)};\n${inputSource.text.slice(inputStart, inputEnd)}\nreturn <>${textarea.getText(inputSource)}{${buttonExpression[0].getText(inputSource)}}</>;`, {
+      const element = execute(`const ${modeDeclaration.getText(inputSource)};\nconst ${sendLabelDeclaration.getText(inputSource)};\n${inputSource.text.slice(inputStart, inputEnd)}\nreturn <>${textarea.getText(inputSource)}{${buttonExpression[0].getText(inputSource)}}</>;`, {
         ...controls[index], value, isSending: false, variant: 'dock', textareaRef: { current: null },
         defaultFollowUpMode, followUpOverride: null, slashRegistry: { match: (text) => text.startsWith('/') ? {} : null },
-        cn: (...classes) => classes.filter(Boolean).join(' '), Square, ArrowUp, Loader2,
+        cn: (...classes) => classes.filter(Boolean).join(' '), Square, ArrowUp, Loader2, TextTooltip,
         handleSend: () => sent.push(value),
       });
-      return { html: renderToStaticMarkup(element), button: element.props.children[1] };
+      const control = element.props.children[1];
+      const button = control?.type === TextTooltip ? control.props.children : control;
+      return { html: renderToStaticMarkup(element), button };
     },
   };
 }

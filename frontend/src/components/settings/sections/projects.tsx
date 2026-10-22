@@ -12,7 +12,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import {
   FolderOpen, Sparkles, Link2, Bot, History, Trash2,
-  Loader2, Save, RefreshCw,
+  Loader2, RefreshCw,
   type LucideIcon,
 } from 'lucide-react';
 import { toast } from '@/utils/toast';
@@ -85,8 +85,26 @@ export function ProjectsSection() {
   const agentNames = (inventory?.agents || []).map(agent => agent.name).sort((a, b) => a.localeCompare(b));
   const mcpServerNames = Array.from(new Set((mcpStatus?.mcp_servers || []).map(server => server.name))).sort((a, b) => a.localeCompare(b));
 
-  const updateDraft = (updater: (current: ProjectCapabilityConfig) => ProjectCapabilityConfig) => {
-    setDraft(current => updater(current || {}));
+  const persistProject = async (next: ProjectCapabilityConfig) => {
+    if (!selectedProject || saving) return;
+    setSaving(true);
+    const previous = draft;
+    setDraft(next);
+    try {
+      await configApi.updateProject(selectedProject.path, {
+        ...next,
+        label: next.label || selectedProject.label,
+      });
+      setProjects(current => current.map(project =>
+        project.path === selectedProject.path ? { ...project, config: next } : project,
+      ));
+      window.dispatchEvent(new Event('chattree-projects-updated'));
+    } catch (err) {
+      setDraft(previous);
+      toast.error('保存失败: ' + (err instanceof Error ? err.message : ''));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const setAllowlistItem = (
@@ -95,13 +113,12 @@ export function ProjectsSection() {
     name: string,
     enabled: boolean,
   ) => {
-    updateDraft(current => {
-      const base = current[key] == null ? allNames : current[key] || [];
-      const next = new Set(base);
-      if (enabled) next.add(name);
-      else next.delete(name);
-      return { ...current, [key]: allNames.filter(item => next.has(item)) };
-    });
+    if (!draft) return;
+    const base = draft[key] == null ? allNames : draft[key] || [];
+    const next = new Set(base);
+    if (enabled) next.add(name);
+    else next.delete(name);
+    void persistProject({ ...draft, [key]: allNames.filter(item => next.has(item)) });
   };
 
   const setAllowlistAll = (
@@ -109,25 +126,8 @@ export function ProjectsSection() {
     allNames: string[],
     enabled: boolean,
   ) => {
-    updateDraft(current => ({ ...current, [key]: enabled ? [...allNames] : [] }));
-  };
-
-  const handleSaveProject = async () => {
-    if (!selectedProject || !draft) return;
-    try {
-      setSaving(true);
-      await configApi.updateProject(selectedProject.path, {
-        ...draft,
-        label: draft.label || selectedProject.label,
-      });
-      toast.success('项目配置已保存');
-      window.dispatchEvent(new Event('chattree-projects-updated'));
-      await loadProjects();
-    } catch (err) {
-      toast.error('保存失败: ' + (err instanceof Error ? err.message : ''));
-    } finally {
-      setSaving(false);
-    }
+    if (!draft) return;
+    void persistProject({ ...draft, [key]: enabled ? [...allNames] : [] });
   };
 
   const handleDeleteHistory = async () => {
@@ -219,10 +219,13 @@ export function ProjectsSection() {
                   <h1 className="truncate text-2xl font-semibold" style={{ color: 'var(--fg-85)' }}>{selectedProject.label}</h1>
                   <p className="mt-1 truncate text-sm" style={{ color: 'var(--fg-secondary)' }}>{selectedProject.path}</p>
                 </div>
-                <Button variant="outline" size="sm" onClick={loadProjects} disabled={saving}>
-                  <RefreshCw className="h-3.5 w-3.5 mr-1" />
-                  刷新
-                </Button>
+                <div className="flex items-center gap-2">
+                  {saving && <span className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>保存中...</span>}
+                  <Button variant="outline" size="sm" onClick={loadProjects} disabled={saving}>
+                    <RefreshCw className="h-3.5 w-3.5 mr-1" />
+                    刷新
+                  </Button>
+                </div>
               </div>
             </div>
 
@@ -236,7 +239,8 @@ export function ProjectsSection() {
                     </div>
                     <Switch
                       checked={draft.visible !== false}
-                      onCheckedChange={(checked) => updateDraft(current => ({ ...current, visible: checked }))}
+                      onCheckedChange={(checked) => void persistProject({ ...draft, visible: checked })}
+                      disabled={saving}
                     />
                   </div>
                 </div>
@@ -249,6 +253,7 @@ export function ProjectsSection() {
                   emptyText="暂无可配置 Skill"
                   onToggle={(name, enabled) => setAllowlistItem('enabled_skills', skillNames, name, enabled)}
                   onSetAll={(enabled) => setAllowlistAll('enabled_skills', skillNames, enabled)}
+                  disabled={saving}
                 />
                 <ProjectAllowlistPanel
                   title="MCP"
@@ -258,6 +263,7 @@ export function ProjectsSection() {
                   emptyText="暂无已发现 MCP Server"
                   onToggle={(name, enabled) => setAllowlistItem('enabled_mcp_servers', mcpServerNames, name, enabled)}
                   onSetAll={(enabled) => setAllowlistAll('enabled_mcp_servers', mcpServerNames, enabled)}
+                  disabled={saving}
                 />
                 <ProjectAllowlistPanel
                   title="Agent"
@@ -267,6 +273,7 @@ export function ProjectsSection() {
                   emptyText="暂无可配置 Agent"
                   onToggle={(name, enabled) => setAllowlistItem('enabled_agents', agentNames, name, enabled)}
                   onSetAll={(enabled) => setAllowlistAll('enabled_agents', agentNames, enabled)}
+                  disabled={saving}
                 />
 
                 <div className="rounded-xl p-4" style={{ border: '0.5px solid var(--border)' }}>
@@ -278,7 +285,8 @@ export function ProjectsSection() {
                   </div>
                   <DevEnvironmentEditor
                     value={draft.dev_environment || {}}
-                    onChange={(next) => updateDraft(current => ({ ...current, dev_environment: next }))}
+                    onChange={(next) => void persistProject({ ...draft, dev_environment: next })}
+                    disabled={saving}
                   />
                 </div>
 
@@ -329,13 +337,6 @@ export function ProjectsSection() {
               </div>
             </div>
 
-            <div className="flex-shrink-0 flex justify-end gap-2 px-6 pb-5">
-              <Button variant="outline" onClick={loadProjects} disabled={saving}>重置</Button>
-              <Button onClick={handleSaveProject} disabled={saving}>
-                {saving ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
-                保存
-              </Button>
-            </div>
           </>
         )}
       </div>
@@ -387,6 +388,7 @@ function ProjectAllowlistPanel({
   emptyText,
   onToggle,
   onSetAll,
+  disabled,
 }: {
   title: string;
   icon: LucideIcon;
@@ -395,6 +397,7 @@ function ProjectAllowlistPanel({
   emptyText: string;
   onToggle: (name: string, enabled: boolean) => void;
   onSetAll: (enabled: boolean) => void;
+  disabled?: boolean;
 }) {
   const selected = value == null ? new Set(names) : new Set(value);
   const isolated = value != null;
@@ -412,8 +415,8 @@ function ProjectAllowlistPanel({
           </span>
         </div>
         <div className="flex shrink-0 gap-2">
-          <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => onSetAll(true)}>全部</Button>
-          <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => onSetAll(false)}>清空</Button>
+          <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => onSetAll(true)} disabled={disabled}>全部</Button>
+          <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => onSetAll(false)} disabled={disabled}>清空</Button>
         </div>
       </div>
       <div className="max-h-[220px] overflow-y-auto custom-scrollbar divide-y" style={{ '--tw-divide-color': 'var(--border-light, rgba(255,247,240,0.05))' } as React.CSSProperties}>
@@ -422,7 +425,7 @@ function ProjectAllowlistPanel({
         ) : names.map(name => (
           <div key={name} className="flex items-center justify-between gap-3 px-4 py-2.5">
             <span className="min-w-0 truncate text-sm" style={{ color: 'var(--fg-secondary)' }}>{name}</span>
-            <Switch checked={selected.has(name)} onCheckedChange={(checked) => onToggle(name, checked)} />
+            <Switch checked={selected.has(name)} onCheckedChange={(checked) => onToggle(name, checked)} disabled={disabled} />
           </div>
         ))}
       </div>

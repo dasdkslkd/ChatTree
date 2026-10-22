@@ -65,6 +65,13 @@ class AddProviderRequest(BaseModel):
     api_key: str = ""
     max_concurrent_subagents: int = Field(default=DEFAULT_SUBAGENT_CONCURRENCY_LIMIT, strict=True, ge=1)
     auth: Optional[Dict[str, Any]] = None
+    models: List[str] = Field(default_factory=list)
+    hidden_models: List[str] = Field(default_factory=list)
+    enabled: bool = False
+    organization: str = ""
+    project: str = ""
+    models_url_override: str = ""
+    custom_user_agent: str = ""
 
 
 class SubscriptionLoginRequest(BaseModel):
@@ -437,6 +444,13 @@ async def add_provider(
             'base_url': request.base_url,
             'api_key': request.api_key,
             'max_concurrent_subagents': request.max_concurrent_subagents,
+            'models': request.models,
+            'hidden_models': request.hidden_models,
+            'enabled': request.enabled,
+            'organization': request.organization,
+            'project': request.project,
+            'models_url_override': request.models_url_override,
+            'custom_user_agent': request.custom_user_agent,
         }
         if request.auth:
             new_config['auth'] = request.auth

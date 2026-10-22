@@ -340,4 +340,11 @@ export interface AddProviderRequest {
   api_key?: string;
   max_concurrent_subagents?: number;
   auth?: AuthInfo;
+  models?: string[];
+  hidden_models?: string[];
+  enabled?: boolean;
+  organization?: string;
+  project?: string;
+  models_url_override?: string;
+  custom_user_agent?: string;
 }

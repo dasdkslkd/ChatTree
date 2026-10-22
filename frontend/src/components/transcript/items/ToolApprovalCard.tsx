@@ -52,10 +52,9 @@ export function ToolApprovalCard({
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
               type="button"
-              className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+              className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors bg-[var(--bg-button-secondary)] hover:bg-[var(--bg-button-tertiary-hover)] disabled:opacity-50 disabled:cursor-not-allowed"
               style={{
                 borderColor: 'var(--border)',
-                background: 'var(--bg-button-secondary)',
                 color: 'var(--fg-85)',
               }}
               onClick={() => onApproveTool?.(item)}
@@ -66,10 +65,9 @@ export function ToolApprovalCard({
             </button>
             <button
               type="button"
-              className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+              className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors bg-[var(--bg-button-secondary)] hover:bg-[var(--bg-button-tertiary-hover)] disabled:opacity-50 disabled:cursor-not-allowed"
               style={{
                 borderColor: 'var(--border)',
-                background: 'var(--bg-button-secondary)',
                 color: 'var(--fg-secondary)',
               }}
               onClick={() => onRejectTool?.(item)}

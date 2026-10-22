@@ -91,8 +91,12 @@ export function ProvidersSection() {
   const [editFetchingModels, setEditFetchingModels] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
 
-  // 删除确认
-  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  // 删除后的撤销快照
+  const [deletedProvider, setDeletedProvider] = useState<{
+    id: string;
+    config: ModelProviderConfig;
+    defaults: Pick<ConfigData, 'default_provider' | 'default_model'> | null;
+  } | null>(null);
 
   // 订阅登录流程
   const [loginHandle, setLoginHandle] = useState<SubscriptionLoginHandle | null>(null);
@@ -276,15 +280,19 @@ export function ProvidersSection() {
   };
 
   const handleSaveProvider = async () => {
+    const name = editNameInput.trim();
+    if (!name) { toast.error('请输入显示名称'); return; }
+    const limit = editForm.max_concurrent_subagents ?? DEFAULT_SUBAGENT_CONCURRENCY_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1) {
+      toast.error('子代理并发上限必须是大于 0 的整数');
+      return;
+    }
+    const id = editIdInput.trim();
+    if (!editProviderId && !id) { toast.error('请输入提供商 ID'); return; }
+    if (!editProviderId && config?.provider?.[id]) { toast.error(`ID "${id}" 已存在`); return; }
+    const providerConfig = { ...editForm, name, max_concurrent_subagents: limit };
+    setEditSaving(true);
     try {
-      const limit = editForm.max_concurrent_subagents ?? DEFAULT_SUBAGENT_CONCURRENCY_LIMIT;
-      if (!Number.isInteger(limit) || limit < 1) {
-        toast.error('子代理并发上限必须是大于 0 的整数');
-        return;
-      }
-      setEditSaving(true);
-      const providerConfig = { ...editForm };
-
       if (editProviderId) {
         // 编辑现有
         const update = { provider_configs: { [editProviderId]: providerConfig } } as {
@@ -301,17 +309,20 @@ export function ProvidersSection() {
         await configApi.update(update);
       } else {
         // 新建
-        const id = editIdInput.trim();
-        if (!id) { toast.error('请输入提供商 ID'); return; }
-        if (config?.provider?.[id]) { toast.error(`ID "${id}" 已存在`); return; }
-        providerConfig.name = editNameInput.trim();
         await configApi.addProvider({
           id,
-          name: providerConfig.name,
+          name,
           base_url: providerConfig.base_url,
           api_key: providerConfig.api_key,
-          max_concurrent_subagents: providerConfig.max_concurrent_subagents,
+          max_concurrent_subagents: limit,
           auth: providerConfig.auth,
+          models: providerConfig.models,
+          hidden_models: providerConfig.hidden_models,
+          enabled: providerConfig.enabled,
+          organization: providerConfig.organization,
+          project: providerConfig.project,
+          models_url_override: providerConfig.models_url_override,
+          custom_user_agent: providerConfig.custom_user_agent,
         });
       }
       toast.success('已保存');
@@ -325,14 +336,47 @@ export function ProvidersSection() {
   };
 
   const handleDeleteProvider = async (providerId: string) => {
+    if (!config || editSaving) return;
+    const provider = config.provider?.[providerId];
+    if (!provider) return;
+    const snapshot = {
+      id: providerId,
+      config: {
+        ...provider,
+        models: [...(provider.models || [])],
+        hidden_models: [...(provider.hidden_models || [])],
+      },
+      defaults: config.default_provider === providerId
+        ? { default_provider: config.default_provider, default_model: config.default_model }
+        : null,
+    };
+    setEditSaving(true);
     try {
       await configApi.deleteProvider(providerId);
-      toast.success('已删除');
-      setDeleteConfirmId(null);
+      setDeletedProvider(snapshot);
       setEditDialogOpen(false);
       await loadConfig();
     } catch {
       toast.error('删除失败');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleUndoDeleteProvider = async () => {
+    if (!deletedProvider || editSaving) return;
+    setEditSaving(true);
+    try {
+      await configApi.update({
+        provider_configs: { [deletedProvider.id]: deletedProvider.config },
+        ...(deletedProvider.defaults || {}),
+      });
+      setDeletedProvider(null);
+      await loadConfig();
+    } catch {
+      toast.error('恢复失败');
+    } finally {
+      setEditSaving(false);
     }
   };
 
@@ -349,14 +393,21 @@ export function ProvidersSection() {
       return null;
     }
     try {
-      const providerConfig = { ...editForm };
-      providerConfig.name = editNameInput.trim();
+      const providerConfig = { ...editForm, name: editNameInput.trim() };
       await configApi.addProvider({
         id,
         name: providerConfig.name,
         base_url: providerConfig.base_url,
         api_key: providerConfig.api_key,
+        max_concurrent_subagents: providerConfig.max_concurrent_subagents,
         auth: providerConfig.auth,
+        models: providerConfig.models,
+        hidden_models: providerConfig.hidden_models,
+        enabled: providerConfig.enabled,
+        organization: providerConfig.organization,
+        project: providerConfig.project,
+        models_url_override: providerConfig.models_url_override,
+        custom_user_agent: providerConfig.custom_user_agent,
       });
       setEditProviderId(id);
       await loadConfig();
@@ -732,305 +783,373 @@ export function ProvidersSection() {
           )}
         </div>
       </div>
+
+      {deletedProvider && (
+        <div
+          className="flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-sm"
+          style={{ background: 'var(--accent-soft)', border: '0.5px solid var(--border)' }}
+          role="status"
+        >
+          <span className="min-w-0 truncate" style={{ color: 'var(--fg-85)' }}>
+            已删除「{deletedProvider.config.name || deletedProvider.id}」
+          </span>
+          <button
+            className="hover-row flex-shrink-0 rounded-md px-2 py-1 text-xs font-medium cursor-pointer bg-transparent border-none disabled:cursor-not-allowed disabled:opacity-50"
+            style={{ color: 'var(--icon-accent)' }}
+            onClick={() => void handleUndoDeleteProvider()}
+            disabled={editSaving}
+          >
+            撤销
+          </button>
+        </div>
+      )}
       </div>
 
       {/* Footer spacer */}
       <div className="flex-shrink-0 h-2" />
 
       {/* ── 统一编辑/新增对话框 ── */}
-      <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>
-        <DialogContent className="sm:max-w-[1120px] max-h-[88vh] overflow-y-auto custom-scrollbar">
-          <DialogHeader>
-            <DialogTitle>{isEditMode ? (editForm.name || editProviderId) : '添加提供商'}</DialogTitle>
-            <DialogDescription>
+      <Dialog open={editDialogOpen} onOpenChange={(open) => { if (!open && !editSaving) setEditDialogOpen(false); }}>
+        <DialogContent
+          className="flex flex-col gap-0 overflow-hidden p-0 sm:max-w-[980px]"
+          style={{ width: 'min(980px, calc(100vw - 32px))', height: 'min(560px, calc(100vh - 24px))', borderRadius: 'var(--radius-2xl)' }}
+          showCloseButton={false}
+        >
+          <DialogHeader className="flex-shrink-0 border-b px-6 py-2.5" style={{ borderColor: 'var(--border)' }}>
+            <DialogTitle className="text-base">{isEditMode ? (editForm.name || editProviderId) : '添加提供商'}</DialogTitle>
+            <DialogDescription className="text-xs">
               {isReverseProxy
                 ? '本地代理提供商：由 launcher 通过 SSH 反向隧道注入，模型来自本地 server'
-                : isEditMode ? '配置提供商参数和模型列表' : '配置一个新的 AI 模型提供商'}
+                : isEditMode ? '修改后点击保存生效' : '配置一个新的 AI 模型提供商'}
             </DialogDescription>
           </DialogHeader>
-          <div className="grid grid-cols-2 gap-8 py-2">
-            {/* ── 左列：基本配置 ── */}
-            <div className="space-y-4">
-              <div className="flex items-center gap-2">
-                <Switch checked={editForm.enabled} onCheckedChange={(checked) => setEditForm(f => ({ ...f, enabled: checked }))} />
-                <Label>启用此提供商</Label>
-              </div>
-              <div className="h-px" style={{ background: 'var(--border)' }} />
 
-              <div className="space-y-2">
-                <Label>子代理并发上限</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={editForm.max_concurrent_subagents ?? DEFAULT_SUBAGENT_CONCURRENCY_LIMIT}
-                  onChange={(e) => setEditForm(f => ({ ...f, max_concurrent_subagents: Number(e.target.value) }))}
-                />
-              </div>
-
-              {isReverseProxy ? (
-                <div className="space-y-3 p-3 rounded-lg text-xs" style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)' }}>
-                  <div className="flex items-center gap-1.5" style={{ color: 'var(--icon-accent)' }}>
-                    <span className="font-medium">反向代理</span>
-                  </div>
-                  <p style={{ color: 'var(--fg-secondary)' }}>
-                    此提供商通过 SSH 反向隧道桥接本地 server 的 provider。模型列表由本地配置决定，断开 SSH 连接时自动清理。
-                  </p>
-                  <div className="space-y-1 pt-1" style={{ color: 'var(--fg-tertiary)' }}>
-                    <div>Base URL: <span className="font-mono">{editForm.base_url || '—'}</span></div>
-                    <div>模型数量: {editForm.models.length}</div>
-                  </div>
-                </div>
-              ) : (
-                <>
-              <div className="space-y-2">
-                <Label>显示名称</Label>
-                <Input
-                  value={editNameInput}
-                  onChange={(e) => handleNameInputChange(e.target.value)}
-                  placeholder="例如：My OpenAI"
-                />
-              </div>
-
-              {!isEditMode && (
-                <div className="space-y-2">
-                  <Label>提供商 ID</Label>
-                  <Input
-                    value={editIdInput}
-                    onChange={(e) => setEditIdInput(e.target.value)}
-                    placeholder="自动生成"
-                  />
-                  <p className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>唯一标识，仅限英文、数字和连字符</p>
-                </div>
-              )}
-
-              <div className="space-y-2">
-                <Label>认证方式</Label>
-                <Select
-                  value={currentSubscription || 'api_key'}
-                  onValueChange={(v) => {
-                    const sub = v === 'api_key' ? undefined : v as 'codex' | 'copilot' | 'claude';
-                    setEditForm(f => ({
-                      ...f,
-                      auth: sub ? { type: 'oauth', subscription: sub } : undefined,
-                    }));
-                    setQuotaInfo(null);
-                  }}
-                >
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {AUTH_OPTIONS.map(opt => (
-                      <SelectItem key={opt.value} value={opt.value} textValue={opt.label}>
-                        <div className="flex flex-col">
-                          <span>{opt.label}</span>
-                          <span className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>{opt.description}</span>
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {/* 订阅登录/导入 + 账号信息 */}
-              {isSubscribed && (
-                <div className="space-y-2 p-3 rounded-lg" style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)' }}>
-                  {currentSubscription === 'copilot' && !isLoggedIn && (
-                    <Input
-                      value={enterpriseDomain}
-                      onChange={(e) => setEnterpriseDomain(e.target.value)}
-                      placeholder="企业版域名（可选，如 github.example.com）"
+          <div className="min-h-0 flex-1 px-6 py-2.5">
+            <div className="grid h-full grid-cols-2 gap-6">
+              {/* ── 左列：基本配置 ── */}
+              <div className="flex min-h-0 flex-col gap-2">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex items-center gap-2">
+                    <Switch
+                      checked={editForm.enabled}
+                      onCheckedChange={(checked) => setEditForm(f => ({ ...f, enabled: checked }))}
+                      disabled={editSaving}
                     />
-                  )}
-                  {!isLoggedIn && (currentSubscription === 'codex' || currentSubscription === 'copilot') && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="w-full"
-                      onClick={() => handleStartSubscriptionLogin(currentSubscription as 'codex' | 'copilot')}
-                      disabled={loginPolling}
-                    >
-                      {loginPolling ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : null}
-                      {loginPolling ? '等待授权...' : '登录'}
-                    </Button>
-                  )}
-                  {!isLoggedIn && (currentSubscription === 'claude' || currentSubscription === 'codex') && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="w-full"
-                      onClick={() => handleImportCliCredentials(currentSubscription as 'claude' | 'codex')}
-                    >
-                      从 CLI 导入凭据
-                    </Button>
-                  )}
-                  {isLoggedIn && (
-                    <div className="space-y-1 text-xs" style={{ color: 'var(--accent-green)' }}>
-                      <div className="flex items-center gap-1.5">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        <span>{editForm.auth?.account_name || '已登录'}</span>
-                      </div>
-                      {editForm.auth?.account_email && (
-                        <p className="ml-5" style={{ color: 'var(--fg-tertiary)' }}>{editForm.auth.account_email}</p>
-                      )}
-                    </div>
-                  )}
-                  {loginError && (
-                    <p className="text-xs" style={{ color: 'var(--accent-red)' }}>{loginError}</p>
-                  )}
+                    <Label>启用此提供商</Label>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">子代理并发上限</Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      step={1}
+                      value={editForm.max_concurrent_subagents ?? DEFAULT_SUBAGENT_CONCURRENCY_LIMIT}
+                      onChange={(e) => setEditForm(f => ({ ...f, max_concurrent_subagents: Number(e.target.value) }))}
+                      disabled={editSaving}
+                    />
+                  </div>
                 </div>
-              )}
 
-              {/* 无订阅时显示 API 配置 */}
-              {!isSubscribed && (
-                <>
-                  <div className="h-px" style={{ background: 'var(--border)' }} />
-                  <div className="space-y-2">
-                    <Label>API Key</Label>
-                    <Input type="password" value={editForm.api_key || ''} onChange={(e) => setEditForm(f => ({ ...f, api_key: e.target.value }))} placeholder="输入 API Key" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>Base URL</Label>
-                    <Input value={editForm.base_url || ''} onChange={(e) => setEditForm(f => ({ ...f, base_url: e.target.value }))} placeholder="https://api.example.com/v1" />
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-2">
-                      <Label>Organization</Label>
-                      <Input value={editForm.organization || ''} onChange={(e) => setEditForm(f => ({ ...f, organization: e.target.value }))} placeholder="可选" />
-                    </div>
-                    <div className="space-y-2">
-                      <Label>Project</Label>
-                      <Input value={editForm.project || ''} onChange={(e) => setEditForm(f => ({ ...f, project: e.target.value }))} placeholder="可选" />
-                    </div>
-                  </div>
-                  <div className="space-y-2">
-                    <Label>模型列表 URL (可选)</Label>
-                    <Input value={editForm.models_url_override || ''} onChange={(e) => setEditForm(f => ({ ...f, models_url_override: e.target.value }))} placeholder="留空则自动构造" />
-                  </div>
-                  <div className="space-y-2">
-                    <Label>User-Agent (可选)</Label>
-                    <Input value={editForm.custom_user_agent || ''} onChange={(e) => setEditForm(f => ({ ...f, custom_user_agent: e.target.value }))} placeholder="部分端点需要白名单 UA" />
-                  </div>
-                </>
-              )}
-            </>
-            )}
-            </div>
-
-            {/* ── 右列：模型管理 + 额度 ── */}
-            <div className="space-y-4">
-              <div className="space-y-2">
-                <Label>模型列表</Label>
                 {isReverseProxy ? (
-                  <Button variant="outline" size="sm" onClick={handleRefreshModels} disabled={editFetchingModels} className="w-full">
-                    {editFetchingModels ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-1" />}
-                    {editFetchingModels ? '同步中...' : '同步本地模型'}
-                  </Button>
+                  <div className="space-y-2 rounded-lg p-3 text-xs" style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)' }}>
+                    <div className="flex items-center gap-1.5" style={{ color: 'var(--icon-accent)' }}>
+                      <span className="font-medium">反向代理</span>
+                    </div>
+                    <p style={{ color: 'var(--fg-secondary)' }}>
+                      此提供商通过 SSH 反向隧道桥接本地 server 的 provider。模型列表由本地配置决定，断开 SSH 连接时自动清理。
+                    </p>
+                    <div className="space-y-1 pt-1" style={{ color: 'var(--fg-tertiary)' }}>
+                      <div>Base URL: <span className="font-mono">{editForm.base_url || '—'}</span></div>
+                      <div>模型数量: {editForm.models.length}</div>
+                    </div>
+                  </div>
                 ) : (
                   <>
-                    <div className="flex gap-2">
-                      <Input value={editNewModelInput} onChange={(e) => setEditNewModelInput(e.target.value)} placeholder="输入模型名称" onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleEditAddModel(); } }} className="flex-1" />
-                      <Button variant="outline" onClick={handleEditAddModel}>添加</Button>
-                    </div>
-                    <Button variant="outline" size="sm" onClick={handleRefreshModels} disabled={editFetchingModels} className="w-full">
-                      {editFetchingModels ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-1" />}
-                      {editFetchingModels ? '获取中...' : '从 API 获取模型列表'}
-                    </Button>
-                  </>
-                )}
-                {editForm.models.length > 0 ? (
-                  <div className="flex flex-col gap-1 mt-2 max-h-[300px] overflow-y-auto p-2 rounded-lg custom-scrollbar" style={{ border: '0.5px solid var(--border)' }}>
-                    {editForm.models.map((model) => {
-                      const hidden = editForm.hidden_models?.includes(model);
-                      return (
-                        <div
-                          key={model}
-                          className={cn('hover-row flex items-center justify-between px-2 py-1.5 rounded text-[13px]', hidden && 'is-muted')}
-                        >
-                          <span style={hidden ? { textDecoration: 'line-through', color: 'var(--fg-tertiary)' } : { color: 'var(--fg-85)' }}>{model}</span>
-                          <TextTooltip content={hidden ? '显示此模型' : '隐藏此模型'}>
-                            <button
-                              className="w-6 h-6 flex items-center justify-center rounded cursor-pointer bg-transparent border-none"
-                              onClick={() => toggleModelHidden(model)}
-                              style={{ color: 'var(--icon-tertiary)' }}
-                              aria-label={hidden ? '显示此模型' : '隐藏此模型'}
-                            >
-                              {hidden ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                            </button>
-                          </TextTooltip>
+                    <div className={isEditMode ? 'space-y-1' : 'grid grid-cols-2 gap-3'}>
+                      <div className="space-y-1">
+                        <Label className="text-xs">显示名称</Label>
+                        <Input
+                          value={editNameInput}
+                          onChange={(e) => handleNameInputChange(e.target.value)}
+                          placeholder="例如：My OpenAI"
+                          disabled={editSaving}
+                        />
+                      </div>
+                      {!isEditMode && (
+                        <div className="space-y-1">
+                          <Label className="text-xs">提供商 ID</Label>
+                          <Input
+                            value={editIdInput}
+                            onChange={(e) => setEditIdInput(e.target.value)}
+                            placeholder="自动生成"
+                            disabled={editSaving}
+                          />
                         </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <p className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>
-                    {isReverseProxy ? '暂无模型，点击"同步本地模型"从本地 server 拉取' : '暂无模型，请添加或点击"获取列表"'}
-                  </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label className="text-xs">认证方式</Label>
+                      <Select
+                        value={currentSubscription || 'api_key'}
+                        onValueChange={(v) => {
+                          const sub = v === 'api_key' ? undefined : v as 'codex' | 'copilot' | 'claude';
+                          setEditForm(f => ({
+                            ...f,
+                            auth: sub ? { type: 'oauth', subscription: sub } : undefined,
+                          }));
+                          setQuotaInfo(null);
+                        }}
+                        disabled={editSaving}
+                      >
+                        <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          {AUTH_OPTIONS.map(opt => (
+                            <SelectItem key={opt.value} value={opt.value} textValue={opt.label}>
+                              <div className="flex flex-col">
+                                <span>{opt.label}</span>
+                                <span className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>{opt.description}</span>
+                              </div>
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {isSubscribed && (
+                      <div className="space-y-2 rounded-lg p-2.5" style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)' }}>
+                        {currentSubscription === 'copilot' && !isLoggedIn && (
+                          <Input
+                            value={enterpriseDomain}
+                            onChange={(e) => setEnterpriseDomain(e.target.value)}
+                            placeholder="企业版域名（可选，如 github.example.com）"
+                            disabled={editSaving}
+                          />
+                        )}
+                        {!isLoggedIn && (currentSubscription === 'codex' || currentSubscription === 'copilot') && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="w-full"
+                            onClick={() => handleStartSubscriptionLogin(currentSubscription as 'codex' | 'copilot')}
+                            disabled={loginPolling || editSaving}
+                          >
+                            {loginPolling ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : null}
+                            {loginPolling ? '等待授权...' : '登录'}
+                          </Button>
+                        )}
+                        {!isLoggedIn && (currentSubscription === 'claude' || currentSubscription === 'codex') && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="w-full"
+                            onClick={() => handleImportCliCredentials(currentSubscription as 'claude' | 'codex')}
+                            disabled={editSaving}
+                          >
+                            从 CLI 导入凭据
+                          </Button>
+                        )}
+                        {isLoggedIn && (
+                          <div className="space-y-1 text-xs" style={{ color: 'var(--accent-green)' }}>
+                            <div className="flex items-center gap-1.5">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>{editForm.auth?.account_name || '已登录'}</span>
+                            </div>
+                            {editForm.auth?.account_email && (
+                              <p className="ml-5" style={{ color: 'var(--fg-tertiary)' }}>{editForm.auth.account_email}</p>
+                            )}
+                          </div>
+                        )}
+                        {loginError && (
+                          <p className="text-xs" style={{ color: 'var(--accent-red)' }}>{loginError}</p>
+                        )}
+                      </div>
+                    )}
+
+                    {!isSubscribed && (
+                      <>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <Label className="text-xs">API Key</Label>
+                            <Input
+                              type="password"
+                              value={editForm.api_key || ''}
+                              onChange={(e) => setEditForm(f => ({ ...f, api_key: e.target.value }))}
+                              placeholder="输入 API Key"
+                              disabled={editSaving}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-xs">Base URL</Label>
+                            <Input
+                              value={editForm.base_url || ''}
+                              onChange={(e) => setEditForm(f => ({ ...f, base_url: e.target.value }))}
+                              placeholder="https://api.example.com/v1"
+                              disabled={editSaving}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <Label className="text-xs">Organization</Label>
+                            <Input
+                              value={editForm.organization || ''}
+                              onChange={(e) => setEditForm(f => ({ ...f, organization: e.target.value }))}
+                              placeholder="可选"
+                              disabled={editSaving}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-xs">Project</Label>
+                            <Input
+                              value={editForm.project || ''}
+                              onChange={(e) => setEditForm(f => ({ ...f, project: e.target.value }))}
+                              placeholder="可选"
+                              disabled={editSaving}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <Label className="text-xs">模型列表 URL</Label>
+                            <Input
+                              value={editForm.models_url_override || ''}
+                              onChange={(e) => setEditForm(f => ({ ...f, models_url_override: e.target.value }))}
+                              placeholder="留空则自动构造"
+                              disabled={editSaving}
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-xs">User-Agent</Label>
+                            <Input
+                              value={editForm.custom_user_agent || ''}
+                              onChange={(e) => setEditForm(f => ({ ...f, custom_user_agent: e.target.value }))}
+                              placeholder="部分端点需要白名单 UA"
+                              disabled={editSaving}
+                            />
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </>
                 )}
               </div>
 
-              {/* 额度显示 */}
-              {isSubscribed && (
-                <div className="p-3 rounded-lg text-xs space-y-2" style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)' }}>
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium" style={{ color: 'var(--fg-85)' }}>订阅额度</span>
-                    <button
-                      className="cursor-pointer"
-                      style={{ color: 'var(--icon-accent)', background: 'none', border: 'none' }}
-                      onClick={() => handleFetchQuota()}
-                      disabled={quotaLoading}
-                    >
-                      {quotaLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-                    </button>
-                  </div>
-                  {quotaInfo ? (
-                    <QuotaDisplay quota={quotaInfo} />
+              {/* ── 右列：模型管理 + 额度 ── */}
+              <div className="flex min-h-0 flex-col gap-2">
+                <div className="flex min-h-0 flex-1 flex-col gap-2">
+                  <Label className="text-xs">模型列表</Label>
+                  {isReverseProxy ? (
+                    <Button variant="outline" size="sm" onClick={handleRefreshModels} disabled={editFetchingModels || editSaving} className="w-full">
+                      {editFetchingModels ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-1" />}
+                      {editFetchingModels ? '同步中...' : '同步本地模型'}
+                    </Button>
                   ) : (
-                    <p style={{ color: 'var(--fg-tertiary)' }}>{quotaLoading ? '查询中...' : '未查询'}</p>
+                    <>
+                      <div className="flex gap-2">
+                        <Input
+                          value={editNewModelInput}
+                          onChange={(e) => setEditNewModelInput(e.target.value)}
+                          placeholder="输入模型名称"
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleEditAddModel(); } }}
+                          className="flex-1"
+                          disabled={editSaving}
+                        />
+                        <Button variant="outline" onClick={handleEditAddModel} disabled={editSaving || !editNewModelInput.trim()}>添加</Button>
+                      </div>
+                      <Button variant="outline" size="sm" onClick={handleRefreshModels} disabled={editFetchingModels || editSaving} className="w-full">
+                        {editFetchingModels ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-1" />}
+                        {editFetchingModels ? '获取中...' : '从 API 获取模型列表'}
+                      </Button>
+                    </>
+                  )}
+                  {editForm.models.length > 0 ? (
+                    <div className="min-h-0 flex-1 overflow-y-auto rounded-lg p-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" style={{ border: '0.5px solid var(--border)' }}>
+                      <div className="grid grid-cols-2 gap-1">
+                        {editForm.models.map((model) => {
+                          const hidden = editForm.hidden_models?.includes(model);
+                          return (
+                            <div
+                              key={model}
+                              className={cn('hover-row flex items-center justify-between gap-1 rounded px-2 py-1 text-[13px]', hidden && 'is-muted')}
+                            >
+                              <span className="truncate" style={hidden ? { textDecoration: 'line-through', color: 'var(--fg-tertiary)' } : { color: 'var(--fg-85)' }}>{model}</span>
+                              <TextTooltip content={hidden ? '显示此模型' : '隐藏此模型'}>
+                                <button
+                                  className="hover-row flex h-6 w-6 flex-shrink-0 items-center justify-center rounded border-none bg-transparent cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                                  onClick={() => toggleModelHidden(model)}
+                                  disabled={editSaving}
+                                  style={{ color: 'var(--icon-tertiary)' }}
+                                  aria-label={hidden ? '显示此模型' : '隐藏此模型'}
+                                >
+                                  {hidden ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                                </button>
+                              </TextTooltip>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+                      {isReverseProxy ? '暂无模型，点击"同步本地模型"从本地 server 拉取' : '暂无模型，请添加或点击"获取列表"'}
+                    </p>
                   )}
                 </div>
-              )}
+
+                {isSubscribed && (
+                  <div className="rounded-lg p-2.5 text-xs space-y-2" style={{ background: 'var(--bg-button-secondary)', border: '0.5px solid var(--border)' }}>
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium" style={{ color: 'var(--fg-85)' }}>订阅额度</span>
+                      <TextTooltip content="刷新额度">
+                        <button
+                          className="hover-row rounded p-1 cursor-pointer disabled:opacity-50"
+                          style={{ color: 'var(--icon-accent)', border: 'none' }}
+                          onClick={() => handleFetchQuota()}
+                          disabled={quotaLoading}
+                          aria-label="刷新额度"
+                        >
+                          {quotaLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                        </button>
+                      </TextTooltip>
+                    </div>
+                    {quotaInfo ? (
+                      <QuotaDisplay quota={quotaInfo} />
+                    ) : (
+                      <p style={{ color: 'var(--fg-tertiary)' }}>{quotaLoading ? '查询中...' : '未查询'}</p>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-          <DialogFooter className="flex justify-between">
+
+          <DialogFooter className="flex-shrink-0 items-center justify-between border-t px-6 py-2.5 sm:justify-between" style={{ borderColor: 'var(--border)' }}>
             {isEditMode && !isReverseProxy ? (
               <Button
                 variant="ghost"
                 size="sm"
                 className="text-destructive hover:text-destructive"
                 style={{ color: 'var(--accent-red)' }}
-                onClick={() => editProviderId && setDeleteConfirmId(editProviderId)}
+                onClick={() => { if (editProviderId) void handleDeleteProvider(editProviderId); }}
+                disabled={editSaving}
               >
                 <Trash2 className="h-4 w-4 mr-1" />
                 删除
               </Button>
             ) : <div />}
             <div className="flex gap-2">
-              <Button variant="outline" onClick={() => setEditDialogOpen(false)}>取消</Button>
-              <Button onClick={handleSaveProvider} disabled={editSaving || (!isEditMode && !editNameInput.trim())}>
+              <Button variant="outline" onClick={() => setEditDialogOpen(false)} disabled={editSaving}>取消</Button>
+              <Button onClick={handleSaveProvider} disabled={editSaving || !editNameInput.trim() || (!isEditMode && !editIdInput.trim())}>
                 {editSaving && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
-                {isEditMode ? '保存' : '添加'}
+                保存
               </Button>
             </div>
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {/* ── Delete Confirm Dialog ── */}
-      <Dialog open={!!deleteConfirmId} onOpenChange={() => setDeleteConfirmId(null)}>
-        <DialogContent className="max-w-[360px]">
-          <DialogHeader>
-            <DialogTitle>确认删除</DialogTitle>
-            <DialogDescription>
-              确定要删除 &ldquo;{deleteConfirmId ? getProviderDisplayName(deleteConfirmId) : ''}&rdquo; 吗？此操作不可撤销。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setDeleteConfirmId(null)}>取消</Button>
-            <Button variant="destructive" onClick={() => deleteConfirmId && handleDeleteProvider(deleteConfirmId)}>确认删除</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
       {/* ── OAuth 登录中弹窗 ── */}
       <Dialog open={!!loginHandle} onOpenChange={(open) => { if (!open) handleCancelLogin(); }}>
         <DialogContent className="max-w-[440px]">

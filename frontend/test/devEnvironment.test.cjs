@@ -33,7 +33,7 @@ function testEditorCoversPresetsAndEnvironments() {
 function testSectionSavesGlobalDevEnvironment() {
   assert.match(
     section,
-    /await configApi\.update\(\{ dev_environment: form \}\);/,
+    /await configApi\.update\(\{ dev_environment: next \}\);/,
     'section should save the global dev_environment via PUT /config',
   );
   assert.match(section, /setForm\(data\.dev_environment \|\| \{\}\);/, 'section should load existing config');

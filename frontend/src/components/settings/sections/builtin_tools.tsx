@@ -11,7 +11,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { Loader2, Save, RefreshCw, RotateCw } from 'lucide-react';
+import { Loader2, RefreshCw, RotateCw } from 'lucide-react';
 import { toast } from '@/utils/toast';
 import { configApi } from '@/api/config';
 import { TOOL_PERMISSION_MODE_OPTIONS } from '@/utils/toolPermissionDraft';
@@ -79,11 +79,36 @@ export function BuiltinToolsSection() {
     }
   }, [loadRuntimeStatus]);
 
+  const persistTools = useCallback(async (next: ToolsConfig): Promise<boolean> => {
+    const committed = normalizeToolsConfig(next);
+    setSaving(true);
+    try {
+      await configApi.update({ tools: committed });
+      setConfig(current => current ? { ...current, tools: committed } : current);
+      return true;
+    } catch (err) {
+      toast.error('保存失败: ' + (err instanceof Error ? err.message : ''));
+      setToolsForm(normalizeToolsConfig(config?.tools));
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }, [config?.tools]);
+
   useEffect(() => {
     loadConfig();
     const timer = window.setInterval(() => { void loadRuntimeStatus({ checkWeb: false }); }, 5000);
     return () => window.clearInterval(timer);
   }, [loadConfig, loadRuntimeStatus]);
+
+  // 设置项即时生效：短暂防抖合并连续输入，保存失败时回滚到最近一次服务端配置
+  useEffect(() => {
+    if (!config || saving) return;
+    const committed = normalizeToolsConfig(config.tools);
+    if (JSON.stringify(toolsForm) === JSON.stringify(committed)) return;
+    const timer = window.setTimeout(() => { void persistTools(toolsForm); }, 400);
+    return () => window.clearTimeout(timer);
+  }, [toolsForm, config, saving, persistTools]);
 
   const setBuiltinExposure = (exposure: BuiltinToolExposure) => {
     updateTools(current => ({
@@ -151,27 +176,11 @@ export function BuiltinToolsSection() {
     }));
   };
 
-  const handleSave = async () => {
-    try {
-      setSaving(true);
-      const committedTools = normalizeToolsConfig(toolsForm);
-      setToolsForm(committedTools);
-      await configApi.update({ tools: committedTools });
-      toast.success('内置工具配置已保存');
-      await loadConfig();
-    } catch (err) {
-      toast.error('保存失败: ' + (err instanceof Error ? err.message : ''));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleCheckWeb = async () => {
     try {
       setCheckingWeb(true);
-      const committedTools = normalizeToolsConfig(toolsForm);
-      await configApi.update({ tools: committedTools });
-      setToolsForm(committedTools);
+      const saved = await persistTools(normalizeToolsConfig(toolsForm));
+      if (!saved) return;
       const nextStatus = await configApi.getBuiltinWebStatus();
       setWebStatus(nextStatus);
       if (nextStatus.available) toast.success('SearXNG 连接可用');
@@ -186,9 +195,8 @@ export function BuiltinToolsSection() {
   const handleRestartWeb = async () => {
     try {
       setRestartingWeb(true);
-      const committedTools = normalizeToolsConfig(toolsForm);
-      await configApi.update({ tools: committedTools });
-      setToolsForm(committedTools);
+      const saved = await persistTools(normalizeToolsConfig(toolsForm));
+      if (!saved) return;
       await configApi.restartBuiltinWeb();
       toast.success('SearXNG 已重启，代理配置已生效');
       await loadConfig();
@@ -215,7 +223,7 @@ export function BuiltinToolsSection() {
     <div className="flex flex-col h-full" style={{ fontFamily: 'var(--font-sans)' }}>
       <div className="flex-shrink-0 px-6 pt-6 pb-4">
         <h1 className="text-2xl font-semibold mb-1" style={{ color: 'var(--fg-85)' }}>内置工具</h1>
-        <p className="text-sm" style={{ color: 'var(--fg-secondary)' }}>配置本地内置工具、代码工具分组和联网搜索能力</p>
+        <p className="text-sm" style={{ color: 'var(--fg-secondary)' }}>配置本地内置工具、代码工具分组和联网搜索能力；更改自动保存</p>
       </div>
 
       <div className="flex-1 overflow-y-auto custom-scrollbar min-h-0 px-6 pb-6 space-y-4">
@@ -376,7 +384,6 @@ export function BuiltinToolsSection() {
       </div>
 
       <div className="flex-shrink-0 flex justify-end gap-2 px-6 pb-5">
-        <Button variant="outline" onClick={loadConfig} disabled={saving || checkingWeb}>重置</Button>
         <Button variant="outline" onClick={handleCheckWeb} disabled={saving || checkingWeb || !config}>
           {checkingWeb ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-1" />}
           检查联网
@@ -384,10 +391,6 @@ export function BuiltinToolsSection() {
         <Button variant="outline" onClick={handleRestartWeb} disabled={saving || restartingWeb || !config}>
           {restartingWeb ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <RotateCw className="h-4 w-4 mr-1" />}
           重启 SearXNG
-        </Button>
-        <Button onClick={handleSave} disabled={saving || !config}>
-          {saving ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
-          保存
         </Button>
       </div>
     </div>

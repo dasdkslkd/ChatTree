@@ -56,10 +56,11 @@ const usePromptStoreBase = create<PromptState & PromptActions>()(
         set({ loading: true });
         try {
           await promptApi.save(data);
+          if (get().currentPrompt?.id === data.id) {
+            set({ currentPrompt: { ...data } });
+          }
           // 保存成功后刷新列表
           await get().loadPrompts();
-        } catch {
-          // 保存失败静默
         } finally {
           set({ loading: false });
         }

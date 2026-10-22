@@ -10,7 +10,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Sparkles, Bot, Package, Boxes, Loader2, RefreshCw, Save, Settings } from 'lucide-react';
+import { Sparkles, Bot, Package, Boxes, Loader2, RefreshCw, Settings } from 'lucide-react';
 import { toast } from '@/utils/toast';
 import { configApi } from '@/api/config';
 import { normalizeToolsConfig } from '../constants';
@@ -44,7 +44,7 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
     },
     agents: {
       title: 'Agent',
-      description: '配置 subagent/workflow 可见性并查看可用代理',
+      description: '配置 subagent/workflow 可见性并查看可用代理；更改自动保存',
       icon: Bot,
       empty: '暂无 Agent',
     },
@@ -93,19 +93,20 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
     }
   }, [inventory]);
 
-  const handleSaveAgents = async () => {
+  const persistAgents = useCallback(async (next: ToolsConfig) => {
+    const committed = normalizeToolsConfig(next);
+    setAgentsForm(committed);
+    setSaving(true);
     try {
-      setSaving(true);
-      const committed = normalizeToolsConfig(agentsForm);
-      setAgentsForm(committed);
       await configApi.update({ tools: committed });
-      toast.success('subagent/workflow 可见性已保存');
+      setConfig(current => current ? { ...current, tools: committed } : current);
     } catch (err) {
+      setAgentsForm(normalizeToolsConfig(config?.tools));
       toast.error('保存失败: ' + (err instanceof Error ? err.message : ''));
     } finally {
       setSaving(false);
     }
-  };
+  }, [config?.tools]);
 
   if (loading) {
     return (
@@ -183,7 +184,8 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
                 <Label className="text-xs">模式</Label>
                 <Select
                   value={agentsForm.default_multi_agent_mode || 'explicit_request_only'}
-                  onValueChange={(value) => setAgentsForm(current => ({ ...current, default_multi_agent_mode: value as 'none' | 'explicit_request_only' | 'proactive' }))}
+                  onValueChange={(value) => { void persistAgents({ ...agentsForm, default_multi_agent_mode: value as 'none' | 'explicit_request_only' | 'proactive' }); }}
+                  disabled={saving || !config}
                 >
                   <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                   <SelectContent>
@@ -197,12 +199,6 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
                     ))}
                   </SelectContent>
                 </Select>
-              </div>
-              <div className="flex justify-end">
-                <Button variant="outline" size="sm" onClick={handleSaveAgents} disabled={saving || !config}>
-                  {saving ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <Save className="h-3.5 w-3.5 mr-1" />}
-                  保存
-                </Button>
               </div>
             </div>
           </div>

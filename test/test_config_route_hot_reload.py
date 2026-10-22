@@ -117,6 +117,45 @@ def test_update_config_refreshes_tool_orchestrator_runtime_references(tmp_path, 
     asyncio.run(run())
 
 
+def test_add_provider_persists_dialog_fields(tmp_path, monkeypatch):
+    async def run():
+        monkeypatch.setattr(config_route, "ToolManager", FakeToolManager)
+        monkeypatch.setattr(config_route, "ModelManager", FakeModelManager)
+        monkeypatch.setattr(config_route, "_sync_runtime_managers", lambda *args: None)
+
+        config_manager = Config(str(tmp_path / "config.json"))
+        app = SimpleNamespace(state=SimpleNamespace(config_manager=config_manager))
+
+        await config_route.add_provider(
+            config_route.AddProviderRequest(
+                id="demo",
+                name="Demo",
+                base_url="https://example.com/v1",
+                api_key="secret",
+                models=["alpha"],
+                hidden_models=["beta"],
+                enabled=True,
+                organization="org",
+                project="project",
+                models_url_override="https://example.com/models",
+                custom_user_agent="ChatTree",
+            ),
+            SimpleNamespace(app=app),
+            config_manager,
+        )
+
+        provider = config_manager.data["provider"]["demo"]
+        assert provider["models"] == ["alpha"]
+        assert provider["hidden_models"] == ["beta"]
+        assert provider["enabled"] is True
+        assert provider["organization"] == "org"
+        assert provider["project"] == "project"
+        assert provider["models_url_override"] == "https://example.com/models"
+        assert provider["custom_user_agent"] == "ChatTree"
+
+    asyncio.run(run())
+
+
 def test_update_config_stores_global_defaults_and_strips_provider_default(tmp_path, monkeypatch):
     async def run():
         FakeToolManager.instances = []

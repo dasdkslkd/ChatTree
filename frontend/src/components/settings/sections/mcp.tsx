@@ -2,8 +2,8 @@ import { useEffect, useState, useCallback } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
 import { TextTooltip } from '@/components/ui/text-tooltip';
+import { InlineConfirmInput, InlineConfirmTextarea } from '@/components/ui/inline-confirm-input';
 import {
   Select,
   SelectContent,
@@ -20,11 +20,10 @@ import {
   DialogDescription,
 } from '@/components/ui/dialog';
 import { Switch } from '@/components/ui/switch';
-import { Plus, Trash2, Loader2, Save, RefreshCw, Wrench, Link2 } from 'lucide-react';
+import { Plus, Trash2, Loader2, RefreshCw, Wrench, Link2 } from 'lucide-react';
 import { toast } from '@/utils/toast';
 import { configApi } from '@/api/config';
 import type {
-  ConfigData,
   McpServerConfig,
   McpTransport,
   ToolsConfig,
@@ -105,7 +104,6 @@ function argsToList(server: McpServerConfig): string[] {
 }
 
 export function McpSection() {
-  const [config, setConfig] = useState<ConfigData | null>(null);
   const [toolsForm, setToolsForm] = useState<ToolsConfig>(normalizeToolsConfig());
   const [runtimeStatus, setRuntimeStatus] = useState<ToolInventoryStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -116,9 +114,7 @@ export function McpSection() {
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [newServerId, setNewServerId] = useState('');
   const [newServerTransport, setNewServerTransport] = useState<McpTransport>('streamable_http');
-  const [argsDraft, setArgsDraft] = useState('');
-  const [envDraft, setEnvDraft] = useState('');
-  const [headersDraft, setHeadersDraft] = useState('');
+  const [deletedServer, setDeletedServer] = useState<{ id: string; config: McpServerConfig } | null>(null);
 
   const loadRuntimeStatus = useCallback(async () => {
     try {
@@ -135,7 +131,6 @@ export function McpSection() {
       const data = await configApi.get();
       const normalized = normalizeToolsConfig(data.tools);
       const serverIds = Object.keys(normalized.mcp?.servers || {});
-      setConfig(data);
       setToolsForm(normalized);
       setSelectedServerId(current => current && serverIds.includes(current) ? current : null);
       await loadRuntimeStatus();
@@ -157,65 +152,45 @@ export function McpSection() {
   const selectedServer = selectedServerId ? servers[selectedServerId] : null;
   const runtimeByServer = new Map((runtimeStatus?.mcp_servers || []).map(server => [server.name, server]));
 
-  const loadServerDrafts = (server: McpServerConfig) => {
-    setArgsDraft(listToText(argsToList(server)));
-    setEnvDraft(recordToText(server.env));
-    setHeadersDraft(recordToText(server.headers));
-  };
-
-  const updateTools = (updater: (current: ToolsConfig) => ToolsConfig) => {
-    setToolsForm(current => normalizeToolsConfig(updater(normalizeToolsConfig(current))));
-  };
-
-  const withCommittedDrafts = (base: ToolsConfig): ToolsConfig => {
-    if (!selectedServerId) return base;
-    const currentServer = base.mcp?.servers?.[selectedServerId];
-    if (!currentServer) return base;
-    return normalizeToolsConfig({
-      ...base,
-      mcp: {
-        ...(base.mcp || {}),
-        servers: {
-          ...(base.mcp?.servers || {}),
-          [selectedServerId]: {
-            ...DEFAULT_MCP_SERVER,
-            ...currentServer,
-            args: textToArgs(argsDraft),
-            env: textToRecord(envDraft),
-            headers: textToRecord(headersDraft),
-          },
-        },
-      },
-    });
-  };
-
-  const commitDraftsToForm = () => {
-    setToolsForm(current => withCommittedDrafts(normalizeToolsConfig(current)));
+  const persistTools = async (next: ToolsConfig): Promise<boolean> => {
+    if (saving) return false;
+    setSaving(true);
+    const previous = toolsForm;
+    setToolsForm(next);
+    try {
+      await configApi.update({ tools: next });
+      await loadRuntimeStatus();
+      return true;
+    } catch (err) {
+      setToolsForm(previous);
+      toast.error('保存失败: ' + (err instanceof Error ? err.message : ''));
+      return false;
+    } finally {
+      setSaving(false);
+    }
   };
 
   const setMcpEnabled = (enabled: boolean) => {
-    updateTools(current => ({
-      ...current,
-      mcp: { ...(current.mcp || {}), enabled },
-    }));
+    void persistTools({
+      ...toolsForm,
+      mcp: { ...(toolsForm.mcp || {}), enabled },
+    });
   };
 
-  const setServerField = <K extends keyof McpServerConfig>(key: K, value: McpServerConfig[K]) => {
-    if (!selectedServerId) return;
-    updateTools(current => ({
-      ...current,
+  const updateServer = (patch: Partial<McpServerConfig>): Promise<boolean> => {
+    if (!selectedServerId) return Promise.resolve(false);
+    const currentServer = servers[selectedServerId];
+    if (!currentServer) return Promise.resolve(false);
+    return persistTools({
+      ...toolsForm,
       mcp: {
-        ...(current.mcp || {}),
+        ...(toolsForm.mcp || {}),
         servers: {
-          ...(current.mcp?.servers || {}),
-          [selectedServerId]: {
-            ...DEFAULT_MCP_SERVER,
-            ...(current.mcp?.servers || {})[selectedServerId],
-            [key]: value,
-          },
+          ...servers,
+          [selectedServerId]: { ...DEFAULT_MCP_SERVER, ...currentServer, ...patch },
         },
       },
-    }));
+    });
   };
 
   const handleOpenAddDialog = () => {
@@ -224,7 +199,7 @@ export function McpSection() {
     setAddDialogOpen(true);
   };
 
-  const handleAddServer = () => {
+  const handleAddServer = async () => {
     const id = newServerId.trim();
     if (!id) { toast.error('请输入 Server ID'); return; }
     if (servers[id]) { toast.error(`Server "${id}" 已存在`); return; }
@@ -237,70 +212,58 @@ export function McpSection() {
       args: newServerTransport === 'stdio' ? ['-y'] : [],
       auto_start: newServerTransport === 'stdio' ? false : true,
     };
-    updateTools(current => ({
-      ...current,
+    const ok = await persistTools({
+      ...toolsForm,
       mcp: {
-        ...(current.mcp || {}),
+        ...(toolsForm.mcp || {}),
         enabled: true,
-        servers: {
-          ...(current.mcp?.servers || {}),
-          [id]: newServer,
-        },
+        servers: { ...servers, [id]: newServer },
       },
-    }));
+    });
+    if (!ok) return;
     setSelectedServerId(id);
-    loadServerDrafts(newServer);
     setEditDialogOpen(true);
     setAddDialogOpen(false);
   };
 
-  const handleDeleteServer = () => {
+  const handleDeleteServer = async () => {
     if (!selectedServerId) return;
-    updateTools(current => {
-      const nextServers = { ...(current.mcp?.servers || {}) };
-      delete nextServers[selectedServerId];
-      return {
-        ...current,
-        mcp: {
-          ...(current.mcp || {}),
-          servers: nextServers,
-        },
-      };
+    const id = selectedServerId;
+    const config = servers[id];
+    if (!config) return;
+    const nextServers = { ...servers };
+    delete nextServers[id];
+    const ok = await persistTools({
+      ...toolsForm,
+      mcp: { ...(toolsForm.mcp || {}), servers: nextServers },
     });
-    const nextId = serverIds.find(id => id !== selectedServerId) || null;
+    if (!ok) return;
+    setDeletedServer({ id, config });
+    const nextId = serverIds.find(item => item !== id) || null;
     setSelectedServerId(nextId);
     setEditDialogOpen(false);
   };
 
-  const openServerDialog = (id: string) => {
-    const server = servers[id];
-    if (server) loadServerDrafts(server);
-    setSelectedServerId(id);
-    setEditDialogOpen(true);
+  const handleUndoDeleteServer = async () => {
+    if (!deletedServer) return;
+    const ok = await persistTools({
+      ...toolsForm,
+      mcp: {
+        ...(toolsForm.mcp || {}),
+        servers: { ...servers, [deletedServer.id]: deletedServer.config },
+      },
+    });
+    if (ok) setDeletedServer(null);
   };
 
-  const handleSave = async () => {
-    try {
-      setSaving(true);
-      const committedTools = withCommittedDrafts(toolsForm);
-      setToolsForm(committedTools);
-      await configApi.update({ tools: committedTools });
-      await loadRuntimeStatus();
-      toast.success('工具配置已保存');
-      await loadConfig();
-    } catch (err) {
-      toast.error('保存失败: ' + (err instanceof Error ? err.message : ''));
-    } finally {
-      setSaving(false);
-    }
+  const openServerDialog = (id: string) => {
+    setSelectedServerId(id);
+    setEditDialogOpen(true);
   };
 
   const handleConnectServer = async (id: string) => {
     try {
       setConnectingServerId(id);
-      const committedTools = withCommittedDrafts(toolsForm);
-      setToolsForm(committedTools);
-      await configApi.update({ tools: committedTools });
       const status = await configApi.connectMcpServer(id);
       setRuntimeStatus(status);
       const serverStatus = status.mcp_servers.find(server => server.name === id);
@@ -369,7 +332,8 @@ export function McpSection() {
     <div className="flex flex-col h-full" style={{ fontFamily: 'var(--font-sans)' }}>
       <div className="flex-shrink-0 px-6 pt-6 pb-4">
         <h1 className="text-2xl font-semibold mb-1" style={{ color: 'var(--fg-85)' }}>MCP</h1>
-        <p className="text-sm" style={{ color: 'var(--fg-secondary)' }}>配置 MCP Server 与连接状态</p>
+        <p className="text-sm" style={{ color: 'var(--fg-secondary)' }}>配置 MCP Server 与连接状态；修改自动保存</p>
+        {saving && <p className="mt-1 text-xs" style={{ color: 'var(--fg-tertiary)' }}>保存中...</p>}
       </div>
 
       <div className="flex-1 overflow-hidden px-6 pb-6">
@@ -381,7 +345,7 @@ export function McpSection() {
                   <div className="text-sm font-medium" style={{ color: 'var(--fg-85)' }}>MCP</div>
                   <div className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>启用 MCP Server 工具</div>
                 </div>
-                <Switch checked={toolsForm.mcp?.enabled === true} onCheckedChange={setMcpEnabled} />
+                <Switch checked={toolsForm.mcp?.enabled === true} onCheckedChange={setMcpEnabled} disabled={saving} />
               </div>
               <div className="rounded-lg px-3 py-2" style={{ border: '0.5px solid var(--border)' }}>
                 <div className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>工具系统</div>
@@ -398,13 +362,34 @@ export function McpSection() {
             </div>
           </div>
 
+          {deletedServer && (
+            <div
+              className="flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-sm"
+              style={{ background: 'var(--accent-soft)', border: '0.5px solid var(--border)' }}
+              role="status"
+            >
+              <span className="min-w-0 truncate" style={{ color: 'var(--fg-85)' }}>
+                已删除「{deletedServer.id}」
+              </span>
+              <button
+                className="hover-row flex-shrink-0 rounded-md px-2 py-1 text-xs font-medium cursor-pointer bg-transparent border-none disabled:cursor-not-allowed disabled:opacity-50"
+                style={{ color: 'var(--icon-accent)' }}
+                onClick={() => void handleUndoDeleteServer()}
+                disabled={saving}
+              >
+                撤销
+              </button>
+            </div>
+          )}
+
           <div className="flex min-h-0 flex-1 flex-col rounded-xl overflow-hidden" style={{ border: '0.5px solid var(--border)' }}>
             <div className="flex items-center justify-between px-4 py-2.5" style={{ borderBottom: '0.5px solid var(--border)' }}>
               <span className="text-sm font-medium" style={{ color: 'var(--fg-85)' }}>Servers</span>
               <button
-                className="flex h-7 items-center gap-1 rounded-lg border-0 px-2 text-xs"
+                className="flex h-7 items-center gap-1 rounded-lg border-0 px-2 text-xs disabled:cursor-not-allowed disabled:opacity-50"
                 style={{ background: 'var(--bg-button-secondary)', color: 'var(--fg-secondary)' }}
                 onClick={handleOpenAddDialog}
+                disabled={saving}
               >
                 <Plus className="h-3.5 w-3.5" />
                 添加
@@ -446,7 +431,7 @@ export function McpSection() {
                       variant="outline"
                       size="sm"
                       className="h-7 px-2 text-xs"
-                      disabled={isConnecting || toolsForm.enabled === false || toolsForm.mcp?.enabled !== true || server.enabled === false}
+                      disabled={saving || isConnecting || toolsForm.enabled === false || toolsForm.mcp?.enabled !== true || server.enabled === false}
                       onClick={(e) => {
                         e.stopPropagation();
                         handleToggleServerConnection(id);
@@ -467,21 +452,7 @@ export function McpSection() {
         </div>
       </div>
 
-      <div className="flex-shrink-0 flex justify-end gap-2 px-6 pb-5">
-        <Button variant="outline" onClick={loadConfig} disabled={saving}>重置</Button>
-        <Button onClick={handleSave} disabled={saving || !config}>
-          {saving ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
-          保存
-        </Button>
-      </div>
-
-      <Dialog
-        open={editDialogOpen}
-        onOpenChange={(open) => {
-          if (!open) commitDraftsToForm();
-          setEditDialogOpen(open);
-        }}
-      >
+      <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>
         <DialogContent className="max-w-[760px] max-h-[85vh] overflow-y-auto custom-scrollbar">
           {selectedServer && selectedServerId ? (
             <>
@@ -511,7 +482,7 @@ export function McpSection() {
                       <Button
                         variant="outline"
                         size="sm"
-                        disabled={isConnecting || toolsForm.enabled === false || toolsForm.mcp?.enabled !== true || selectedServer.enabled === false}
+                        disabled={saving || isConnecting || toolsForm.enabled === false || toolsForm.mcp?.enabled !== true || selectedServer.enabled === false}
                         onClick={() => handleToggleServerConnection(selectedServerId)}
                       >
                         {isConnecting ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-1" />}
@@ -526,9 +497,10 @@ export function McpSection() {
                   <div className="flex items-center gap-2">
                     <Switch
                       checked={selectedServer.enabled !== false}
-                      onCheckedChange={(checked) => setServerField('enabled', checked)}
+                      onCheckedChange={(checked) => void updateServer({ enabled: checked })}
+                      disabled={saving}
                     />
-                    <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={handleDeleteServer}>
+                    <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" onClick={() => void handleDeleteServer()} disabled={saving}>
                       <Trash2 className="h-4 w-4 mr-1" />
                       删除
                     </Button>
@@ -542,19 +514,20 @@ export function McpSection() {
                       value={selectedServer.transport}
                       onValueChange={(value) => {
                         const transport = value as McpTransport;
-                        setServerField('transport', transport);
+                        const patch: Partial<McpServerConfig> = { transport };
                         if (transport === 'streamable_http' && !(selectedServer.url || selectedServer.endpoint)) {
-                          setServerField('url', DEFAULT_MCP_SERVER.url);
-                          setServerField('endpoint', DEFAULT_MCP_SERVER.endpoint);
+                          patch.url = DEFAULT_MCP_SERVER.url;
+                          patch.endpoint = DEFAULT_MCP_SERVER.endpoint;
                         }
-                        if (transport === 'streamable_http') setServerField('auto_start', true);
-                        if (transport === 'stdio') setServerField('auto_start', false);
+                        if (transport === 'streamable_http') patch.auto_start = true;
+                        if (transport === 'stdio') patch.auto_start = false;
                         if (transport === 'stdio' && !commandToString(selectedServer.command)) {
-                          setServerField('command', 'npx');
-                          setServerField('args', ['-y']);
-                          setArgsDraft('-y');
+                          patch.command = 'npx';
+                          patch.args = ['-y'];
                         }
+                        void updateServer(patch);
                       }}
+                      disabled={saving}
                     >
                       <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                       <SelectContent>
@@ -565,7 +538,12 @@ export function McpSection() {
                   </div>
                   <div className="space-y-2">
                     <Label>工作目录</Label>
-                    <Input value={selectedServer.cwd || ''} onChange={(e) => setServerField('cwd', e.target.value)} placeholder="可选" />
+                    <InlineConfirmInput
+                      value={selectedServer.cwd || ''}
+                      onConfirm={(value) => updateServer({ cwd: value })}
+                      placeholder="可选"
+                      disabled={saving}
+                    />
                   </div>
                 </div>
 
@@ -573,17 +551,19 @@ export function McpSection() {
                   <div className="grid grid-cols-2 gap-4">
                     <div className="space-y-2">
                       <Label>启动命令</Label>
-                      <Input
+                      <InlineConfirmInput
                         value={commandToString(selectedServer.command)}
-                        onChange={(e) => setServerField('command', e.target.value)}
+                        onConfirm={(value) => updateServer({ command: value })}
                         placeholder="npx"
+                        disabled={saving}
                       />
                     </div>
                     <div className="space-y-2">
                       <Label>stdio framing</Label>
                       <Select
                         value={selectedServer.stdio_framing || 'jsonl'}
-                        onValueChange={(value) => setServerField('stdio_framing', value as McpServerConfig['stdio_framing'])}
+                        onValueChange={(value) => void updateServer({ stdio_framing: value as McpServerConfig['stdio_framing'] })}
+                        disabled={saving}
                       >
                         <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                         <SelectContent>
@@ -594,22 +574,24 @@ export function McpSection() {
                     </div>
                     <div className="space-y-2">
                       <Label>启动参数</Label>
-                      <Textarea
-                        value={argsDraft}
-                        onChange={(e) => setArgsDraft(e.target.value)}
-                        onBlur={() => setServerField('args', textToArgs(argsDraft))}
+                      <InlineConfirmTextarea
+                        key={selectedServerId}
+                        value={listToText(argsToList(selectedServer))}
+                        onConfirm={(value) => updateServer({ args: textToArgs(value) })}
                         className="min-h-[92px] text-sm"
                         placeholder={'-y\n@modelcontextprotocol/server-filesystem\nD:\\Workspace'}
+                        disabled={saving}
                       />
                     </div>
                     <div className="col-span-2 space-y-2">
                       <Label>环境变量</Label>
-                      <Textarea
-                        value={envDraft}
-                        onChange={(e) => setEnvDraft(e.target.value)}
-                        onBlur={() => setServerField('env', textToRecord(envDraft))}
+                      <InlineConfirmTextarea
+                        key={selectedServerId}
+                        value={recordToText(selectedServer.env)}
+                        onConfirm={(value) => updateServer({ env: textToRecord(value) })}
                         className="min-h-[86px] text-sm"
                         placeholder={'TOKEN=xxx\nDEBUG=true'}
+                        disabled={saving}
                       />
                     </div>
                   </div>
@@ -617,32 +599,32 @@ export function McpSection() {
                   <div className="space-y-4">
                     <div className="space-y-2">
                       <Label>URL</Label>
-                      <Input
+                      <InlineConfirmInput
                         value={selectedServer.url || selectedServer.endpoint || ''}
-                        onChange={(e) => {
-                          setServerField('url', e.target.value);
-                          setServerField('endpoint', e.target.value);
-                        }}
+                        onConfirm={(value) => updateServer({ url: value, endpoint: value })}
                         placeholder="http://localhost:3001"
+                        disabled={saving}
                       />
                     </div>
                     <div className="space-y-2">
                       <Label>Bearer Token</Label>
-                      <Input
+                      <InlineConfirmInput
                         type="password"
                         value={selectedServer.bearer_token || ''}
-                        onChange={(e) => setServerField('bearer_token', e.target.value)}
+                        onConfirm={(value) => updateServer({ bearer_token: value })}
                         placeholder="可选"
+                        disabled={saving}
                       />
                     </div>
                     <div className="space-y-2">
                       <Label>Header key-value</Label>
-                      <Textarea
-                        value={headersDraft}
-                        onChange={(e) => setHeadersDraft(e.target.value)}
-                        onBlur={() => setServerField('headers', textToRecord(headersDraft))}
+                      <InlineConfirmTextarea
+                        key={selectedServerId}
+                        value={recordToText(selectedServer.headers)}
+                        onConfirm={(value) => updateServer({ headers: textToRecord(value) })}
                         className="min-h-[86px] text-sm"
                         placeholder={'X-Api-Key=xxx\nX-Client=ChatTree'}
+                        disabled={saving}
                       />
                     </div>
                   </div>
@@ -651,15 +633,15 @@ export function McpSection() {
                 <div className="grid grid-cols-3 gap-4">
                   <div className="space-y-2">
                     <Label>请求超时</Label>
-                    <Input type="number" min={1} value={selectedServer.timeout ?? 30} onChange={(e) => setServerField('timeout', parseNumber(e.target.value, 30))} />
+                    <InlineConfirmInput type="number" min={1} value={String(selectedServer.timeout ?? 30)} onConfirm={(value) => updateServer({ timeout: parseNumber(value, 30) })} disabled={saving} />
                   </div>
                   <div className="space-y-2">
                     <Label>启动超时</Label>
-                    <Input type="number" min={1} value={selectedServer.startup_timeout ?? 30} onChange={(e) => setServerField('startup_timeout', parseNumber(e.target.value, 30))} />
+                    <InlineConfirmInput type="number" min={1} value={String(selectedServer.startup_timeout ?? 30)} onConfirm={(value) => updateServer({ startup_timeout: parseNumber(value, 30) })} disabled={saving} />
                   </div>
                   <div className="space-y-2">
                     <Label>工具超时</Label>
-                    <Input type="number" min={1} value={selectedServer.tool_call_timeout ?? 120} onChange={(e) => setServerField('tool_call_timeout', parseNumber(e.target.value, 120))} />
+                    <InlineConfirmInput type="number" min={1} value={String(selectedServer.tool_call_timeout ?? 120)} onConfirm={(value) => updateServer({ tool_call_timeout: parseNumber(value, 120) })} disabled={saving} />
                   </div>
                 </div>
 
@@ -667,11 +649,11 @@ export function McpSection() {
                   <div className="rounded-lg p-3 space-y-3" style={{ border: '0.5px solid var(--border)' }}>
                     <div className="flex items-center justify-between">
                       <Label>心跳连接</Label>
-                      <Switch checked={selectedServer.heartbeat_enabled !== false} onCheckedChange={(checked) => setServerField('heartbeat_enabled', checked)} />
+                      <Switch checked={selectedServer.heartbeat_enabled !== false} onCheckedChange={(checked) => void updateServer({ heartbeat_enabled: checked })} disabled={saving} />
                     </div>
                     <div className="space-y-2">
                       <Label className="text-xs">心跳间隔</Label>
-                      <Input type="number" min={1} value={selectedServer.heartbeat_interval ?? 30} onChange={(e) => setServerField('heartbeat_interval', parseNumber(e.target.value, 30))} />
+                      <InlineConfirmInput type="number" min={1} value={String(selectedServer.heartbeat_interval ?? 30)} onConfirm={(value) => updateServer({ heartbeat_interval: parseNumber(value, 30) })} disabled={saving} />
                     </div>
                   </div>
 
@@ -680,16 +662,17 @@ export function McpSection() {
                       <Label>随 Server 启动</Label>
                       <Switch
                         checked={selectedServer.auto_start ?? selectedServer.transport !== 'stdio'}
-                        onCheckedChange={(checked) => setServerField('auto_start', checked)}
+                        onCheckedChange={(checked) => void updateServer({ auto_start: checked })}
+                        disabled={saving}
                       />
                     </div>
                     <div className="flex items-center justify-between">
                       <Label>自动重连</Label>
-                      <Switch checked={selectedServer.auto_reconnect !== false} onCheckedChange={(checked) => setServerField('auto_reconnect', checked)} />
+                      <Switch checked={selectedServer.auto_reconnect !== false} onCheckedChange={(checked) => void updateServer({ auto_reconnect: checked })} disabled={saving} />
                     </div>
                     <div className="space-y-2">
                       <Label className="text-xs">重连次数</Label>
-                      <Input type="number" min={1} value={selectedServer.max_reconnect_attempts ?? 3} onChange={(e) => setServerField('max_reconnect_attempts', parseNumber(e.target.value, 3))} />
+                      <InlineConfirmInput type="number" min={1} value={String(selectedServer.max_reconnect_attempts ?? 3)} onConfirm={(value) => updateServer({ max_reconnect_attempts: parseNumber(value, 3) })} disabled={saving} />
                     </div>
                   </div>
                 </div>
@@ -697,44 +680,42 @@ export function McpSection() {
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
                     <Label>HTTP 重试次数</Label>
-                    <Input type="number" min={0} value={selectedServer.http_retries ?? 2} onChange={(e) => setServerField('http_retries', parseNumber(e.target.value, 2))} />
+                    <InlineConfirmInput type="number" min={0} value={String(selectedServer.http_retries ?? 2)} onConfirm={(value) => updateServer({ http_retries: parseNumber(value, 2) })} disabled={saving} />
                   </div>
                   <div className="space-y-2">
                     <Label>重试退避秒数</Label>
-                    <Input type="number" min={0} step={0.1} value={selectedServer.http_retry_backoff ?? 0.5} onChange={(e) => setServerField('http_retry_backoff', parseNumber(e.target.value, 0.5))} />
+                    <InlineConfirmInput type="number" min={0} step={0.1} value={String(selectedServer.http_retry_backoff ?? 0.5)} onConfirm={(value) => updateServer({ http_retry_backoff: parseNumber(value, 0.5) })} disabled={saving} />
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
                     <Label>启用工具</Label>
-                    <Textarea
+                    <InlineConfirmTextarea
+                      key={selectedServerId}
                       value={listToText(selectedServer.enabled_tools)}
-                      onChange={(e) => {
-                        const list = textToList(e.target.value);
-                        setServerField('enabled_tools', list.length > 0 ? list : null);
+                      onConfirm={(value) => {
+                        const list = textToList(value);
+                        return updateServer({ enabled_tools: list.length > 0 ? list : null });
                       }}
                       className="min-h-[80px] text-sm"
+                      disabled={saving}
                     />
                   </div>
                   <div className="space-y-2">
                     <Label>禁用工具</Label>
-                    <Textarea
+                    <InlineConfirmTextarea
+                      key={selectedServerId}
                       value={listToText(selectedServer.disabled_tools)}
-                      onChange={(e) => setServerField('disabled_tools', textToList(e.target.value))}
+                      onConfirm={(value) => updateServer({ disabled_tools: textToList(value) })}
                       className="min-h-[80px] text-sm"
+                      disabled={saving}
                     />
                   </div>
                 </div>
               </div>
               <DialogFooter>
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    commitDraftsToForm();
-                    setEditDialogOpen(false);
-                  }}
-                >
+                <Button variant="outline" onClick={() => setEditDialogOpen(false)}>
                   关闭
                 </Button>
               </DialogFooter>
@@ -766,7 +747,10 @@ export function McpSection() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAddDialogOpen(false)}>取消</Button>
-            <Button onClick={handleAddServer}>添加</Button>
+            <Button onClick={() => void handleAddServer()} disabled={saving}>
+              {saving && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
+              添加
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

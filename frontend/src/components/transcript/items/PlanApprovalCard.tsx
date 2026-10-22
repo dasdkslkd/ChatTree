@@ -44,7 +44,7 @@ export function PlanApprovalCard({
           <ClipboardList className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--icon-accent)' }} />
           <button
             type="button"
-            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+            className="hover-row flex min-w-0 flex-1 items-center gap-2 rounded-md text-left"
             style={{ color: 'inherit' }}
             onClick={() => onExpandedChange(!expanded)}
             aria-expanded={expanded}
@@ -87,10 +87,9 @@ export function PlanApprovalCard({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+                className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors bg-[var(--bg-button-secondary)] hover:bg-[var(--bg-button-tertiary-hover)] disabled:opacity-50 disabled:cursor-not-allowed"
                 style={{
                   borderColor: 'var(--border)',
-                  background: 'var(--bg-button-secondary)',
                   color: 'var(--fg-85)',
                 }}
                 onClick={() => onApprovePlan?.(item)}
@@ -101,10 +100,9 @@ export function PlanApprovalCard({
               </button>
               <button
                 type="button"
-                className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors"
+                className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs transition-colors bg-[var(--bg-button-secondary)] hover:bg-[var(--bg-button-tertiary-hover)] disabled:opacity-50 disabled:cursor-not-allowed"
                 style={{
                   borderColor: 'var(--border)',
-                  background: 'var(--bg-button-secondary)',
                   color: 'var(--fg-secondary)',
                 }}
                 onClick={() => onRejectPlan?.(item, feedbackDraft.trim())}

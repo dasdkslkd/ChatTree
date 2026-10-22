@@ -1,7 +1,6 @@
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Switch } from '@/components/ui/switch'
 import { TextTooltip } from '@/components/ui/text-tooltip'
 import {
@@ -415,6 +414,11 @@ export function ChatInput({
     : null;
   const currentPermissionLabel = TOOL_PERMISSION_MODE_OPTIONS
     .find((option) => option.value === toolPermissionDraft?.mode)?.label ?? toolPermissionDraft?.mode;
+  const sendLabel = variant === 'compact'
+    ? '发送侧边问题'
+    : isStreaming
+      ? followUpMode === 'steer' && !slashRegistry.match(value) ? '引导当前任务' : '加入发送队列'
+      : '发送消息';
 
   // 所选模型的元数据 → 决定是否渲染推理强度/思考开关控件
   const activeMeta = getMetadata(activeDialogProvider, activeDialogModel);
@@ -640,8 +644,7 @@ export function ChatInput({
                     {index === 0 && message.canSteer && onSteerQueuedMessage && (
                       <button
                         type="button"
-                        className="shrink-0 rounded-md px-2 py-1 cursor-pointer disabled:opacity-50"
-                        style={{ background: 'var(--accent-soft)', color: 'var(--icon-accent)' }}
+                        className="queue-steer-btn shrink-0 rounded-md px-2 py-1 cursor-pointer disabled:opacity-50"
                         disabled={Boolean(steeringQueuedMessageId) || isEditing || !message.content.trim()}
                         onClick={() => { void onSteerQueuedMessage(); }}
                         aria-label="将队头消息用于引导当前任务"
@@ -652,7 +655,7 @@ export function ChatInput({
                     <TextTooltip content={isEditing ? '完成编辑' : '编辑'}>
                       <button
                         type="button"
-                        className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
+                        className="hover-row mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
                         style={{ color: 'var(--fg-tertiary)' }}
                         onClick={async () => {
                           if (isEditing) {
@@ -673,7 +676,7 @@ export function ChatInput({
                     <TextTooltip content="删除">
                       <button
                         type="button"
-                        className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
+                        className="hover-row mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
                         style={{ color: 'var(--fg-tertiary)' }}
                         onClick={() => {
                           if (editingQueuedMessageId === message.id) setEditingQueuedMessageId(null);
@@ -704,7 +707,7 @@ export function ChatInput({
             <TextTooltip content="取消编辑">
               <button
                 type="button"
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
+                className="hover-row flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
                 style={{ color: 'var(--icon-accent)' }}
                 onClick={handleCancelEdit}
                 aria-label="取消编辑"
@@ -891,7 +894,7 @@ export function ChatInput({
                    style={{ background: 'var(--accent-soft)', color: 'var(--icon-accent)' }}>
                 <TextTooltip content="更换提示词">
                   <button
-                    className="truncate bg-transparent border-none p-0 text-xs cursor-pointer"
+                    className="truncate bg-transparent border-none p-0 text-xs cursor-pointer hover:opacity-70"
                     style={{ color: 'var(--icon-accent)' }}
                     onClick={() => setPromptDialogOpen(true)}
                   >
@@ -951,7 +954,7 @@ export function ChatInput({
             {variant !== 'compact' && isStreaming && canSteer && !slashRegistry.match(value) && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button type="button" className="flex items-center gap-1 rounded-md px-2 py-1 text-xs cursor-pointer"
+                  <button type="button" className="hover-row flex items-center gap-1 rounded-md px-2 py-1 text-xs cursor-pointer"
                     style={{ color: 'var(--fg-secondary)' }} aria-label="本次发送方式">
                     {followUpMode === 'steer' ? '引导' : '排队'}<ChevronDown className="h-3 w-3" />
                   </button>
@@ -965,33 +968,37 @@ export function ChatInput({
               </DropdownMenu>
             )}
             {onStop && (variant === 'compact' || !value.trim()) ? (
-              <button
-                type="button"
-                className="composer-stop h-9 w-9 shrink-0 rounded-full flex items-center justify-center cursor-pointer"
-                style={{
-                  background: 'var(--accent-red)',
-                  color: '#fff',
-                  border: 'none',
-                }}
-                onClick={onStop}
-                aria-label="终止生成"
-              >
-                <Square className="h-3 w-3 fill-current" />
-              </button>
+              <TextTooltip content="终止生成">
+                <button
+                  type="button"
+                  className="composer-stop h-9 w-9 shrink-0 rounded-full flex items-center justify-center cursor-pointer"
+                  style={{
+                    background: 'var(--accent-red)',
+                    color: '#fff',
+                    border: 'none',
+                  }}
+                  onClick={onStop}
+                  aria-label="终止生成"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </button>
+              </TextTooltip>
             ) : (
-              <button
-                type="button"
-                className="composer-send h-9 w-9 shrink-0 rounded-full flex items-center justify-center cursor-pointer"
-                onClick={handleSend}
-                disabled={sendDisabled}
-                aria-label={variant === 'compact' ? '发送侧边问题' : isStreaming ? followUpMode === 'steer' && !slashRegistry.match(value) ? '引导当前任务' : '加入发送队列' : '发送消息'}
-              >
-                {isSending ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <ArrowUp className="h-5 w-5" />
-                )}
-              </button>
+              <TextTooltip content={sendLabel}>
+                <button
+                  type="button"
+                  className="composer-send h-9 w-9 shrink-0 rounded-full flex items-center justify-center cursor-pointer"
+                  onClick={handleSend}
+                  disabled={sendDisabled}
+                  aria-label={sendLabel}
+                >
+                  {isSending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-5 w-5" />
+                  )}
+                </button>
+              </TextTooltip>
             )}
           </div>
         </div>
@@ -1005,55 +1012,57 @@ export function ChatInput({
           </DialogHeader>
           <div className="flex gap-6 flex-1 min-h-0">
             {/* 提供商选择 - 左侧 */}
-            <div className="flex flex-col gap-2 min-w-[120px] flex-1 overflow-y-auto pr-3 custom-scrollbar min-h-0" style={{ borderRight: '0.5px solid var(--border)' }}>
+            <div className="flex flex-col gap-1 min-w-[120px] flex-1 overflow-y-auto pr-3 custom-scrollbar min-h-0" style={{ borderRight: '0.5px solid var(--border)' }}>
               <span className="font-semibold text-sm" style={{ color: 'var(--fg-tertiary)' }}>提供商</span>
-              <RadioGroup
-                value={activeDialogProvider || ''}
-                onValueChange={(v) => handleDialogProviderChange(v)}
-              >
-                {enabledProviders.map((provider) => {
-                  const isReverseProxy = config?.provider?.[provider]?.source === 'reverse_proxy';
-                  return (
-                    <div key={provider} className="flex items-center space-x-2">
-                      <RadioGroupItem value={provider} id={`provider-${provider}`} />
-                      <Label htmlFor={`provider-${provider}`} className="cursor-pointer flex items-center gap-1.5">
-                        <span>{getProviderDisplayName(provider)}</span>
-                        {isReverseProxy && (
-                          <span className="text-xs px-1 py-0 rounded-full" style={{ background: 'color-mix(in srgb, var(--icon-accent) 15%, transparent)', color: 'var(--icon-accent)' }}>
-                            代理
-                          </span>
-                        )}
-                      </Label>
-                    </div>
-                  );
-                })}
-              </RadioGroup>
+              {enabledProviders.map((provider) => {
+                const isReverseProxy = config?.provider?.[provider]?.source === 'reverse_proxy';
+                const active = activeDialogProvider === provider;
+                return (
+                  <button
+                    key={provider}
+                    type="button"
+                    className={cn('hover-row flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm', active && 'is-active')}
+                    onClick={() => handleDialogProviderChange(provider)}
+                    aria-pressed={active}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{getProviderDisplayName(provider)}</span>
+                    {isReverseProxy && (
+                      <span className="shrink-0 rounded-full px-1.5 py-0.5 text-xs" style={{ background: 'color-mix(in srgb, var(--icon-accent) 15%, transparent)', color: 'var(--icon-accent)' }}>
+                        代理
+                      </span>
+                    )}
+                    {active && <Check className="h-4 w-4 shrink-0" style={{ color: 'var(--icon-accent)' }} />}
+                  </button>
+                );
+              })}
               {enabledProviders.length === 0 && (
-                <span className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+                <span className="px-2 py-1 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
                   暂无已启用的提供商
                 </span>
               )}
             </div>
 
             {/* 模型选择 - 右侧 */}
-            <div className="flex flex-col gap-2 flex-1 overflow-y-auto custom-scrollbar min-h-0">
+            <div className="flex flex-col gap-1 flex-1 overflow-y-auto custom-scrollbar min-h-0">
               <span className="font-semibold text-sm" style={{ color: 'var(--fg-tertiary)' }}>模型</span>
-              <RadioGroup
-                value={activeDialogModel || ''}
-                onValueChange={handleDialogModelChange}
-              >
-                {dialogModels.map((model) => (
-                  <div key={model} className="flex items-center space-x-2">
-                    <RadioGroupItem value={model} id={`model-${model}`} />
-                    <Label htmlFor={`model-${model}`} className="cursor-pointer flex items-center gap-1.5" style={isDialogProxy ? { color: 'var(--icon-accent)' } : undefined}>
-                      {isDialogProxy && <Share2 className="h-3 w-3 flex-shrink-0" style={{ color: 'var(--icon-accent)' }} />}
-                      {model}
-                    </Label>
-                  </div>
-                ))}
-              </RadioGroup>
+              {dialogModels.map((model) => {
+                const active = activeDialogModel === model;
+                return (
+                  <button
+                    key={model}
+                    type="button"
+                    className={cn('hover-row flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm', active && 'is-active')}
+                    onClick={() => handleDialogModelChange(model)}
+                    aria-pressed={active}
+                  >
+                    {isDialogProxy && <Share2 className="h-3 w-3 shrink-0" style={{ color: 'var(--icon-accent)' }} />}
+                    <span className={cn('min-w-0 flex-1 truncate', isDialogProxy && 'text-[var(--icon-accent)]')}>{model}</span>
+                    {active && <Check className="h-4 w-4 shrink-0" style={{ color: 'var(--icon-accent)' }} />}
+                  </button>
+                );
+              })}
               {dialogModels.length === 0 && (
-                <span className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+                <span className="px-2 py-1 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
                   请先选择提供商
                 </span>
               )}

@@ -3,11 +3,12 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { TextTooltip } from '@/components/ui/text-tooltip';
+import { InlineConfirmInput } from '@/components/ui/inline-confirm-input';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { Loader2, Save, Plus, Trash2, Terminal, FolderOpen, X } from 'lucide-react';
+import { Loader2, Plus, Trash2, Terminal, FolderOpen, X } from 'lucide-react';
 import { toast } from '@/utils/toast';
 import { configApi } from '@/api/config';
-import type { ConfigData, DevEnvironmentConfig } from '@/types/model';
+import type { DevEnvironmentConfig } from '@/types/model';
 
 const DEV_TOOL_PRESETS = ['python', 'node', 'npm', 'git', 'java', 'go', 'cargo', 'uv'];
 
@@ -73,9 +74,11 @@ function pickFilePath(): Promise<string | null> {
 export function DevEnvironmentEditor({
   value,
   onChange,
+  disabled,
 }: {
   value: DevEnvironmentConfig;
   onChange: (next: DevEnvironmentConfig) => void;
+  disabled?: boolean;
 }) {
   const [toolRows, setToolRows] = useState<PathRow[]>(() => toToolRows(value));
   const [envRows, setEnvRows] = useState<PathRow[]>(() => toEnvRows(value));
@@ -140,11 +143,14 @@ export function DevEnvironmentEditor({
               {DEV_TOOL_PRESETS.includes(row.name) ? (
                 <Label className="w-24 shrink-0 text-xs">{row.name}</Label>
               ) : (
-                <Input
-                  className="w-24 shrink-0 text-xs"
+                <InlineConfirmInput
+                  key={`${row.name}-${index}`}
+                  wrapperClassName="w-24 shrink-0"
+                  className="text-xs"
                   value={row.name}
                   placeholder="工具名"
-                  onChange={(e) => updateToolRows(toolRows.map((item, i) => i === index ? { ...item, name: e.target.value } : item))}
+                  onConfirm={(value) => updateToolRows(toolRows.map((item, i) => i === index ? { ...item, name: value.trim() } : item))}
+                  disabled={disabled}
                 />
               )}
               <Input
@@ -152,16 +158,18 @@ export function DevEnvironmentEditor({
                 readOnly
                 value={row.path}
                 placeholder={detected[row.name] || '系统 PATH 未检测到'}
+                disabled={disabled}
               />
               <TextTooltip content="选择可执行文件">
-                <Button variant="outline" size="sm" className="h-8 w-8 p-0 shrink-0" onClick={() => pickToolPath(index)}>
+                <Button variant="outline" size="sm" className="h-8 w-8 p-0 shrink-0" onClick={() => pickToolPath(index)} disabled={disabled}>
                   <FolderOpen className="h-3.5 w-3.5" />
                 </Button>
               </TextTooltip>
               {row.path && (
                 <TextTooltip content="恢复系统 PATH 默认">
                   <Button variant="outline" size="sm" className="h-8 w-8 p-0 shrink-0"
-                    onClick={() => updateToolRows(toolRows.map((item, i) => i === index ? { ...item, path: '' } : item))}>
+                    onClick={() => updateToolRows(toolRows.map((item, i) => i === index ? { ...item, path: '' } : item))}
+                    disabled={disabled}>
                     <X className="h-3.5 w-3.5" />
                   </Button>
                 </TextTooltip>
@@ -169,7 +177,8 @@ export function DevEnvironmentEditor({
               {!DEV_TOOL_PRESETS.includes(row.name) && (
                 <TextTooltip content="删除该条目">
                   <Button variant="outline" size="sm" className="h-8 w-8 p-0 shrink-0"
-                    onClick={() => updateToolRows(toolRows.filter((_, i) => i !== index))}>
+                    onClick={() => updateToolRows(toolRows.filter((_, i) => i !== index))}
+                    disabled={disabled}>
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>
                 </TextTooltip>
@@ -180,6 +189,7 @@ export function DevEnvironmentEditor({
             variant="outline"
             size="sm"
             onClick={() => setToolRows([...toolRows, { name: '', path: '' }])}
+            disabled={disabled}
           >
             <Plus className="h-3.5 w-3.5 mr-1" />
             添加工具
@@ -202,30 +212,43 @@ export function DevEnvironmentEditor({
             <RadioGroup
               value={value.default_environment || ''}
               onValueChange={(name) => emit({ ...value, default_environment: name })}
+              disabled={disabled}
             >
               {envRows.map((row, index) => (
                 <div key={index} className="flex items-center gap-2">
-                  <RadioGroupItem value={row.name} id={`dev-env-default-${index}`} />
-                  <Input
-                    className="w-32 shrink-0 text-xs"
+                  <Label
+                    htmlFor={`dev-env-default-${index}`}
+                    className="hover-row flex shrink-0 cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs"
+                    style={{ color: 'var(--fg-secondary)' }}
+                  >
+                    <RadioGroupItem value={row.name} id={`dev-env-default-${index}`} className="size-5" />
+                    默认
+                  </Label>
+                  <InlineConfirmInput
+                    key={`${row.name}-${index}`}
+                    wrapperClassName="w-32 shrink-0"
+                    className="text-xs"
                     value={row.name}
                     placeholder="环境名"
-                    onChange={(e) => updateEnvRows(envRows.map((item, i) => i === index ? { ...item, name: e.target.value } : item))}
+                    onConfirm={(value) => updateEnvRows(envRows.map((item, i) => i === index ? { ...item, name: value.trim() } : item))}
+                    disabled={disabled}
                   />
                   <Input
                     className="flex-1"
                     readOnly
                     value={row.path}
                     placeholder="python 解释器绝对路径"
+                    disabled={disabled}
                   />
                   <TextTooltip content="选择可执行文件">
-                    <Button variant="outline" size="sm" className="h-8 w-8 p-0 shrink-0" onClick={() => pickEnvPath(index)}>
+                    <Button variant="outline" size="sm" className="h-8 w-8 p-0 shrink-0" onClick={() => pickEnvPath(index)} disabled={disabled}>
                       <FolderOpen className="h-3.5 w-3.5" />
                     </Button>
                   </TextTooltip>
                   <TextTooltip content="删除该环境">
                     <Button variant="outline" size="sm" className="h-8 w-8 p-0 shrink-0"
-                      onClick={() => updateEnvRows(envRows.filter((_, i) => i !== index))}>
+                      onClick={() => updateEnvRows(envRows.filter((_, i) => i !== index))}
+                      disabled={disabled}>
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
                   </TextTooltip>
@@ -237,6 +260,7 @@ export function DevEnvironmentEditor({
             variant="outline"
             size="sm"
             onClick={() => setEnvRows([...envRows, { name: '', path: '' }])}
+            disabled={disabled}
           >
             <Plus className="h-3.5 w-3.5 mr-1" />
             添加虚拟环境
@@ -248,7 +272,6 @@ export function DevEnvironmentEditor({
 }
 
 export function DevEnvironmentSection() {
-  const [config, setConfig] = useState<ConfigData | null>(null);
   const [form, setForm] = useState<DevEnvironmentConfig>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -257,7 +280,6 @@ export function DevEnvironmentSection() {
     try {
       setLoading(true);
       const data = await configApi.get();
-      setConfig(data);
       setForm(data.dev_environment || {});
     } catch {
       toast.error('加载开发环境配置失败');
@@ -270,13 +292,15 @@ export function DevEnvironmentSection() {
     loadConfig();
   }, []);
 
-  const handleSave = async () => {
+  const persistDevEnvironment = async (next: DevEnvironmentConfig) => {
+    if (saving) return;
+    setSaving(true);
+    const previous = form;
+    setForm(next);
     try {
-      setSaving(true);
-      await configApi.update({ dev_environment: form });
-      toast.success('开发环境配置已保存');
-      await loadConfig();
+      await configApi.update({ dev_environment: next });
     } catch (err) {
+      setForm(previous);
       toast.error('保存失败: ' + (err instanceof Error ? err.message : ''));
     } finally {
       setSaving(false);
@@ -300,22 +324,19 @@ export function DevEnvironmentSection() {
           开发环境
         </h1>
         <p className="text-sm" style={{ color: 'var(--fg-secondary)' }}>
-          配置默认解释器与并列虚拟环境，避免模型重复探测环境
+          配置默认解释器与并列虚拟环境，避免模型重复探测环境；修改自动保存
         </p>
+        {saving && <p className="mt-1 text-xs" style={{ color: 'var(--fg-tertiary)' }}>保存中...</p>}
       </div>
 
       <div className="flex-1 overflow-y-auto custom-scrollbar min-h-0 px-6 pb-6">
         <div className="max-w-[760px]">
-          <DevEnvironmentEditor value={form} onChange={setForm} />
+          <DevEnvironmentEditor
+            value={form}
+            onChange={(next) => void persistDevEnvironment(next)}
+            disabled={saving}
+          />
         </div>
-      </div>
-
-      <div className="flex-shrink-0 flex justify-end gap-2 px-6 pb-5">
-        <Button variant="outline" onClick={loadConfig} disabled={saving}>重置</Button>
-        <Button onClick={handleSave} disabled={saving || !config}>
-          {saving ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
-          保存
-        </Button>
       </div>
     </div>
   );

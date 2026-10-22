@@ -2645,7 +2645,7 @@ export default function ChatPage() {
           <TextTooltip content="绑定到所选节点">
             <button
               type="button"
-              className="rounded border-0 bg-transparent p-1"
+              className="hover-row rounded border-0 bg-transparent p-1"
               onClick={(event) => {
                 event.stopPropagation();
                 void handleBindTaskNotification(String(notification.id));
@@ -2661,7 +2661,7 @@ export default function ChatPage() {
           <TextTooltip content="取消通知">
             <button
               type="button"
-              className="rounded border-0 bg-transparent p-1"
+              className="hover-row rounded border-0 bg-transparent p-1"
               onClick={(event) => {
                 event.stopPropagation();
                 void handleDeleteTaskNotification(String(notification.id));
@@ -3094,16 +3094,19 @@ export default function ChatPage() {
                           <span className="app-project-name">{group.label}</span>
                         </div>
                         <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="app-session-more"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <MoreHorizontal className="h-4 w-4" />
-                            </Button>
-                          </DropdownMenuTrigger>
+                          <TextTooltip content="项目操作" side="right">
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="app-session-more"
+                                onClick={(e) => e.stopPropagation()}
+                                aria-label={`项目操作：${group.label}`}
+                              >
+                                <MoreHorizontal className="h-4 w-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                          </TextTooltip>
                           <DropdownMenuContent>
                             <DropdownMenuItem onClick={() => openProjectRename(group.path, group.label)}>
                               <Pencil className="h-4 w-4 mr-2" />
@@ -3158,16 +3161,19 @@ export default function ChatPage() {
                                 )}
                                 <span className="app-session-time">{formatConversationTime(c.updated_at)}</span>
                                 <DropdownMenu>
-                                  <DropdownMenuTrigger asChild>
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      className="app-session-more"
-                                      onClick={(e) => e.stopPropagation()}
-                                    >
-                                      <MoreHorizontal className="h-4 w-4" />
-                                    </Button>
-                                  </DropdownMenuTrigger>
+                                  <TextTooltip content="对话操作" side="right">
+                                    <DropdownMenuTrigger asChild>
+                                      <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        className="app-session-more"
+                                        onClick={(e) => e.stopPropagation()}
+                                        aria-label={`对话操作：${c.title || '未命名'}`}
+                                      >
+                                        <MoreHorizontal className="h-4 w-4" />
+                                      </Button>
+                                    </DropdownMenuTrigger>
+                                  </TextTooltip>
                                   <DropdownMenuContent>
                                     <DropdownMenuItem onClick={() => handleRenameClick(c.id, c.title)}>
                                       <Pencil className="h-4 w-4 mr-2" />
@@ -3396,20 +3402,22 @@ export default function ChatPage() {
                 }}
               />
               {showScrollToBottom && (
-                <Button
-                  variant="outline"
-                  size="icon-lg"
-                  className="absolute left-1/2 z-10 -translate-x-1/2 rounded-full shadow-md"
-                  style={{ bottom: composerHeight + 32, background: 'var(--bg-surface)' }}
-                  onClick={() => {
-                    autoScrollRef.current = true;
-                    scrollToBottom();
-                    setShowScrollToBottom(false);
-                  }}
-                  aria-label="跳转到最新消息"
-                >
-                  <ArrowDown className="size-5" />
-                </Button>
+                <TextTooltip content="跳转到最新消息">
+                  <Button
+                    variant="outline"
+                    size="icon-lg"
+                    className="absolute left-1/2 z-10 -translate-x-1/2 rounded-full shadow-md"
+                    style={{ bottom: composerHeight + 32, background: 'var(--bg-surface)' }}
+                    onClick={() => {
+                      autoScrollRef.current = true;
+                      scrollToBottom();
+                      setShowScrollToBottom(false);
+                    }}
+                    aria-label="跳转到最新消息"
+                  >
+                    <ArrowDown className="size-5" />
+                  </Button>
+                </TextTooltip>
               )}
               <footer ref={composerRef} className="absolute bottom-4 left-1/2 -translate-x-1/2 max-w-[calc(100%-48px)] z-10" style={{ width: 'min(var(--content-max-width), 100%)' }}>
                 <ChatInput
@@ -3569,13 +3577,13 @@ export default function ChatPage() {
               </div>
             )}
             <div className="app-right-panel-toggle-zone">
-              <TextTooltip content={outlineCollapsed ? '展开大纲' : '收起大纲'}>
+              <TextTooltip content={outlineCollapsed ? '展开侧边面板' : '收起侧边面板'}>
                 <Button
                   variant="ghost"
                   size="sm"
                   className="app-panel-toggle"
                   onClick={() => setOutlineCollapsed(!outlineCollapsed)}
-                  aria-label={outlineCollapsed ? '展开大纲' : '收起大纲'}
+                  aria-label={outlineCollapsed ? '展开侧边面板' : '收起侧边面板'}
                 >
                   {outlineCollapsed ? <PanelRightOpen className="h-5 w-5" /> : <PanelRightClose className="h-5 w-5" />}
                 </Button>
