@@ -117,6 +117,7 @@ class Config:
             'default_reasoning_effort': None,
             'default_thinking_enabled': None,
             'context_window': None,
+            'subagent': {'provider_id': None, 'model_id': None, 'compact_threshold': None},
             'model_transport': dict(DEFAULT_MODEL_TRANSPORT),
             'dev_environment': {},
             'projects': {},

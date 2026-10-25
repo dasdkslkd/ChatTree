@@ -637,13 +637,15 @@ class GeminiProvider(BaseProvider):
         return {
             "name": fn.get("name", ""),
             "description": fn.get("description", ""),
-            "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
+            # 通用工具定义是 JSON Schema，不是 Gemini 的 Schema 消息。
+            "parametersJsonSchema": fn.get("parameters", {"type": "object", "properties": {}}),
         }
 
     def _clean_payload(self, value: Any) -> Any:
         if isinstance(value, dict):
             return {
-                key: self._clean_payload(child)
+                # 原始 JSON Schema 中的 null（例如默认值）具有语义，必须保留。
+                key: child if key == "parametersJsonSchema" else self._clean_payload(child)
                 for key, child in value.items()
                 if child is not None
             }

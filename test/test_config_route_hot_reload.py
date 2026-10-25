@@ -1,4 +1,7 @@
 import asyncio
+
+import pytest
+from pydantic import ValidationError
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -229,3 +232,37 @@ def test_update_config_stores_global_defaults_and_strips_provider_default(tmp_pa
         assert len(FakeToolManager.instances) == manager_count
 
     asyncio.run(run())
+
+
+def test_global_subagent_settings_persist_and_hot_reload_without_rebuilding(tmp_path, monkeypatch):
+    async def scenario():
+        config = Config(str(tmp_path / "config.json"))
+        original_context = config.data["context_window"]
+        tool_manager = FakeToolManager(config.data)
+        app = SimpleNamespace(state=SimpleNamespace(tool_manager=tool_manager))
+        monkeypatch.setattr(config_route.cfg, "data", config.data)
+        for settings in (
+            {"provider_id": "other-provider", "model_id": "other-model", "compact_threshold": 64_000},
+            {"provider_id": None, "model_id": None, "compact_threshold": 32_000},
+            {"provider_id": None, "model_id": None, "compact_threshold": None},
+        ):
+            await config_route.update_config(
+                config_route.ConfigUpdateRequest(subagent=settings), SimpleNamespace(app=app), config,
+            )
+            assert Config(config.config_path).data["subagent"] == settings
+            assert config_route.cfg.data["subagent"] == settings
+            assert config.data["context_window"] == original_context
+            assert app.state.tool_manager is tool_manager and not tool_manager.closed
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("settings", [
+    {"provider_id": "other-provider"},
+    {"model_id": "other-model"},
+    {"compact_threshold": 0},
+    {"compact_threshold": 1.5},
+])
+def test_subagent_settings_reject_incomplete_model_or_invalid_threshold(settings):
+    with pytest.raises(ValidationError):
+        config_route.ConfigUpdateRequest(subagent=settings)

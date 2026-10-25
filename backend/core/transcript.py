@@ -311,16 +311,19 @@ class TranscriptAssembler:
         result_by_call_id.update(state["result_overrides_by_call_id"])
         node_id = str(run.get("anchor_node_id") or run.get("target_node_id") or f"run:{run_id}")
         run_view = {**run, "target_node_id": node_id}
+        # 运行级摘要也参与消息排序，正文仍由流状态中的压缩条目渲染。
         messages = [
             {
-                "id": entry["message_id"],
+                "id": entry["summary_message_id"] if entry["type"] == "compact" else entry["message_id"],
                 "role": "user",
                 "node_id": node_id,
                 "content": entry["content"],
                 "created_at": entry["created_at"],
+                "metadata": {"run_id": run_id},
+                **({"subtype": "compact_summary"} if entry["type"] == "compact" else {}),
             }
             for entry in state["entries"]
-            if entry.get("type") == "user_message"
+            if entry.get("type") in {"user_message", "compact"}
         ]
         return self._node_items(
             conversation_id=conversation_id,

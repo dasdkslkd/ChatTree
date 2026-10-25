@@ -33,7 +33,7 @@ const SETTINGS_NAV: { key: SettingsSection; label: string; icon: typeof Settings
   { key: 'dev_environment', label: '开发环境', icon: Terminal, group: '工具与能力' },
   { key: 'skills', label: 'Skill', icon: Sparkles, group: '工具与能力' },
   { key: 'mcp', label: 'MCP', icon: Link2, group: '工具与能力' },
-  { key: 'agents', label: 'Agent', icon: Bot, group: '工具与能力' },
+  { key: 'agents', label: '子代理', icon: Bot, group: '工具与能力' },
   { key: 'plugins', label: '插件', icon: Package, group: '工具与能力' },
   { key: 'prompts', label: '提示词', icon: StickyNote, group: '应用' },
   { key: 'storage', label: '存储', icon: HardDrive, group: '应用' },

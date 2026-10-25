@@ -1,8 +1,12 @@
 ﻿import asyncio
+import io
 import json
 import sys
+import urllib.request
+from copy import deepcopy
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 sys.path.insert(0, ".")
@@ -859,7 +863,69 @@ def test_gemini_build_body_includes_tools_and_normalizes_role_enum():
     assert body["contents"][0]["parts"][0]["functionCall"]["name"] == "web_search"
     assert body["contents"][1]["parts"][0]["functionResponse"]["name"] == "web_search"
     assert body["tools"][0]["functionDeclarations"][0]["name"] == "web_search"
+    assert body["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"] == {"type": "object"}
     assert body["toolConfig"]["functionCallingConfig"]["mode"] == "AUTO"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_gemini_requests_preserve_tool_json_schemas(monkeypatch, tmp_path, stream):
+    manager = ToolManager({"tools": {"code": {"workspace_roots": [str(tmp_path)]}}})
+    tools = manager.get_openai_tools()
+    tools.append({"type": "function", "function": {
+        "name": "nullable_value",
+        "description": "可空参数",
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"value": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+            }},
+            "required": ["value"],
+        },
+    }})
+    original_tools = deepcopy(tools)
+    provider = GeminiProvider(_provider_config(), _route("gemini_generate_content"))
+    requests = []
+    response = {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}
+
+    if stream:
+        def respond(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, text="data: " + json.dumps(response) + "\n\n")
+
+        client = httpx.AsyncClient
+        monkeypatch.setattr(
+            "backend.core.model.providers.sse.httpx.AsyncClient",
+            lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs),
+        )
+
+        async def generate():
+            return [chunk async for chunk in provider.generate_response_stream(
+                "gemini-test", [{"role": "user", "content": "检查工具参数"}], tools=tools,
+            )]
+
+        chunks = asyncio.run(generate())
+        assert chunks[-1]["status"] == StreamStatus.COMPLETE
+    else:
+        def respond(request, **kwargs):
+            requests.append(json.loads(request.data))
+            return io.BytesIO(json.dumps(response).encode("utf-8"))
+
+        monkeypatch.setattr(urllib.request, "urlopen", respond)
+        content, _ = provider.generate_response(
+            "gemini-test", [{"role": "user", "content": "检查工具参数"}], tools=tools,
+        )
+        assert content == "ok"
+
+    assert len(requests) == 1
+    declarations = requests[0]["tools"][0]["functionDeclarations"]
+    assert declarations == [{
+        "name": tool["function"]["name"],
+        "description": tool["function"]["description"],
+        "parametersJsonSchema": tool["function"]["parameters"],
+    } for tool in original_tools]
+    assert tools == original_tools
 
 
 def test_anthropic_stream_emits_one_complete_tool_call_batch():

@@ -12,10 +12,16 @@ from uuid import uuid4
 from backend.core.capabilities.registry import CapabilityRegistry
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.chat.canonical_reader import tool_context_by_node
+from backend.core.chat.compact import (
+    get_auto_compact_threshold,
+    get_compact_prompt,
+    get_compact_user_summary_message,
+)
 from backend.core.chat.tool_result_format import apply_round_tool_result_budget
 from backend.core.config.config import cfg
 from backend.core.config.types import Message, Role, StreamController, StreamStatus
 from backend.core.instructions import build_agents_instruction_section
+from backend.core.model.usage import usage_total
 from backend.core.projects import filter_capability_registry_for_workspace
 from backend.core.prompts import PromptBuilder, PromptBuildRequest
 from backend.core.prompts.runtime_context import build_dev_environment_section, build_memory_section
@@ -292,11 +298,12 @@ class SubagentExecutor:
         conversation = self.chat_manager.get_conversation(conversation_id)
         if conversation is None:
             raise RunStartValidationError("对话不存在")
+        subagent_config = cfg.data.get("subagent") or {}
         target_provider, target_model = self._resolve_route(
             agent,
             conversation,
-            provider_id,
-            model_id,
+            subagent_config.get("provider_id") or provider_id,
+            subagent_config.get("model_id") or model_id,
         )
         metadata = {
             "agent_name": agent.name,
@@ -580,6 +587,11 @@ class SubagentExecutor:
         if provider is None:
             raise ValueError(f"无法初始化提供商 {target_provider}")
         route = self.chat_manager.model_manager.get_route(target_provider, target_model)
+        context_length = (route.get("capabilities") or {}).get("context_length")
+        threshold = (cfg.data.get("subagent") or {}).get("compact_threshold")
+        if context_length:
+            model_threshold = get_auto_compact_threshold(context_length)
+            threshold = min(threshold, model_threshold) if threshold is not None else model_threshold
 
         messages = self._build_messages(
             agent_name,
@@ -608,10 +620,24 @@ class SubagentExecutor:
         tool_round = 0
         tool_call_sequence = 0
         model_turn = 0
+        context_usage = None
+        context_estimate = 0
         while True:
             if model_turn >= max_turns:
                 raise RuntimeError(f"max_turns exceeded: {max_turns}")
             model_turn += 1
+            if await self.run_manager.is_stop_requested(run_id):
+                await controller.stop()
+            if await controller.is_stopped():
+                raise asyncio.CancelledError()
+            if threshold is not None:
+                context_tokens = self.chat_manager._rough_token_count_for_messages(messages, tools)
+                if context_usage:
+                    context_tokens = usage_total(context_usage) + max(context_tokens - context_estimate, 0)
+                if context_tokens >= threshold:
+                    messages = await self._compact_context(
+                        run_id, provider, target_model, messages, tools, controller, context_tokens,
+                    )
             round_content = ""
             round_reasoning = ""
             round_tool_calls: list[dict[str, Any]] = []
@@ -777,6 +803,8 @@ class SubagentExecutor:
                 "model_route_id": route["route_id"],
                 "model_state_items": round_output_items,
             })
+            context_usage = round_usage_info
+            context_estimate = self.chat_manager._rough_token_count_for_messages(messages, tools)
             approval_events: asyncio.Queue[
                 tuple[Dict[str, Any], asyncio.Future[None] | None]
             ] = asyncio.Queue()
@@ -933,6 +961,73 @@ class SubagentExecutor:
             messages.extend(self.chat_manager._prepare_multimodal_messages(model_tool_messages, route))
         self._validate_output_schema(agent.output_schema, total_content)
 
+    async def _compact_context(
+        self,
+        run_id: str,
+        provider: Any,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        controller: StreamController,
+        context_tokens: int,
+    ) -> list[dict[str, Any]]:
+        summary, tokens_used = await self.chat_manager._generate_compact_summary(
+            provider, model,
+            [*messages, {"role": "user", "content": get_compact_prompt()}],
+            controller, run_id=run_id,
+        )
+        # 保留角色、运行环境和原始委派任务；历史工具调用及原生续接状态由摘要替换。
+        compacted = [
+            message for message in messages
+            if (message.get("metadata") or {}).get("prompt_section")
+            or (message.get("metadata") or {}).get("input_source") == "user_input"
+        ]
+        compacted.append({
+            "role": "user",
+            "content": get_compact_user_summary_message(summary),
+            "metadata": {"input_source": "history"},
+        })
+        last_message_id = next(
+            record["message_id"]
+            for record in reversed(self.run_manager.read_records(run_id))
+            if record["record_type"] == "message_committed"
+        )
+        boundary_id = str(uuid4())
+        breakdown = self.chat_manager._input_token_breakdown(compacted, tools)
+        await self.run_manager.append_events(run_id, [
+            canonical_run_event("message_committed", {
+                "message_id": boundary_id,
+                "role": "system",
+                "content": self.run_manager.stored_text("Conversation compacted"),
+                "audience": "internal",
+                "created_at": time(),
+                "subtype": "compact_boundary",
+                "data": {
+                    "trigger": "auto",
+                    "pre_tokens": context_tokens,
+                    "messages_to_keep": 0,
+                    "last_pre_compact_message_id": last_message_id,
+                },
+                "usage": {"total_tokens": tokens_used},
+            }),
+            canonical_run_event("message_committed", {
+                "message_id": str(uuid4()),
+                "role": "user",
+                "content": self.run_manager.stored_text(summary),
+                "audience": "both",
+                "created_at": time(),
+                "subtype": "compact_summary",
+                "data": {"boundary_message_id": boundary_id},
+                "usage": {
+                    "input_tokens": sum(breakdown.values()),
+                    "output_tokens": 0,
+                    "total_tokens": sum(breakdown.values()),
+                    "input_breakdown": breakdown,
+                },
+            }),
+        ])
+        return compacted
+
     def _canonical_tool_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         data = dict(event)
         event_type = str(data.pop("event_type"))
@@ -970,19 +1065,26 @@ class SubagentExecutor:
         ]
         if parent_node_id:
             system_parts.append(f"Parent conversation node: {parent_node_id}")
-        if context_mode == "fork":
-            parent_context = self._format_parent_context(conversation, parent_node_id)
-            if parent_context:
-                system_parts.append(parent_context)
+        parent_context = (
+            self._format_parent_context(conversation, parent_node_id)
+            if context_mode == "fork" else ""
+        )
         content = input_data if isinstance(input_data, str) else json.dumps(input_data, ensure_ascii=False)
         base_messages = [
             Message({
                 "role": Role.SYSTEM,
                 "content": "\n\n".join(part for part in system_parts if part),
+                "metadata": {"prompt_section": "agent_prompt"},
             }),
+            *([Message({
+                "role": Role.SYSTEM,
+                "content": parent_context,
+                "metadata": {"input_source": "history"},
+            })] if parent_context else []),
             Message({
                 "role": Role.USER,
                 "content": content,
+                "metadata": {"input_source": "user_input"},
             }),
         ]
         return [

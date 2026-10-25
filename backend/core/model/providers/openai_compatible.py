@@ -550,8 +550,29 @@ class OpenAICompatibleProvider(BaseProvider):
                     error=None,
                     tokens_used=0,
                     event_type="tool_calls_committed",
-                    tool_calls=final_tool_calls,
+                    tool_calls=[
+                        {key: deepcopy(value) for key, value in call.items() if key != "extra_content"}
+                        for call in final_tool_calls
+                    ],
                 )
+                native_calls = [
+                    {"id": call["id"], "extra_content": deepcopy(call["extra_content"])}
+                    for call in final_tool_calls if "extra_content" in call
+                ]
+                if native_calls:
+                    yield StreamChunk(
+                        status=StreamStatus.CONTENT,
+                        event_type="model_output_item",
+                        output_item={
+                            "id": str(uuid.uuid4()),
+                            "route_id": self.route["route_id"],
+                            "index": 0,
+                            "round_index": 0,
+                            "kind": "assistant_message",
+                            "tool_call_ids": [call["id"] for call in native_calls],
+                            "native_payload": {"tool_calls": native_calls},
+                        },
+                    )
             yield StreamChunk(
                 status=StreamStatus.COMPLETE,
                 content=None,
@@ -1261,6 +1282,8 @@ class OpenAICompatibleProvider(BaseProvider):
             current["id"] = tool_call["id"]
         if tool_call.get("type"):
             current["type"] = tool_call["type"]
+        if "extra_content" in tool_call:
+            current["extra_content"] = deepcopy(tool_call["extra_content"])
         function = tool_call.get("function") or {}
         if function.get("name"):
             current["function"]["name"] = function["name"]
@@ -1370,6 +1393,20 @@ class OpenAICompatibleProvider(BaseProvider):
                     tool_images.append({"type": "text", "text": f"工具调用 {item['tool_call_id']} 返回的图片，按顺序对应结果中的图片编号："})
                     tool_images.extend(images)
             if item["role"] == "assistant":
+                # 签名等供应商扩展不属于工具执行参数，只按原路由及调用标识回填。
+                native_calls = {
+                    call["id"]: call
+                    for state in msg.get("model_state_items") or []
+                    if state.get("route_id") == self.route["route_id"]
+                    and state.get("kind") == "assistant_message"
+                    for call in (state.get("native_payload") or {}).get("tool_calls", [])
+                }
+                if item.get("tool_calls") and native_calls:
+                    item["tool_calls"] = deepcopy(item["tool_calls"])
+                    for call in item["tool_calls"]:
+                        native_call = native_calls.get(call["id"], {})
+                        if "extra_content" in native_call:
+                            call["extra_content"] = deepcopy(native_call["extra_content"])
                 route_match = (
                     not msg.get("model_route_id")
                     or msg.get("model_route_id") == self.route["route_id"]

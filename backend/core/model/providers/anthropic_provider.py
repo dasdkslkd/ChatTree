@@ -169,7 +169,7 @@ class AnthropicProvider(BaseProvider):
         return left_blocks + right_blocks
 
     def _build_body(self, model: str, messages: List[Dict[str, Any]],
-                    system: Optional[str], max_tokens: int,
+                    system: Optional[str], max_tokens: Optional[int],
                     temperature: Optional[float], stream: bool,
                     reasoning_effort: Optional[str] = None,
                     thinking_enabled: Optional[bool] = None,
@@ -177,7 +177,10 @@ class AnthropicProvider(BaseProvider):
                     tool_choice: Optional[str] = None) -> Dict[str, Any]:
         body: Dict[str, Any] = {
             "model": model,
-            "max_tokens": max_tokens,
+            "max_tokens": (
+                max_tokens if max_tokens is not None
+                else (self.route.get("capabilities") or {}).get("max_output_tokens") or 4096
+            ),
             "messages": messages,
             "stream": stream,
         }
@@ -224,7 +227,7 @@ class AnthropicProvider(BaseProvider):
                           **kwargs) -> tuple[str, int]:
         system_text, api_messages = self._convert_messages(messages)
         body = self._build_body(
-            model, api_messages, system_text, max_tokens or 4096, temperature,
+            model, api_messages, system_text, max_tokens, temperature,
             stream=False, tools=tools, tool_choice=tool_choice
         )
         policy = RetryPolicy.from_config(self.config)
@@ -259,7 +262,7 @@ class AnthropicProvider(BaseProvider):
         finish_reason: Optional[str] = None
         try:
             system_text, api_messages = self._convert_messages(messages)
-            body = self._build_body(model, api_messages, system_text, max_tokens or 4096, temperature, stream=True,
+            body = self._build_body(model, api_messages, system_text, max_tokens, temperature, stream=True,
                                     reasoning_effort=reasoning_effort, thinking_enabled=thinking_enabled,
                                     tools=tools, tool_choice=tool_choice)
 

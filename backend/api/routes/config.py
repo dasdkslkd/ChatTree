@@ -5,7 +5,7 @@ from html import escape
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Literal
 from uuid import uuid4
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from ...core.capabilities.bootstrap import build_runtime_config_with_plugin_mcp
 from ...core.agents import AgentMailbox, AgentRuntime
 from ...core.auth import subscription as sub_mod
@@ -37,6 +37,20 @@ class MemoryConfigUpdateRequest(BaseModel):
     enabled: bool
 
 
+class SubagentConfigUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider_id: Optional[str] = Field(default=None, min_length=1)
+    model_id: Optional[str] = Field(default=None, min_length=1)
+    compact_threshold: Optional[int] = Field(default=None, strict=True, gt=0)
+
+    @model_validator(mode="after")
+    def validate_model_selection(self):
+        if (self.provider_id is None) != (self.model_id is None):
+            raise ValueError("子代理供应商和模型必须同时设置，或同时留空以跟随主模型")
+        return self
+
+
 class ConfigUpdateRequest(BaseModel):
     default_provider: Optional[str] = None
     default_model: Optional[str] = None
@@ -49,6 +63,7 @@ class ConfigUpdateRequest(BaseModel):
     projects: Optional[Dict[str, Dict[str, Any]]] = None
     dev_environment: Optional[Dict[str, Any]] = None
     memory: Optional[MemoryConfigUpdateRequest] = None
+    subagent: Optional[SubagentConfigUpdateRequest] = None
 
     @field_validator('provider_configs')
     @classmethod
@@ -377,6 +392,8 @@ async def update_config(
             config_manager.data['dev_environment'] = normalize_dev_environment(request.dev_environment)
         if request.memory is not None:
             config_manager.data['memory'] = {'enabled': request.memory.enabled}
+        if request.subagent is not None:
+            config_manager.data['subagent'] = request.subagent.model_dump()
         if request.model_transport is not None:
             config_manager.data['model_transport'] = normalize_model_transport({
                 **config_manager.data['model_transport'],

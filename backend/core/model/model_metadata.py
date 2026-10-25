@@ -39,6 +39,7 @@ class ModelMetadata(TypedDict, total=False):
     protocol: str
     endpoint: str
     context_length: Optional[int]
+    max_output_tokens: Optional[int]
     supports_vision: bool
     supports_tools: bool
     reasoning_effort: Optional[ReasoningEffortSpec]
@@ -48,6 +49,7 @@ class ModelMetadata(TypedDict, total=False):
 
 _FALLBACK: ModelMetadata = {
     "context_length": None,
+    "max_output_tokens": None,
     "supports_vision": False,
     "supports_tools": True,
     "reasoning_effort": None,
@@ -128,7 +130,7 @@ def _reasoning_profile(
 
 def _metadata_from_entry(entry: Dict[str, Any], profiles: Dict[str, Any]) -> ModelMetadata:
     meta = dict(_FALLBACK)
-    for key in ("context_length", "supports_vision", "supports_tools"):
+    for key in ("context_length", "max_output_tokens", "supports_vision", "supports_tools"):
         if key in entry:
             meta[key] = entry[key]
 
@@ -207,6 +209,8 @@ def _route_from_entry(
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")).hexdigest()[:12]
+    # 输出额度是请求预算，不改变原生状态的续接身份。
+    capabilities["max_output_tokens"] = metadata.get("max_output_tokens")
     return ModelRoute(
         route_id=f"{provider_id}:{model_name}:{fingerprint}",
         provider_id=provider_id,
@@ -248,6 +252,7 @@ def resolve_metadata(route: ModelRoute) -> ModelMetadata:
         protocol=route["protocol"],
         endpoint=route["endpoint"],
         context_length=capabilities.get("context_length"),
+        max_output_tokens=capabilities.get("max_output_tokens"),
         supports_vision=bool(capabilities.get("supports_vision", False)),
         supports_tools=bool(capabilities.get("supports_tools", True)),
         reasoning_effort=capabilities.get("reasoning_effort"),

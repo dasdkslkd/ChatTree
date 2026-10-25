@@ -156,7 +156,84 @@ def test_get_model_prefers_provider_api_format(monkeypatch):
     assert model.route["endpoint"] == "/v1/messages"
 
 
-def test_model_manager_probes_default_then_alternate_api_formats(monkeypatch):
+@pytest.mark.parametrize("model_name, channel_limit, explicit_limit, expected", [
+    ("claude-opus-5-5", None, None, 128_000),
+    ("claude-opus-5-5", 32_000, None, 32_000),
+    ("claude-opus-5-5", 32_000, 3072, 3072),
+    ("claude-opus-5-5", None, 0, 0),
+    ("unlisted-model", None, None, 4096),
+    ("unlisted-model", 16_000, None, 16_000),
+])
+def test_anthropic_output_budget_is_shared_by_sync_and_stream(
+    monkeypatch, model_name, channel_limit, explicit_limit, expected,
+):
+    from backend.core.model.model_metadata import resolve_route
+
+    connection = {"enabled": True, "models": [model_name], "api_format": "anthropic_messages"}
+    if channel_limit is not None:
+        connection["model_routes"] = {model_name: {"max_output_tokens": channel_limit}}
+    monkeypatch.setattr(cfg, "data", {
+        "model_transport": DEFAULT_MODEL_TRANSPORT,
+        "provider": {"gateway": connection},
+    })
+    manager = ModelManager()
+    provider = manager.get_model("gateway", model_name)
+    if model_name.startswith("claude-"):
+        assert provider.route["route_id"] == resolve_route("gateway", model_name)["route_id"]
+    if channel_limit is not None:
+        assert manager.get_model_metadata("gateway", model_name)["max_output_tokens"] == channel_limit
+    requests = []
+
+    def post(_path, body):
+        requests.append(body)
+        return {"content": [{"type": "text", "text": "完成"}], "usage": {}}
+
+    async def events(body, **_kwargs):
+        requests.append(body)
+        yield {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}
+
+    monkeypatch.setattr(provider, "_http_post", post)
+    monkeypatch.setattr(provider, "_iter_sse_events", events)
+    assert provider.generate_response(model_name, [], max_tokens=explicit_limit)[0] == "完成"
+
+    async def stream():
+        return [chunk async for chunk in provider.generate_response_stream(
+            model_name, [], max_tokens=explicit_limit,
+        )]
+
+    assert asyncio.run(stream())[-1]["status"] == StreamStatus.COMPLETE
+    assert [request["max_tokens"] for request in requests] == [expected, expected]
+    assert [request["stream"] for request in requests] == [False, True]
+
+
+@pytest.mark.parametrize("model_name", ["gemini-3.8-flash", "gpt-5.6"])
+@pytest.mark.parametrize("setting", ["api_format", "model_routes"])
+def test_chat_protocol_override_uses_chat_continuation_contract(monkeypatch, model_name, setting):
+    from backend.core.model.model_metadata import resolve_route
+
+    connection = {"enabled": True, "models": [model_name]}
+    connection[setting] = (
+        "openai_chat_completions" if setting == "api_format" else {
+            model_name: {"protocol": "openai_chat_completions"},
+        }
+    )
+    monkeypatch.setattr(cfg, "data", {
+        "model_transport": DEFAULT_MODEL_TRANSPORT,
+        "provider": {"gateway": connection},
+    })
+    native = resolve_route("gateway", model_name)
+    manager = ModelManager()
+    provider = manager.get_model("gateway", model_name)
+    assert provider.route["capabilities"] == native["capabilities"]
+    assert provider.route["reasoning_profile"]["carrier"] == "none"
+    assert provider.route["reasoning_profile"]["strict"] is False
+    assert provider.route["reasoning_profile"]["controls"]["effort_field"] == "reasoning_effort"
+    assert provider.route["route_id"] != native["route_id"]
+    assert native["reasoning_profile"]["strict"] is True
+
+
+@pytest.mark.parametrize("channel_limit", [None, 16_000])
+def test_model_manager_probes_default_then_alternate_api_formats(monkeypatch, channel_limit):
     monkeypatch.setattr(cfg, "data", {
         "model_transport": DEFAULT_MODEL_TRANSPORT,
         "provider": {
@@ -168,6 +245,10 @@ def test_model_manager_probes_default_then_alternate_api_formats(monkeypatch):
             },
         },
     })
+    if channel_limit is not None:
+        cfg.data["provider"]["gateway"]["model_routes"] = {
+            "kimi-k3": {"max_output_tokens": channel_limit},
+        }
     calls = []
 
     def fake_urlopen(request, timeout):
@@ -211,7 +292,7 @@ def test_model_manager_probes_default_then_alternate_api_formats(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     manager = ModelManager()
 
-    # 没有 api_format / model_routes 时不立即探测，先使用元数据默认协议。
+    # 未指定协议时不立即探测，先使用元数据默认协议。
     model = manager.get_model("gateway", "kimi-k3")
     assert isinstance(model, OpenAICompatibleProvider)
     assert model.route["protocol"] == ModelProtocol.OPENAI_CHAT_COMPLETIONS.value
@@ -221,8 +302,10 @@ def test_model_manager_probes_default_then_alternate_api_formats(monkeypatch):
     model.generate_response("kimi-k3", [{"role": "user", "content": "hi"}])
     assert model.route["protocol"] == ModelProtocol.ANTHROPIC_MESSAGES.value
     assert model.route["endpoint"] == "/v1/messages"
+    assert model.route["capabilities"]["max_output_tokens"] == channel_limit
     assert cfg.data["provider"]["gateway"]["model_routes"] == {
         "kimi-k3": {
+            **({"max_output_tokens": channel_limit} if channel_limit is not None else {}),
             "protocol": "anthropic_messages",
             "endpoint": "/v1/messages",
             "base_url": "https://www.packyapi.ai",
@@ -1019,6 +1102,71 @@ def test_gemini_native_tool_state_survives_sqlite_restart(tmp_path):
         }}]},
     ]
     assert states[0]["native_payload"] == native
+
+
+@pytest.mark.parametrize("extension", [None, {"google": {"thought_signature": "opaque-signature"}}])
+def test_chat_tool_extensions_survive_stream_and_sqlite_restart(tmp_path, extension):
+    chat_route = route("openai_chat_completions")
+    chat_route["reasoning_profile"]["controls"] = {"effort_field": "reasoning_effort"}
+    provider = OpenAICompatibleProvider({"model_transport": DEFAULT_MODEL_TRANSPORT}, chat_route)
+    calls = [
+        {
+            "id": f"call_{i}", "type": "function",
+            "function": {"name": "lookup", "arguments": json.dumps({"q": value}, ensure_ascii=False, separators=(",", ":"))},
+        }
+        for i, value in enumerate(["甲", "乙"])
+    ]
+
+    async def responses(_path, body, **_kwargs):
+        assert body["reasoning_effort"] == "high"
+        yield {"choices": [{"delta": {"tool_calls": [
+            {**deepcopy(call), "index": i, "function": {"name": "lookup", "arguments": '{"q":'}}
+            for i, call in enumerate(calls)
+        ]}}]}
+        yield {"choices": [{"delta": {"tool_calls": [
+            {"index": i, "function": {"arguments": call["function"]["arguments"][5:]}}
+            for i, call in enumerate(calls)
+        ]}}]}
+        # 扩展可以在参数完整之后才到达；并行调用只有第 1 个带签名。
+        if extension is not None:
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "extra_content": deepcopy(extension)}]}}]}
+        yield {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+
+    provider._iter_sse_events = responses
+
+    async def collect():
+        return [chunk async for chunk in provider.generate_response_stream("model", [], reasoning_effort="high")]
+
+    chunks = asyncio.run(collect())
+    public = next(chunk["tool_calls"] for chunk in chunks if chunk.get("event_type") == "tool_calls_committed")
+    assert public == calls
+    outputs = [chunk["output_item"] for chunk in chunks if chunk.get("event_type") == "model_output_item"]
+    assert bool(outputs) == (extension is not None)
+    assert chunks[-1]["metadata"]["finish_reason"] == "tool_calls"
+
+    persistence = SQLitePersistence(tmp_path / "sqlite")
+    persistence.initialize()
+    repository = ChatRepository(persistence)
+    conversation_id = repository.create_conversation("兼容接口续接")
+    node_id = repository.create_node(conversation_id, parent_id=None)
+    asyncio.run(commit_records(repository, conversation_id, node_id, [
+        message_record("assistant", "正在查询。", model_route_id=chat_route["route_id"], round_index=0,
+                       model_state_items=[{"kind": item["kind"], "payload": item["native_payload"]} for item in outputs]),
+    ]))
+    reopened = ChatRepository(SQLitePersistence(tmp_path / "sqlite"))
+    reopened.persistence.initialize()
+    states = model_state_items_by_node(reopened, conversation_id, [node_id]).get(node_id, [])
+    expected = deepcopy(calls)
+    if extension is not None:
+        expected[0]["extra_content"] = extension
+        assert states[0]["native_payload"] == {"tool_calls": [{"id": "call_0", "extra_content": extension}]}
+    message = {"role": "assistant", "content": "", "tool_calls": public, "model_state_items": states}
+    original = deepcopy(message)
+    assert provider._convert_messages([{**message, "model_state_items": outputs}])[0]["tool_calls"] == expected
+    assert provider._convert_messages([message])[0]["tool_calls"] == expected
+    assert message == original
+    other = OpenAICompatibleProvider({}, route("openai_chat_completions", route_id="other-route"))
+    assert other._convert_messages([message])[0]["tool_calls"] == calls
 
 
 def test_restarted_chat_rebuilds_protocol_view_from_native_items(tmp_path):

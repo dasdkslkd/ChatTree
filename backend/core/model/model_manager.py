@@ -127,6 +127,15 @@ class ModelManager:
         detected = dict(route)
         detected["protocol"] = protocol
         detected["endpoint"] = endpoint
+        if protocol == ModelProtocol.OPENAI_CHAT_COMPLETIONS.value and protocol != route["protocol"]:
+            # 标准 Chat 接口不要求原生协议的续接载体；供应商扩展由适配器单独保存。
+            detected["reasoning_profile"] = {
+                "name": "openai_chat_compatible",
+                "carrier": "none",
+                "history_policy": "drop",
+                "strict": False,
+                "controls": {"effort_field": "reasoning_effort"},
+            }
         if protocol != route["protocol"] or endpoint != route["endpoint"]:
             detected["route_id"] = f"{route['route_id']}:detected:{protocol}:{endpoint}"
         return detected
@@ -152,6 +161,11 @@ class ModelManager:
             if isinstance(api_format, str) and api_format in self._PROTOCOL_ENDPOINTS:
                 route = self._route_from_entry(provider, model, {"protocol": api_format})
             resolved_base = str(provider_config.get("base_url") or "")
+        if isinstance(entry, dict) and "max_output_tokens" in entry:
+            limit = entry["max_output_tokens"]
+            if type(limit) is not int or limit < 1:
+                raise ModelRouteError("模型输出上限必须是大于 0 的整数")
+            route["capabilities"] = {**route["capabilities"], "max_output_tokens": limit}
         return route, resolved_base
 
     def _probe_route(
@@ -286,13 +300,13 @@ class ModelManager:
                     }[protocol]
                     if not valid:
                         continue
-                    detected = dict(route)
-                    detected["protocol"] = protocol
-                    detected["endpoint"] = resolved_endpoint
-                    if protocol != route["protocol"] or resolved_endpoint != route["endpoint"]:
-                        detected["route_id"] = (
-                            f"{route['route_id']}:detected:{protocol}:{resolved_endpoint}"
-                        )
+                    provider_config.setdefault("model_routes", {})[model] = {
+                        **(provider_config.get("model_routes") or {}).get(model, {}),
+                        "protocol": protocol,
+                        "endpoint": resolved_endpoint,
+                        "base_url": resolved_base,
+                    }
+                    detected, _ = self._resolve_route(provider_config, route["provider_id"], model)
                     logger.info(
                         "Model API format resolved: provider=%s model=%s protocol=%s base=%s",
                         route["provider_id"],
@@ -300,11 +314,6 @@ class ModelManager:
                         protocol,
                         resolved_base,
                     )
-                    provider_config.setdefault("model_routes", {})[model] = {
-                        "protocol": protocol,
-                        "endpoint": resolved_endpoint,
-                        "base_url": resolved_base,
-                    }
                     if resolved_base != configured_base:
                         provider_config["base_url"] = resolved_base
                     cfg.save()

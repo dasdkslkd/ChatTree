@@ -127,10 +127,22 @@ def test_claude_models_resolve_from_metadata_file(model, toggleable, default_eff
     meta = resolve_metadata(resolve_route("test", model))
     assert meta["protocol"] == "anthropic_messages"
     assert meta["context_length"] == 1_000_000
+    assert meta["max_output_tokens"] == 128_000
     assert meta["supports_vision"] is True
     assert meta["reasoning_effort"]["levels"] == ["low", "medium", "high", "xhigh", "max"]
     assert meta["reasoning_effort"].get("default") == default_effort
     assert meta["thinking"] == {"toggleable": toggleable, "default_enabled": default_thinking}
+
+
+def test_output_budget_is_not_part_of_continuation_identity():
+    entry = {"protocol": "anthropic_messages", "context_length": 200_000}
+    original = metadata_module._route_from_entry("gateway", "custom", entry, {})
+    configured = metadata_module._route_from_entry(
+        "gateway", "custom", {**entry, "max_output_tokens": 64_000}, {},
+    )
+    assert configured["route_id"] == original["route_id"]
+    assert resolve_metadata(original)["max_output_tokens"] is None
+    assert resolve_metadata(configured)["max_output_tokens"] == 64_000
 
 
 def test_qwen_deepseek_glm_and_gemini_models_resolve_from_metadata_file():

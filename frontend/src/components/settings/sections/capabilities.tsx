@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
+import { InlineConfirmInput } from '@/components/ui/inline-confirm-input';
 import { TextTooltip } from '@/components/ui/text-tooltip';
 import {
   Select,
@@ -19,12 +20,13 @@ import type {
   CapabilityPlugin,
   ConfigData,
   ToolsConfig,
+  SubagentConfig,
 } from '@/types/model';
 
 const MULTI_AGENT_MODE_OPTIONS: { value: 'none' | 'explicit_request_only' | 'proactive'; label: string; description: string }[] = [
-  { value: 'explicit_request_only', label: '显式', description: '显式请求时启用 subagent/workflow 工具' },
-  { value: 'proactive', label: '自动', description: '允许模型主动使用 subagent/workflow 工具' },
-  { value: 'none', label: '关闭', description: '不向模型提供 subagent/workflow 工具' },
+  { value: 'explicit_request_only', label: '显式', description: '显式请求时启用子代理与工作流工具' },
+  { value: 'proactive', label: '自动', description: '允许模型主动使用子代理与工作流工具' },
+  { value: 'none', label: '关闭', description: '不向模型提供子代理与工作流工具' },
 ];
 
 export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plugins' }) {
@@ -43,10 +45,10 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
       empty: '暂无 Skill',
     },
     agents: {
-      title: 'Agent',
-      description: '配置 subagent/workflow 可见性并查看可用代理；更改自动保存',
+      title: '子代理',
+      description: '统一设置子代理的模型与压缩阈值，并管理工具可见性',
       icon: Bot,
-      empty: '暂无 Agent',
+      empty: '暂无可用代理',
     },
     plugins: {
       title: '插件',
@@ -108,6 +110,18 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
     }
   }, [config?.tools]);
 
+  const persistSubagent = async (next: SubagentConfig) => {
+    setSaving(true);
+    try {
+      await configApi.update({ subagent: next });
+      setConfig(current => current ? { ...current, subagent: next } : current);
+    } catch (err) {
+      toast.error('保存子代理设置失败：' + (err instanceof Error ? err.message : ''));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center h-full">
@@ -152,6 +166,10 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
   const plugins = inventory?.plugins || [];
   const count = view === 'skills' ? skills.length : view === 'agents' ? agents.length : plugins.length;
   const EmptyIcon = meta.icon;
+  const subagent = config?.subagent ?? { provider_id: null, model_id: null, compact_threshold: null };
+  const subagentProviders = Object.entries(config?.provider ?? {}).filter(([, provider]) => provider.enabled);
+  const subagentProvider = config?.provider[subagent.provider_id ?? ''];
+  const subagentModels = (subagentProvider?.models ?? []).filter(model => !subagentProvider?.hidden_models?.includes(model));
 
   return (
     <div className="flex flex-col h-full" style={{ fontFamily: 'var(--font-sans)' }}>
@@ -169,14 +187,93 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
       </div>
 
       <div className="flex-1 overflow-y-auto custom-scrollbar min-h-0 px-6 pb-6 space-y-4">
-        <div className="grid grid-cols-1 gap-3">
+        {view !== 'agents' && <div className="grid grid-cols-1 gap-3">
           <CapabilityCountCard label={meta.title} value={count} icon={meta.icon} />
-        </div>
+        </div>}
+
+        {view === 'agents' && (
+          <div className="rounded-xl overflow-hidden" style={{ border: '0.5px solid var(--border)' }}>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5" style={{ borderBottom: '0.5px solid var(--border)' }}>
+              <span className="text-sm font-medium" style={{ color: 'var(--fg-85)' }}>模型与压缩</span>
+              <span role="status" className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>
+                {saving ? '正在保存…' : '全局 · 新启动的子代理生效'}
+              </span>
+            </div>
+            <div className="px-4 py-4 space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="subagent-provider" className="text-sm">供应商</Label>
+                  <Select
+                    value={subagent.provider_id ?? '__follow_main__'}
+                    disabled={saving || !config}
+                    onValueChange={value => {
+                      if (value === '__follow_main__') {
+                        void persistSubagent({ ...subagent, provider_id: null, model_id: null });
+                      } else {
+                        const provider = config?.provider[value];
+                        const models = (provider?.models ?? []).filter(model => !provider?.hidden_models?.includes(model));
+                        void persistSubagent({ ...subagent, provider_id: value, model_id: models.includes(subagent.model_id ?? '') ? subagent.model_id : models[0] });
+                      }
+                    }}
+                  >
+                    <SelectTrigger id="subagent-provider" className="w-full"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__follow_main__">跟随主模型</SelectItem>
+                      {subagentProviders.map(([id, provider]) => (
+                        <SelectItem key={id} value={id} disabled={!provider.models?.some(model => !provider.hidden_models?.includes(model))}>
+                          {provider.name || id}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="subagent-model" className="text-sm">模型</Label>
+                  <Select
+                    value={subagent.model_id ?? ''}
+                    disabled={saving || !subagent.provider_id}
+                    onValueChange={model => { void persistSubagent({ ...subagent, model_id: model }); }}
+                  >
+                    <SelectTrigger id="subagent-model" className="w-full">
+                      <SelectValue placeholder={subagent.provider_id ? '选择模型' : '随主模型自动选择'} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {subagentModels.map(model => <SelectItem key={model} value={model}>{model}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="subagent-compact-threshold" className="text-sm">压缩阈值（词元）</Label>
+                <InlineConfirmInput
+                  id="subagent-compact-threshold"
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={subagent.compact_threshold === null ? '' : String(subagent.compact_threshold)}
+                  placeholder="自动（模型上限的 90%）"
+                  disabled={saving || !config}
+                  onConfirm={async value => {
+                    const threshold = value.trim() === '' ? null : Number(value);
+                    if (threshold !== null && (!Number.isSafeInteger(threshold) || threshold <= 0)) {
+                      toast.error('压缩阈值必须是大于 0 的整数');
+                      return;
+                    }
+                    await persistSubagent({ ...subagent, compact_threshold: threshold });
+                  }}
+                />
+                <p className="text-sm leading-relaxed" style={{ color: 'var(--fg-tertiary)' }}>
+                  留空按模型已知上限的 90% 自动计算，手动值也受此上限约束。未知上限时请手动填写；输入后回车或点击勾号确认。
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
 
         {view === 'agents' && (
           <div className="rounded-xl overflow-hidden" style={{ border: '0.5px solid var(--border)' }}>
             <div className="flex items-center justify-between px-4 py-2.5" style={{ borderBottom: '0.5px solid var(--border)' }}>
-              <span className="text-sm font-medium" style={{ color: 'var(--fg-85)' }}>subagent/workflow 可见性</span>
+              <span className="text-sm font-medium" style={{ color: 'var(--fg-85)' }}>子代理与工作流工具</span>
               <span className="text-xs" style={{ color: 'var(--fg-tertiary)' }}>新对话默认</span>
             </div>
             <div className="grid grid-cols-1 gap-4 px-4 py-3">
@@ -227,7 +324,7 @@ export function CapabilitiesSection({ view }: { view: 'skills' | 'agents' | 'plu
               ))}
             </CapabilityGroup>}
 
-            {view === 'agents' && <CapabilityGroup title="Agent" count={agents.length} emptyText="暂无 Agent">
+            {view === 'agents' && <CapabilityGroup title="可用代理" count={agents.length} emptyText="暂无可用代理">
               {agents.map(agent => (
                 <CapabilityItem
                   key={`${agent.source}:${agent.name}:${agent.path || ''}`}

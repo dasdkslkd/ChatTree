@@ -1,9 +1,13 @@
 # 模型能力元数据
 # GPT、Claude 和 Gemini 系列最近核对：2026-10-17。
+# Claude 4.6 及更新系列的输出上限核对：2026-10-24（anthropic_thinking）。
 #
 # 运行时直接读取此仓库内置文件，不再复制到 Server Home。
 # 数据来源优先级：官方模型/定价/迁移文档，其次为供应商官方集成示例。
 # 只在这里维护模型能力；业务代码只负责加载和匹配。
+# max_output_tokens 是单次输出上限（含思考），不是上下文容量。
+# 原生 Claude 请求未显式给出预算时使用此值；渠道限制可在供应商
+# model_routes.<模型名>.max_output_tokens 中覆盖，不改变续接路由标识。
 
 [sources]
 openai = "https://developers.openai.com/api/docs/models"
@@ -203,6 +207,7 @@ protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "high" }
 thinking = { toggleable = false, default_enabled = true }
@@ -214,6 +219,7 @@ protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "medium" }
 thinking = { toggleable = false, default_enabled = true }
@@ -225,6 +231,7 @@ protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "high" }
 thinking = { toggleable = false, default_enabled = true }
@@ -236,6 +243,7 @@ protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "medium" }
 thinking = { toggleable = true, default_enabled = true }
@@ -247,6 +255,7 @@ protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "high" }
 thinking = { toggleable = true, default_enabled = true }
@@ -258,6 +267,7 @@ protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"] }
 thinking = { toggleable = true, default_enabled = false }
@@ -269,6 +279,7 @@ protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"] }
 thinking = { toggleable = true, default_enabled = false }
@@ -280,6 +291,7 @@ protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
 context_length = 1000000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "max"] }
 thinking = { toggleable = true, default_enabled = false }

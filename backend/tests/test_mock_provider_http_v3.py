@@ -2839,6 +2839,67 @@ def test_http_auto_compact_stays_in_original_run_and_node(http_v3_runtime, scena
     assert runtime.mock_state.errors == 0
 
 
+@pytest.mark.parametrize("independent_model", [False, True])
+def test_http_subagent_global_model_and_compaction(http_v3_runtime, independent_model):
+    runtime = http_v3_runtime
+    registry = runtime.chat_manager.capability_registry
+    registry.add_agents([AgentDefinition(name="implementer", tools=["read"])])
+    parent_provider = dict(runtime.app.state.config_manager.data["provider"]["mock"])
+    worker_provider = {**parent_provider, "name": "独立子代理接口", "models": ["mock-reviewer"]}
+    settings = {
+        "provider_id": "mock-worker" if independent_model else None,
+        "model_id": "mock-reviewer" if independent_model else None,
+        "compact_threshold": 100_000,
+    }
+    response = runtime.client.put("/api/v1/config", json={
+        "provider_configs": {"mock-worker": worker_provider},
+        "context_window": 200_000,
+        "subagent": settings,
+    })
+    assert response.status_code == 200
+    assert Config(runtime.app.state.config_manager.config_path).data["subagent"] == settings
+    runtime.mock_state.config["script"] = "test_compact_loop"
+    for name, sentinel in [("first", "FIRST"), ("second", "SECOND")]:
+        (runtime.home / f"compact-loop-{name}.txt").write_text(f"MOCK_LOOP_FILE_{sentinel}", encoding="utf-8")
+    conversation = _create_conversation(runtime, "子代理全局模型与独立压缩阈值")
+    run = _start_run(runtime, conversation, "/fork test_compact_loop", "subagent-global-settings")
+    finished = _wait_finished(runtime, run["run_id"])
+    assert finished["status"] == "completed", finished
+    records = _records(runtime, run["run_id"])
+    expected_provider = "mock-worker" if independent_model else "mock"
+    expected_model = "mock-reviewer" if independent_model else "mock-model"
+    assert records[0]["kind"] == "subagent"
+    assert records[0]["context"]["provider_id"] == expected_provider
+    assert records[0]["context"]["model_id"] == expected_model
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 5
+    assert all(request["model"] == expected_model and request["stream"] for request in requests)
+    assert [bool(request["tools"]) for request in requests] == [True, False, True, False, True]
+    boundaries = [record for record in records if record.get("subtype") == "compact_boundary"]
+    summaries = [record for record in records if record.get("subtype") == "compact_summary"]
+    assert len(boundaries) == len(summaries) == 2
+    for boundary, summary in zip(boundaries, summaries):
+        assert boundary["data"]["pre_tokens"] >= settings["compact_threshold"]
+        assert summary["data"]["boundary_message_id"] == boundary["message_id"]
+    transcript = runtime.client.get(f"/api/v1/runs/{run['run_id']}/transcript").json()["items"]
+    assert len([item for item in transcript if item["type"] == "compact"]) == 2
+    answer_index = next(index for index, item in enumerate(transcript) if item["type"] == "assistant_answer")
+    assert answer_index > max(index for index, item in enumerate(transcript) if item["type"] == "compact")
+    assert transcript[answer_index]["content"] == "同一运行内两次压缩完成，已读取最新摘要。"
+    reloaded = RunManager(repository=SQLiteRunRepository(runtime.persistence))
+    assert reloaded.timeline_snapshot(run["run_id"])["state"]["answer"] == "同一运行内两次压缩完成，已读取最新摘要。"
+    restored = runtime.chat_manager.get_conversation(conversation["id"])
+    assert len(restored.nodes) == 2
+    assert not any(message.get("subtype") == "compact_summary"
+                   for messages in runtime.chat_manager.canonical_messages_by_node(conversation["id"], list(restored.nodes)).values()
+                   for message in messages)
+    assert runtime.mock_state.errors == 0
+    print(json.dumps({"independent_model": independent_model, "provider": expected_provider,
+                      "models": [request["model"] for request in requests],
+                      "compact_threshold": settings["compact_threshold"], "compact_count": len(boundaries),
+                      "request_count": len(requests), "status": finished["status"]}, ensure_ascii=False))
+
+
 def test_http_manual_compact_keeps_reported_summary_usage(http_v3_runtime):
     runtime = http_v3_runtime
     runtime.mock_state.config["script"] = "test_compact_summary"
@@ -3070,11 +3131,11 @@ def test_http_continue_reuses_stopped_run(http_v3_runtime):
     assert runtime.mock_state.errors == 0
 
 
-@pytest.mark.parametrize("command,expected_tokens", [
-    ("test9 prompt_tokens=123 completion_tokens=17", 140),
-    ("test10", None),
+@pytest.mark.parametrize("command,expected_tokens,partial_text", [
+    ("test9 prompt_tokens=123 completion_tokens=17", 140, "test9 不完整输出。"),
+    ("test10", None, None),
 ])
-def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runtime, command, expected_tokens):
+def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runtime, command, expected_tokens, partial_text):
     runtime = http_v3_runtime
     conversation = _create_conversation(runtime, "P1 chat failure")
     run = _start_run(runtime, conversation, command, "p1-chat-failed")
@@ -3088,7 +3149,12 @@ def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runt
         record["role"]
         for record in records
         if record["record_type"] == "message_committed"
-    ] == ["user"]
+    ] == (["user", "assistant"] if partial_text else ["user"])
+    if partial_text:
+        partial = next(record for record in records if record.get("role") == "assistant")
+        assert partial["content"]["inline"] == partial_text
+        assert partial["audience"] == "transcript" and partial["interrupted"]
+        assert not partial.get("tool_calls") and not partial.get("model_state_items")
     failed_usage = next(record for record in records if record["record_type"] == "usage_committed")
     if expected_tokens is not None:
         assert failed_usage["usage"]["total_tokens"] == expected_tokens
@@ -3109,6 +3175,8 @@ def test_p1_01_failed_chat_keeps_canonical_records_and_node_binding(http_v3_runt
     assert not any(item["type"] == "assistant_answer" for item in transcript.json()["items"])
     reopened = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
     assert not any(item["type"] == "assistant_answer" for item in reopened["items"])
+    if partial_text:
+        assert partial_text in json.dumps(reopened["items"], ensure_ascii=False)
     assert transcript.json()["items"][-1]["type"] == "run_status"
     with runtime.persistence.connect() as connection:
         binding = connection.execute(

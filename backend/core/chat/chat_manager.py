@@ -1818,8 +1818,9 @@ class ChatManager:
                             if round_finish_reason not in {"stop", "tool_calls"}:
                                 round_status = "error"
                                 error_message = (
-                                    "模型输出未完整结束"
-                                    f"（finish_reason={round_finish_reason}）"
+                                    "达到模型输出上限，回答未完成"
+                                    if round_finish_reason in {"length", "max_output_tokens"}
+                                    else f"模型输出未完整结束（finish_reason={round_finish_reason}）"
                                 )
                                 complete_chunk["status"] = StreamStatus.ERROR
                                 complete_chunk["error"] = error_message
@@ -1976,6 +1977,20 @@ class ChatManager:
 
                 if round_status != "completed":
                     if round_status == "error":
+                        if round_finish_reason in {"length", "max_output_tokens"} and (
+                            round_content.strip() or round_reasoning.strip()
+                        ):
+                            # 截断文本仅供查看，不把残缺工具调用或原生状态带入下一轮。
+                            partial = self._assistant_record_stream_chunk(
+                                message_id=assistant_message_id,
+                                round_index=committed_round_index,
+                                content=round_content, reasoning=round_reasoning,
+                                tool_calls=[], tool_refs={}, model_state_items=[], usage=None,
+                                model_route_id=model_route["route_id"], audience="transcript",
+                                node_id=new_node["id"], conversation_id=conversation_id, run_id=run_id,
+                            )
+                            partial["payload"]["interrupted"] = True
+                            yield partial
                         yield StreamChunk(
                             status=StreamStatus.CONTENT, content=None,
                             node_id=new_node["id"], conversation_id=conversation_id,
@@ -3236,6 +3251,46 @@ class ChatManager:
             run.run_id, produce(), name=f"compact-producer:{run.run_id}",
         )
 
+    async def _generate_compact_summary(
+        self, provider, target_model: str, compact_messages: List[Message],
+        controller: StreamController, *, run_id: str, stream_content: bool = False,
+    ) -> tuple[str, int]:
+        """共用摘要生成与完整性检查，不修改对话或节点。"""
+        parts: List[str] = []
+        tokens_used = 0
+        finish_reason = None
+        async with aclosing(provider.generate_response_stream(
+            target_model, compact_messages, stream_controller=controller,
+            max_tokens=COMPACT_MAX_OUTPUT_TOKENS,
+            tools=None, tool_choice=None,
+        )) as stream:
+            async for chunk in stream:
+                if await controller.is_stopped() or chunk["status"] == StreamStatus.STOPPED:
+                    raise asyncio.CancelledError
+                if chunk["status"] == StreamStatus.ERROR:
+                    raise RuntimeError(chunk["error"])
+                event_type = chunk.get("event_type")
+                if event_type == "provider_status":
+                    await self.run_manager.append_event(
+                        run_id, canonical_run_event(event_type, chunk["payload"]),
+                    )
+                elif event_type == "content_delta":
+                    parts.append(chunk["text"])
+                    event = canonical_stream_text_event(event_type, chunk["text"])
+                    if event is not None and stream_content:
+                        await self.run_manager.append_event(run_id, event)
+                if chunk["status"] == StreamStatus.COMPLETE:
+                    finish_reason = chunk["metadata"]["finish_reason"]
+                    tokens_used = int(chunk.get("tokens_used") or 0)
+        if finish_reason != "stop":
+            raise RuntimeError(f"压缩未完整结束：{finish_reason}")
+        summary = format_compact_summary("".join(parts))
+        if not summary:
+            raise RuntimeError("压缩未返回摘要")
+        if _estimate_stream_tokens(summary) > COMPACT_SUMMARY_MAX_TOKENS:
+            raise RuntimeError("压缩摘要正文超过长度上限")
+        return summary, tokens_used
+
     async def _compact_conversation_impl(
         self,
         conversation_id: str,
@@ -3311,40 +3366,11 @@ class ChatManager:
         )
         controller = stream_controller or StreamController(reserved_node_id, conversation_id, run_id=run_id)
         self._active_controllers[reserved_node_id] = controller
-        parts: List[str] = []
-        tokens_used = 0
-        finish_reason = None
         try:
-            async with aclosing(provider.generate_response_stream(
-                target_model, compact_messages, stream_controller=controller,
-                max_tokens=COMPACT_MAX_OUTPUT_TOKENS,
-                tools=None, tool_choice=None,
-            )) as stream:
-                async for chunk in stream:
-                    if await controller.is_stopped() or chunk["status"] == StreamStatus.STOPPED:
-                        raise asyncio.CancelledError
-                    if chunk["status"] == StreamStatus.ERROR:
-                        raise RuntimeError(chunk["error"])
-                    event_type = chunk.get("event_type")
-                    if event_type == "provider_status":
-                        await self.run_manager.append_event(
-                            run_id, canonical_run_event(event_type, chunk["payload"]),
-                        )
-                    elif event_type == "content_delta":
-                        parts.append(chunk["text"])
-                        event = canonical_stream_text_event(event_type, chunk["text"])
-                        if event is not None and stream_controller is None:
-                            await self.run_manager.append_event(run_id, event)
-                    if chunk["status"] == StreamStatus.COMPLETE:
-                        finish_reason = chunk["metadata"]["finish_reason"]
-                        tokens_used = int(chunk.get("tokens_used") or 0)
-            if finish_reason != "stop":
-                raise RuntimeError(f"压缩未完整结束：{finish_reason}")
-            summary = format_compact_summary("".join(parts))
-            if not summary:
-                raise RuntimeError("压缩未返回摘要")
-            if _estimate_stream_tokens(summary) > COMPACT_SUMMARY_MAX_TOKENS:
-                raise RuntimeError("压缩摘要正文超过长度上限")
+            summary, tokens_used = await self._generate_compact_summary(
+                provider, target_model, compact_messages, controller,
+                run_id=run_id, stream_content=stream_controller is None,
+            )
         finally:
             if stream_controller is None:
                 self._active_controllers.pop(reserved_node_id, None)

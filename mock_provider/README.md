@@ -40,7 +40,7 @@ python -m pytest backend/tests/test_mock_provider.py backend/tests/test_mock_pro
 | 同一运行内连续压缩 | 在当前工作区创建 `compact-loop-first.txt`，内容为 `MOCK_LOOP_FILE_FIRST`；创建 `compact-loop-second.txt`，内容为 `MOCK_LOOP_FILE_SECOND`。上下文窗口为 `200000`，设置 `script=test_compact_loop`，新对话发送 `test_compact_loop` | 第一轮两个读取结果全部提交后压缩一次，第二轮再次读取后压缩一次，第三轮给出最终回答。原节点内实时显示两个独立压缩条目，分别展开可见不同摘要；只出现一个“已处理”，耗时不重复累加；收起过程时两个边界一并折叠，展开过程时边界保持在对应工具结果之后；刷新后数量和顺序不变 |
 | 引号、空参数和中文传递 | 发 `test_command_quoting` | 真实 PowerShell 调用 Python，通过标准输入传递源码；Python 逐项核对双引号、单引号、美元符号、反斜杠、空参数、空格、结构化数据及中文，成功后输出 `MOCK_PWSH_QUOTES_OK`。模型收到实际工具结果后才给出完成回复 |
 | 引号语法错误 | 发 `test_command_invalid_quote` | 命令运行以失败状态结束，保留实际语法错误；模型收到错误后结束对话，命令不会被自动改写 |
-| 截断并带用量 | 发 `test9 prompt_tokens=123 completion_tokens=17` | 先显示“test9 不完整输出。”，随后失败；刷新后不保留未完成正文，末尾只有错误状态；用量为输入 123、输出 17、合计 140 |
+| 截断并带用量 | 发 `test9 prompt_tokens=123 completion_tokens=17` | 显示“test9 不完整输出。”，随后提示“达到模型输出上限，回答未完成”；刷新后未完成正文仍保留在过程区，不作为最终回答或后续模型上下文；用量为输入 123、输出 17、合计 140 |
 | 无结束标记断流 | 发 `test10` | 先显示“test10 部分输出。”，随后失败；刷新后不保留未完成正文；上游不发送结束原因、用量或 `[DONE]` |
 | 输出后的真实超时与自动重试 | 工作区 `hello.txt` 写入 `MOCK_RETRY_FIRST_FILE`，`retry.txt` 写入 `MOCK_RETRY_SECOND_FILE`；将应用配置 `model_transport.stream_idle_timeout_seconds` 临时设为 `1`，发 `test_retry_same_run stop_window=30` | 第一轮工具结果完整提交，第二轮思考中断后在原运行重试；上游检查重试请求保留工具结果且不含中断思考与隐藏续写指令；最终出现“同一运行重试完成。”，两个工具结果各出现一次；刷新后保持一致；验收后还原超时配置 |
 | 自动失败后的手动重试 | 沿用上行文件和超时配置，新对话发送 `test_retry_same_run failures=2 stop_window=30`，等待错误卡片后点击“重试” | 两次超时后原运行失败；点击后原节点、原运行编号恢复，已完成工具轮次保留，中断思考不进入上游请求；最终只保留一个运行终态，用量按实际五次供应商请求统计一次 |
@@ -59,6 +59,18 @@ python -m pytest backend/tests/test_mock_provider.py backend/tests/test_mock_pro
 自动压缩后，不刷新就应看到压缩条目、后续消息、回答和用量更新；刷新后应保持一致。目前桌面没有手动压缩入口，也没有 `/compact` 命令。手动压缩由现有 `POST /api/v1/conversations/{对话标识}/compact` 接口提供，接口回归由 `test_http_manual_compact_keeps_reported_summary_usage` 覆盖，不计为桌面验收通过。新消息开始前已有上下文超限时，仍由独立压缩运行处理，该路径的节点重挂由 `test_http_auto_compact_uses_reported_usage_and_reparents_reserved_node` 覆盖。
 
 断流场景模拟的是 HTTP 响应提前结束且缺少协议终帧；它不模拟操作系统级连接重置。上游未返回用量时，应用可能保存已有估算值，不应将它解释成供应商计费值。
+
+## 子代理全局模型与压缩验收
+
+在「设置 → 子代理」中选择「跟随主模型」，或选择另一个已启用的供应商及其模型。压缩阈值按词元数设置，独立于主对话的上下文窗口；留空按已知模型上限的 90% 计算。更改只影响新启动的子代理。
+
+复用上面的连续压缩场景和 2 个测试文件：模拟服务设置 `script=test_compact_loop`，子代理阈值设为 `100000`，新对话发送 `/fork test_compact_loop`。该场景通过供应商报告的用量触发阈值，同时严格检查实际压缩请求的工具结果和续接摘要。
+
+- 跟随模式：5 次上游请求都使用主对话模型。
+- 独立模式：将另一个供应商的模型设置为 `mock-reviewer`，5 次上游请求都应使用 `mock-reviewer`，包括 2 次不带工具的摘要请求；子代理运行记录的供应商也应是所选供应商。
+- 子代理详情应显示 2 个独立压缩条目并给出最终回答；重新打开详情后保持一致。主对话不出现子代理的压缩摘要，也不会新增压缩节点。
+
+正式接口回归 `test_http_subagent_global_model_and_compaction` 同时覆盖这 2 种模式、全局配置持久化、真实上游请求、连续压缩和重载后的记录。模拟服务会拒绝缺失工具结果、旧上下文未清除或摘要未进入续接请求的情况。
 
 ## 剪枝摘要大分支验收
 

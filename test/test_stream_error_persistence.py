@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sys
 
@@ -330,6 +331,91 @@ async def _abnormal_termination_persists_usage(tmp_path):
 
 def test_abnormal_termination_persists_usage(tmp_path):
     asyncio.run(_abnormal_termination_persists_usage(tmp_path))
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "max_output_tokens"])
+@pytest.mark.parametrize("content, reasoning", [("尚未完成的正文", "已收到的思考"), ("", "已收到的思考"), ("", "")])
+def test_truncated_output_survives_reload_without_becoming_continuation_state(
+    tmp_path, finish_reason, content, reasoning,
+):
+    from backend.core.chat.canonical_reader import model_state_items_by_node
+    from backend.core.transcript import TranscriptAssembler
+
+    class Provider:
+        def __init__(self):
+            self.calls = []
+
+        async def generate_response_stream(self, model, messages, stream_controller=None, **kwargs):
+            self.calls.append(messages.copy())
+            if len(self.calls) == 2:
+                yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="完整回答")
+                yield StreamChunk(status=StreamStatus.COMPLETE, metadata={"finish_reason": "stop"})
+                return
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text=content)
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="reasoning_delta", text=reasoning)
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="tool_calls_committed", tool_calls=[{
+                "id": "incomplete-call", "type": "function",
+                "function": {"name": "write", "arguments": '{"path":'},
+            }])
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="model_output_item", output_item={
+                "id": "incomplete-state", "kind": "assistant_message",
+                "route_id": fake_model_route("fake-provider", "fake-model")["route_id"],
+                "native_payload": {"signature": "incomplete-signature"},
+            })
+            yield StreamChunk(status=StreamStatus.COMPLETE, metadata={"finish_reason": finish_reason},
+                              usage_info={"input_tokens": 100, "output_tokens": 4096, "total_tokens": 4196})
+
+    async def scenario():
+        provider = Provider()
+        manager = ChatManager(
+            FakeModelManager(provider),
+            ChatStorage(storage_dir=str(tmp_path / "conversations")),
+            PromptStorage(storage_dir=str(tmp_path / "prompts")),
+        )
+        manager.run_manager = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
+        conversation = manager.create_conversation("输出上限")
+        cid = conversation.metadata["id"]
+        chunks = [chunk async for chunk in stream_run(
+            manager, cid, "回答问题", model_id="fake-model", parent_node_id=conversation.current_node_id,
+        )]
+        error = next(chunk for chunk in chunks if chunk["status"] == StreamStatus.ERROR)
+        assert error["error"] == "达到模型输出上限，回答未完成"
+        assert not (error.get("metadata") or {}).get("retryable")
+        assert len(provider.calls) == 1
+        node_id = error["target_node_id"]
+        run = manager.run_manager.list_runs(cid)[0]
+        await manager.run_manager.close()
+        manager.run_manager = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
+        records = manager.run_manager.read_records(run["run_id"])
+        partials = [r for r in records if r["record_type"] == "message_committed" and r["role"] == "assistant"]
+        assert len(partials) == bool(content or reasoning)
+        if partials:
+            partial = partials[0]
+            assert partial["content"]["inline"] == content
+            assert partial["reasoning"]["inline"] == reasoning
+            assert partial["audience"] == "transcript" and partial["interrupted"]
+            assert not partial.get("tool_calls") and not partial.get("model_state_items")
+        assert not any(r["record_type"] in {"tool_execution_started", "tool_result_committed"} for r in records)
+        assert records[-1]["status"] == "failed"
+        assert model_state_items_by_node(manager.chat_repository, cid, [node_id]) == {}
+        node = manager.get_conversation(cid).nodes[node_id]
+        assert node["usage"]["turn_usage"]["total_tokens"] == 4196
+        items = TranscriptAssembler(manager.chat_repository.persistence).snapshot(cid)["items"]
+        assert not any(item["type"] == "assistant_answer" for item in items)
+        saved = json.dumps(items, ensure_ascii=False)
+        assert "达到模型输出上限，回答未完成" in saved
+        if content:
+            assert content in saved
+        if reasoning:
+            assert reasoning in saved
+        async for _ in stream_run(manager, cid, "继续", model_id="fake-model", parent_node_id=node_id):
+            pass
+        assert not any(message["role"] == "assistant" for message in provider.calls[1])
+        items = TranscriptAssembler(manager.chat_repository.persistence).snapshot(cid)["items"]
+        assert [item["content"] for item in items if item["type"] == "assistant_answer"] == ["完整回答"]
+        await manager.run_manager.close()
+
+    asyncio.run(scenario())
 
 
 async def _continue_after_error_keeps_user_message_before_retry_answer(tmp_path):

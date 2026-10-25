@@ -17,6 +17,7 @@ export interface ModelMetadata {
   protocol: 'openai_chat_completions' | 'openai_responses' | 'anthropic_messages' | 'gemini_generate_content';
   endpoint: string;
   context_length?: number | null;
+  max_output_tokens?: number | null;
   supports_vision?: boolean;
   supports_tools?: boolean;
   reasoning_effort?: ReasoningEffortSpec | null;
@@ -282,6 +283,7 @@ export interface ConfigData {
   dev_environment?: DevEnvironmentConfig;
   projects?: Record<string, ProjectCapabilityConfig>;
   memory: MemoryConfig;
+  subagent?: SubagentConfig;
 }
 
 // 配置更新请求
@@ -297,6 +299,13 @@ export interface ConfigUpdateRequest {
   dev_environment?: DevEnvironmentConfig;
   projects?: Record<string, ProjectCapabilityConfig>;
   memory?: MemoryConfig;
+  subagent?: SubagentConfig;
+}
+
+export interface SubagentConfig {
+  provider_id: string | null;
+  model_id: string | null;
+  compact_threshold: number | null;
 }
 
 export interface MemoryConfig {

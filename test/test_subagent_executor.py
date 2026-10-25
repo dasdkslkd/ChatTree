@@ -1,7 +1,8 @@
 import asyncio
 import json
 from time import time
-from types import SimpleNamespace
+from types import SimpleNamespace, MethodType
+from copy import deepcopy
 
 import pytest
 
@@ -15,7 +16,11 @@ from backend.core.capabilities.types import (
     CapabilityKind,
     CapabilitySource,
 )
+from backend.core.config.config import cfg
 from backend.core.config.types import StreamStatus
+from backend.core.persistence import SQLiteRunRepository
+from backend.core.storage.chat_storage import ChatStorage
+from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.runs import RunManager
 from backend.core.tools.tool_manager import ToolManager
 from backend.core.workspace import normalize_workspace
@@ -45,8 +50,10 @@ class FakeProvider:
     def __init__(self, rounds):
         self.rounds = list(rounds)
         self.call_count = 0
+        self.calls = []
 
-    async def generate_response_stream(self, **kwargs):
+    async def generate_response_stream(self, model, messages, **kwargs):
+        self.calls.append({"model": model, "messages": deepcopy(messages), **kwargs})
         self.call_count += 1
         round_items = self.rounds[min(self.call_count - 1, len(self.rounds) - 1)]
         for item in round_items:
@@ -60,15 +67,21 @@ class FakeModelManager:
     def __init__(self, provider):
         self.provider = provider
         self.model_list = {"fake-provider": ["fake-model"]}
+        self.model_requests = []
 
     def get_route(self, provider_id, model_id):
         return fake_model_route(provider_id, model_id)
 
     def get_model(self, provider_id, model_id, is_async=False):
+        self.model_requests.append((provider_id, model_id))
         return self.provider
 
 
 class FakeChatManager:
+    _rough_token_count_for_messages = ChatManager._rough_token_count_for_messages
+    _input_token_breakdown = ChatManager._input_token_breakdown
+    _generate_compact_summary = ChatManager._generate_compact_summary
+
     def __init__(self, provider):
         self.model_manager = FakeModelManager(provider)
         self.tool_manager = FakeToolManager()
@@ -135,6 +148,7 @@ def make_executor(agent, provider):
         run_manager=run_manager,
         capability_registry=FakeRegistry(agent),
     )
+    executor.chat_manager.run_manager = run_manager
     return executor, run_manager
 
 
@@ -448,3 +462,110 @@ def test_subagent_output_schema_validates_json_result():
         assert events[-1]["status"] == "failed"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("settings, expected", [
+    ({}, ("parent-provider", "parent-model")),
+    ({"provider_id": "other-provider", "model_id": "other-model"}, ("other-provider", "other-model")),
+    ({"provider_id": "parent-provider", "model_id": "other-model"}, ("parent-provider", "other-model")),
+])
+def test_global_subagent_model_is_resolved_before_run_creation(monkeypatch, settings, expected):
+    monkeypatch.setitem(cfg.data, "subagent", settings)
+    provider = FakeProvider([[{"status": "content", "event_type": "content_delta", "text": "完成"}]])
+    executor, runs = make_executor(AgentDefinition(name="worker", model_id="role-model"), provider)
+
+    async def scenario():
+        record = await executor.start(
+            conversation_id="conv", agent_name="worker", input_data="检查",
+            provider_id="parent-provider", model_id="parent-model",
+        )
+        # 排队后更改全局选择，不能改变已创建运行的路由。
+        monkeypatch.setitem(cfg.data, "subagent", {"provider_id": "changed", "model_id": "changed"})
+        state, _ = await wait_terminal(runs, "conv", record["run_id"])
+        assert state["status"] == "completed"
+        assert (state["metadata"]["provider_id"], state["metadata"]["model_id"]) == expected
+        assert executor.chat_manager.model_manager.model_requests == [expected]
+        assert provider.calls[0]["model"] == expected[1]
+        assert executor.chat_manager.conversation.current_model == "fake-model"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("threshold", [None, 3000])
+@pytest.mark.parametrize("summary_finish", ["stop", "length", "stopped"])
+def test_subagent_compaction_is_persistent_and_isolated(tmp_path, monkeypatch, threshold, summary_finish):
+    from unittest.mock import AsyncMock
+    from backend.core.chat.compact import COMPACT_MAX_OUTPUT_TOKENS
+
+    monkeypatch.setitem(cfg.data, "subagent", {"compact_threshold": threshold})
+    monkeypatch.setitem(cfg.data, "context_window", 200_000)
+    task = "整理资料并给出结论"
+
+    def tool_round(index):
+        return [{
+            "status": StreamStatus.COMPLETE,
+            "event_type": "tool_calls_committed",
+            "tool_calls": [{"id": f"read-{index}", "function": {"name": "read", "arguments": "{}"}}],
+        }]
+
+    summary_round = [
+        {"status": "content", "event_type": "content_delta", "text": "<summary>已读资料，继续整理。</summary>"},
+        {"status": "stopped" if summary_finish == "stopped" else "complete",
+         "metadata": {"finish_reason": summary_finish}, "tokens_used": 42},
+    ]
+    provider = FakeProvider([
+        tool_round(1), deepcopy(summary_round), tool_round(2), deepcopy(summary_round),
+        [{"status": "content", "event_type": "content_delta", "text": "最终结论"}],
+    ])
+    manager = ChatManager(
+        FakeModelManager(provider), ChatStorage(str(tmp_path / "conversations")),
+        PromptStorage(str(tmp_path / "prompts")), FakeToolManager(),
+    )
+    manager._execute_tool_calls = MethodType(FakeChatManager._execute_tool_calls, manager)
+    manager.tool_manager.execute_tool = AsyncMock(return_value="历史事实" * 1500)
+    route = fake_model_route("fake-provider", "fake-model")
+    route["capabilities"]["context_length"] = 5000
+    monkeypatch.setattr(manager.model_manager, "get_route", lambda *_: route)
+    runs = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
+    manager.run_manager = runs
+    conversation = manager.create_conversation("主对话保持不变")
+    before = manager.get_conversation(conversation.metadata["id"]).to_dict()
+    executor = SubagentExecutor(
+        chat_manager=manager, run_manager=runs,
+        capability_registry=FakeRegistry(AgentDefinition(name="worker", tools=["read"])),
+    )
+
+    async def scenario():
+        record = await executor.start(
+            conversation_id=conversation.metadata["id"], agent_name="worker", input_data=task,
+            provider_id="fake-provider", model_id="fake-model", parent_node_id=conversation.current_node_id,
+        )
+        state, records = await wait_terminal(runs, conversation.metadata["id"], record["run_id"])
+        boundaries = [item for item in records if item.get("subtype") == "compact_boundary"]
+        summaries = [item for item in records if item.get("subtype") == "compact_summary"]
+        if summary_finish == "stop":
+            assert state["status"] == "completed"
+            assert len(boundaries) == len(summaries) == 2
+            assert [call.get("max_tokens") for call in provider.calls] == [None, COMPACT_MAX_OUTPUT_TOKENS, None, COMPACT_MAX_OUTPUT_TOKENS, None]
+            for index in (1, 3):
+                assert provider.calls[index]["tools"] is None
+            for index in (2, 4):
+                messages = provider.calls[index]["messages"]
+                assert sum(message["content"] == task for message in messages) == 1
+                assert any("已读资料" in str(message["content"]) for message in messages)
+                assert any("ChatTree Worker Fork Prompt" in str(message["content"]) for message in messages)
+                assert not any(message.get("tool_calls") or message.get("model_state_items") for message in messages)
+                assert "历史事实" not in json.dumps(messages, ensure_ascii=False)
+            snapshot = runs.timeline_snapshot(record["run_id"])
+            assert snapshot["state"]["answer"] == "最终结论"
+            assert len([item for item in snapshot["state"]["entries"] if item["type"] == "compact"]) == 2
+            reloaded_runs = RunManager(repository=SQLiteRunRepository(manager.chat_repository.persistence))
+            assert reloaded_runs.timeline_snapshot(record["run_id"])["state"]["answer"] == "最终结论"
+        else:
+            assert state["status"] == ("cancelled" if summary_finish == "stopped" else "failed")
+            assert not boundaries and not summaries
+            assert len(provider.calls) == 2
+        assert manager.get_conversation(conversation.metadata["id"]).to_dict() == before
+        assert manager.canonical_messages_by_node(conversation.metadata["id"], list(conversation.nodes)) == {}
+
+    asyncio.run(scenario())
