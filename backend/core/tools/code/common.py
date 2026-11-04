@@ -139,24 +139,6 @@ def _detect_output_encoding(value: bytes) -> Optional[str]:
     return str(encoding) if encoding else None
 
 
-def _decode_search_text(value: bytes) -> tuple[str, str]:
-    try:
-        text = value.decode("utf-8-sig")
-        if "\x00" not in text:
-            return "utf-8", text
-    except UnicodeDecodeError:
-        pass
-    # 单字节兼容编码的 ASCII 前缀不提供编码依据；含零字节时保留原始字节对齐。
-    sample = value if b"\x00" in value else value.lstrip(bytes(range(128)))
-    encoding = _detect_output_encoding(sample)
-    if encoding is None:
-        raise UnicodeError("Text encoding could not be identified")
-    text = value.decode(encoding)
-    if "\x00" in text:
-        raise UnicodeError("Binary content is not searchable text")
-    return encoding, text
-
-
 def _shell_env() -> Dict[str, str]:
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")

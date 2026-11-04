@@ -15,7 +15,6 @@ from backend.core.shell_profile import ShellProfileResolver
 from backend.core.tools import code as code_tools
 from backend.core.tools.base import BaseTool
 from backend.core.tools.code import common as code_common
-from backend.core.tools.code import python_fallback as code_python_fallback
 from backend.core.tools.code import ripgrep as code_ripgrep
 from backend.core.tools.code import (
     ApplyPatchTool,
@@ -481,7 +480,8 @@ def test_glob_real_ripgrep_matches_python_ignore_and_hidden_rules(tmp_path, monk
     for output in ("files", "content", "count"):
         found = load(run(search.execute(pattern=".+", glob="**/*.py", output=output, limit=20)))
         paths = found["files"] if output == "files" else [item["path"] for item in found["matches" if output == "content" else "counts"]]
-        assert sorted(paths) == rg_result["files"]
+        native = subprocess.run([shutil.which("rg"), "--no-config", "--no-require-git", "--files-with-matches", "--glob", "**/*.py", "--", ".+", "."], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", check=True)
+        assert sorted(paths) == sorted(line.replace("\\", "/").removeprefix("./") for line in native.stdout.splitlines())
 
 
 def test_glob_does_not_resolve_ripgrep_results(tmp_path, monkeypatch):
@@ -820,11 +820,11 @@ def test_read_file_rejects_non_utf8(tmp_path):
 
 
 def test_grep_returns_matching_lines_and_skips_binary_content(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+    require_rg()
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("alpha\nneedle here\n", encoding="utf-8")
     (tmp_path / "src" / "other.txt").write_text("no match\n", encoding="utf-8")
-    (tmp_path / "src" / "bad.py").write_bytes(b"needle\x00\n")
+    (tmp_path / "src" / "bad.py").write_bytes(b"\x00needle\n")
     tool = SearchFilesTool(make_config(tmp_path))
 
     result = load(run(tool.execute(pattern="needle", path="src", glob="*.py", regex=False, output="content", limit=10)))
@@ -835,7 +835,7 @@ def test_grep_returns_matching_lines_and_skips_binary_content(tmp_path, monkeypa
         "text": "needle here",
         "type": "match",
     }]
-    assert result["skipped_files"] == ["src/bad.py"]
+    assert result["skipped_files"] == []
     assert result["truncated"] is False
 
 
@@ -867,6 +867,7 @@ def test_grep_uses_ripgrep_and_translates_options(tmp_path, monkeypatch):
         glob="*.py",
         regex=False,
         ignore_case=True,
+        encoding="gbk",
         respect_gitignore=False,
         include_hidden=True,
         output="content",
@@ -876,6 +877,7 @@ def test_grep_uses_ripgrep_and_translates_options(tmp_path, monkeypatch):
     args = calls[0][0]
     assert args[0] == str(fake_rg)
     assert "--fixed-strings" in args
+    assert args[args.index("--encoding") + 1] == "gbk"
     assert "--ignore-case" in args
     assert "--no-ignore" in args
     assert "--hidden" in args
@@ -956,36 +958,11 @@ def test_grep_single_file_matches_workspace_relative_glob(tmp_path, monkeypatch)
     assert result["files"] == ["backend/core/tools/code_tools.py"]
 
 
-def test_grep_single_file_rg_fast_path_deduplicates_context(tmp_path, monkeypatch):
+def test_grep_single_file_does_not_repeat_visibility_checks(tmp_path, monkeypatch):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("needle\n", encoding="utf-8")
     fake_rg = tmp_path / "rg.exe"
-    events = [
-        {
-            "type": "context",
-            "data": {
-                "path": {"text": "app.py"},
-                "lines": {"text": "old context\n"},
-                "line_number": 1,
-            },
-        },
-        {
-            "type": "context",
-            "data": {
-                "path": {"text": "app.py"},
-                "lines": {"text": "duplicate context\n"},
-                "line_number": 1,
-            },
-        },
-        {
-            "type": "match",
-            "data": {
-                "path": {"text": "app.py"},
-                "lines": {"text": "needle\n"},
-                "line_number": 1,
-            },
-        },
-    ]
+    events = [{"type": "match", "data": {"path": {"text": "app.py"}, "lines": {"text": "needle\n"}, "line_number": 1}}]
 
     def fake_popen(args, **kwargs):
         return FakePopen(
@@ -1017,31 +994,13 @@ def test_grep_count_uses_ripgrep_when_available(tmp_path, monkeypatch):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "app.py").write_text("needle\nneedle\n", encoding="utf-8")
     fake_rg = tmp_path / "rg.exe"
-    events = [
-        {
-            "type": "match",
-            "data": {
-                "path": {"text": "app.py"},
-                "lines": {"text": "needle\n"},
-                "line_number": 1,
-            },
-        },
-        {
-            "type": "match",
-            "data": {
-                "path": {"text": "app.py"},
-                "lines": {"text": "needle\n"},
-                "line_number": 2,
-            },
-        },
-    ]
     calls = []
 
     def fake_popen(args, **kwargs):
         calls.append((args, kwargs))
         return FakePopen(
             args,
-            stdout_text="\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n",
+            stdout_text="app.py\x002\n",
             **kwargs,
         )
 
@@ -1053,7 +1012,7 @@ def test_grep_count_uses_ripgrep_when_available(tmp_path, monkeypatch):
 
     assert result["engine"] == "rg"
     assert result["counts"] == [{"path": "src/app.py", "count": 2}]
-    assert "--json" in calls[0][0]
+    assert "--count" in calls[0][0] and "--null" in calls[0][0]
 
 
 def test_grep_timeout_returns_error_without_python_rescan(tmp_path, monkeypatch):
@@ -1064,12 +1023,8 @@ def test_grep_timeout_returns_error_without_python_rescan(tmp_path, monkeypatch)
         processes.append(process)
         return process
 
-    def unexpected_python(**kwargs):
-        pytest.fail("Timed-out search must not restart in Python")
-
     monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: tmp_path / "rg.exe")
     monkeypatch.setattr(subprocess, "Popen", hanging_popen)
-    monkeypatch.setattr(code_python_fallback, "_grep_files_python", unexpected_python)
     tool = SearchFilesTool(make_config(tmp_path, command_timeout_seconds=1))
 
     result = load(run(tool.execute(pattern="needle", path=".", output="content")))
@@ -1079,20 +1034,15 @@ def test_grep_timeout_returns_error_without_python_rescan(tmp_path, monkeypatch)
     assert processes[0].terminated
 
 
-def test_grep_python_fallback_supports_regex_and_ignore_case(tmp_path, monkeypatch):
+def test_grep_requires_ripgrep(tmp_path, monkeypatch):
     monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
-    (tmp_path / "notes.txt").write_text("Alpha\nneedle-42\n", encoding="utf-8")
-    tool = SearchFilesTool(make_config(tmp_path))
-
-    result = load(run(tool.execute(pattern=r"NEEDLE-\d+", ignore_case=True, output="content")))
-
-    assert result["engine"] == "python"
-    assert result["fallback_reason"] == "ripgrep_not_installed"
-    assert result["matches"][0]["text"] == "needle-42"
+    result = load(run(SearchFilesTool(make_config(tmp_path)).execute(pattern="needle")))
+    assert result["error"]["type"] == "ripgrep_failed"
+    assert result["error"]["message"] == "ripgrep_not_installed"
 
 
-def test_grep_python_fallback_preserves_truncated_content_page(tmp_path, monkeypatch):
-    monkeypatch.setattr(code_ripgrep, "_resolve_ripgrep_executable", lambda: None)
+def test_grep_native_preserves_truncated_content_page(tmp_path):
+    require_rg()
     (tmp_path / "notes.txt").write_text(
         "before\nneedle one\nmiddle\nneedle two\nafter\n",
         encoding="utf-8",

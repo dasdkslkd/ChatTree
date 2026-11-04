@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
-from . import common, python_fallback, ripgrep
+from . import common, ripgrep
 
 
 def _glob_for_type(glob: str, type_name: str) -> str:
@@ -32,8 +32,6 @@ def _shape_grep_payload(payload: Dict[str, Any], *, output: str, limit: int, off
         "engine": payload.get("engine"),
         "skipped_files": payload.get("skipped_files", []),
     }
-    if payload.get("fallback_reason"):
-        shaped["fallback_reason"] = payload.get("fallback_reason")
     if output == "files":
         files = list(payload.get("files") or [])
         page = files[offset:offset + limit]
@@ -80,7 +78,7 @@ class SearchFilesTool(common._CodeTool):
     @property
     def description(self) -> str:
         return (
-            "Search workspace file contents with ripgrep-style regex, decoding each file according to its detected text encoding. Use this to locate files and line numbers, "
+            "Search workspace file contents with native ripgrep regex, file filtering and encoding rules. Use this to locate files and line numbers, "
             "not to read large known-file excerpts. When the file and target area are known, use a precise grep first "
             "and then read that file window. Prefer output=files for broad discovery; use output=content only for a "
             "specific pattern with a small limit/context. Use this instead of shell for grep/rg/Select-String."
@@ -101,7 +99,7 @@ class SearchFilesTool(common._CodeTool):
                 },
                 "glob": {
                     "type": "string",
-                    "description": "File glob within path. Narrow this for directory searches, for example *.py.",
+                    "description": "Native file glob within path, for example *.py. Explicit globs can override ignore and hidden rules; explicit file paths bypass glob filtering.",
                 },
                 "type": {"type": "string", "description": "Language shortcut such as py, ts, or rust when glob is not set."},
                 "output": {
@@ -113,8 +111,12 @@ class SearchFilesTool(common._CodeTool):
                 "offset": {"type": "integer", "minimum": 0},
                 "regex": {"type": "boolean"},
                 "ignore_case": {"type": "boolean"},
-                "respect_gitignore": {"type": "boolean", "description": "Enabled by default; excludes paths specified by version control ignore files."},
-                "include_hidden": {"type": "boolean", "description": "Disabled by default; excludes hidden files and directories."},
+                "respect_gitignore": {"type": "boolean", "description": "Enabled by default; uses native ignore rules. Explicit paths and globs can override these rules."},
+                "include_hidden": {"type": "boolean", "description": "Disabled by default; native hidden filtering applies unless overridden by an explicit path or glob."},
+                "encoding": {
+                    "type": "string",
+                    "description": "Native text encoding, for example gbk, big5 or shift_jis. Defaults to auto: UTF-8 search with BOM-based UTF-16 detection; other encodings are not guessed.",
+                },
                 "multiline": {"type": "boolean"},
                 "context": {
                     "type": "integer",
@@ -156,8 +158,8 @@ class SearchFilesTool(common._CodeTool):
         hidden = bool(kwargs.get("include_hidden", False))
         filter_notice = "\n".join(
             message for enabled, message in (
-                (not no_ignore, "忽略文件被过滤"),
-                (not hidden, "隐藏文件被过滤"),
+                (not no_ignore, "遵循原生忽略规则，显式路径或包含规则可覆盖"),
+                (not hidden, "遵循原生隐藏规则，显式路径或包含规则可覆盖"),
             ) if enabled
         )
         multiline = bool(kwargs.get("multiline", False))
@@ -181,89 +183,35 @@ class SearchFilesTool(common._CodeTool):
                 "output": output,
             },
         )
-        fallback_reason: Optional[str] = "ripgrep_not_installed"
         rg_path = ripgrep._resolve_ripgrep_executable()
-        if rg_path is not None:
-            rg_payload, fallback_reason = ripgrep._grep_with_rg(
-                rg_path=rg_path,
-                workspace=self.workspace,
-                root=root,
-                pattern=pattern,
-                glob=glob,
-                max_results=limit + offset,
-                fixed_strings=fixed_strings,
-                ignore_case=ignore_case,
-                no_ignore=no_ignore,
-                hidden=hidden,
-                before_context=before_context,
-                after_context=after_context,
-                files_with_matches=files_with_matches,
-                count_mode=count_mode,
-                multiline=multiline,
-                exclude_globs=exclude_globs,
-                deadline=deadline,
-                event_sink=event_sink,
-            )
-            if rg_payload is not None:
-                common._emit_tool_observation(
-                    event_sink,
-                    "tool_progress",
-                    status="running",
-                    progress={
-                        "phase": "complete",
-                        "engine": "rg",
-                        "searched_files": rg_payload.get("searched_files"),
-                        "matched_files": len(rg_payload.get("files") or []),
-                        "matches": len(rg_payload.get("matches") or []),
-                    },
-                )
-                payload = _shape_grep_payload(rg_payload, output=output, limit=limit, offset=offset)
-                if filter_notice:
-                    payload["notice"] = filter_notice
-                return common._json(payload)
-            if fallback_reason and fallback_reason.startswith("ripgrep_invalid_regex:"):
-                return common._error("invalid_query", fallback_reason.split(":", 1)[1])
-            if fallback_reason != "ripgrep_not_installed":
-                return common._ripgrep_error(fallback_reason)
-
-        common._emit_tool_observation(
-            event_sink,
-            "tool_progress",
-            status="running",
-            progress={"phase": "python_fallback", "reason": fallback_reason},
-        )
-        payload = python_fallback._grep_files_python(
+        if rg_path is None:
+            return common._ripgrep_error("ripgrep_not_installed")
+        rg_payload, error_reason = ripgrep._grep_with_rg(
+            rg_path=rg_path,
             workspace=self.workspace,
             root=root,
             pattern=pattern,
             glob=glob,
-            limit=limit,
-            offset=offset,
+            max_results=limit + offset,
             fixed_strings=fixed_strings,
             ignore_case=ignore_case,
-            multiline=multiline,
             no_ignore=no_ignore,
             hidden=hidden,
             before_context=before_context,
             after_context=after_context,
-            output=output,
+            files_with_matches=files_with_matches,
+            count_mode=count_mode,
+            multiline=multiline,
             exclude_globs=exclude_globs,
+            encoding=str(kwargs.get("encoding") or "auto"),
             deadline=deadline,
             event_sink=event_sink,
         )
-        if fallback_reason and "error" not in payload:
-            payload["fallback_reason"] = fallback_reason
-        common._emit_tool_observation(
-            event_sink,
-            "tool_progress",
-            status="running",
-            progress={
-                "phase": "complete",
-                "engine": "python",
-                "searched_files": payload.get("searched_files"),
-                "matches": len(payload.get("matches") or []),
-            },
-        )
-        if filter_notice and "error" not in payload:
+        if rg_payload is None:
+            if error_reason and error_reason.startswith("ripgrep_invalid_regex:"):
+                return common._error("invalid_query", error_reason.split(":", 1)[1])
+            return common._ripgrep_error(error_reason)
+        payload = _shape_grep_payload(rg_payload, output=output, limit=limit, offset=offset)
+        if filter_notice:
             payload["notice"] = filter_notice
         return common._json(payload)

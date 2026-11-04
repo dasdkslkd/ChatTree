@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ import pytest
 from PIL import Image
 
 from backend.core.config.config import cfg
-from backend.core.tools.code import common, python_fallback, ripgrep, search_files
+from backend.core.tools.code import common, ripgrep, search_files
 from backend.tests.test_mock_provider_http_v3 import (
     http_v3_runtime, _create_conversation, _start_run, _wait_finished, _records,
 )
@@ -103,7 +104,7 @@ def test_read_mock_declared_parameters(http_v3_runtime, monkeypatch, subtests):
 
 ENCODED_TEXTS = {
     **{encoding: ("编码自适应搜索，包含中文内容与重复匹配。" * 8, "编码自适应搜索") for encoding in (
-        "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be", "gbk", "gb18030",
+        "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "gbk", "gb18030",
     )},
     "big5": ("中文測試內容，文字編碼識別與搜尋結果。" * 8, "中文測試內容"),
     "shift_jis": ("日本語検索テスト、文字エンコーディングの識別。" * 8, "日本語検索テスト"),
@@ -138,11 +139,11 @@ GREP_CASES = {
         ("通配优先于语言条件", {"path": "scope", "pattern": "scope-marker", "type": "py", "glob": "*.txt"}, {"files": ["scope/keep.txt"]}),
         ("字符集合通配", {"path": "scope", "pattern": "scope-marker", "glob": "[kn]*.py"}, {"files": ["scope/keep.py", "scope/nested/keep.py"]}),
         ("原生通配分支", {"path": ".", "pattern": "scope-marker", "glob": "scope/{keep,nested/keep}.py"}, {"files": ["scope/keep.py", "scope/nested/keep.py"]}),
-        ("单文件通配不匹配", {"glob": "*.txt"}, {"files": []}),
+        ("显式文件优先于通配", {"glob": "*.txt"}, {"files": ["src/app.py"]}),
         ("单文件工作区相对通配", {"glob": "src/*.py"}, {"files": ["src/app.py"]}),
         ("排除目录", {"path": "scope", "pattern": "scope-marker", "glob": "*.py", "exclude": ["nested/**"]}, {"files": ["scope/keep.py"]}),
-        ("排除单文件", {"exclude": ["src/app.py"]}, {"files": []}),
-        ("单文件按名称排除", {"exclude": ["app.py"]}, {"files": []}),
+        ("显式文件优先于路径排除", {"exclude": ["src/app.py"]}, {"files": ["src/app.py"]}),
+        ("显式文件优先于名称排除", {"exclude": ["app.py"]}, {"files": ["src/app.py"]}),
         ("排除工作区相对文件", {"path": "scope", "pattern": "scope-marker", "glob": "*.py", "exclude": ["scope/keep.py"]}, {"files": ["scope/nested/keep.py"]}),
     ],
     "outputs": [
@@ -176,32 +177,31 @@ GREP_CASES = {
         ("其他编码计数", {"path": "src/legacy.txt", "output": "count"}, {"counts": [{"path": "src/legacy.txt", "count": 1}], "skipped_files": []}),
     ],
     "encodings": [
-        *[(encoding + "-" + output, {"path": "encoded/" + encoding + ".txt", "pattern": pattern, "output": output}, {
+        *[(encoding + "-" + output, {"path": "encoded/" + encoding + ".txt", "pattern": pattern, "output": output, "encoding": {"utf-8-sig": "auto", "utf-16": "auto", "utf-16-le": "utf-16le", "utf-16-be": "utf-16be"}.get(encoding, encoding)}, {
             "files" if output == "files" else "counts" if output == "count" else "matches":
                 ["encoded/" + encoding + ".txt"] if output == "files" else
                 [{"path": "encoded/" + encoding + ".txt", "count": 2}] if output == "count" else
                 [{"path": "encoded/" + encoding + ".txt", "line": line, "text": text + " marker", "type": "match"} for line in (2, 3)],
             "skipped_files": [], "truncated": False,
         }) for encoding, (text, pattern) in ENCODED_TEXTS.items() for output in ("files", "content", "count")],
-        *[("混合编码目录-" + output, {"path": "encoded", "pattern": "marker", "output": output}, {
+        *[("字节标记自动编码-" + output, {"path": "encoded", "glob": "{utf-8,utf-8-sig,utf-16}.txt", "pattern": "marker", "output": output}, {
             "files" if output == "files" else "counts" if output == "count" else "matches":
-                ["encoded/" + encoding + ".txt" for encoding in ENCODED_TEXTS] if output == "files" else
-                [{"path": "encoded/" + encoding + ".txt", "count": 2} for encoding in ENCODED_TEXTS] if output == "count" else
-                [{"path": "encoded/" + encoding + ".txt", "line": line, "text": text + " marker", "type": "match"} for encoding, (text, _) in ENCODED_TEXTS.items() for line in (2, 3)],
-            "skipped_files": ["encoded/binary.txt"], "truncated": False,
+                ["encoded/" + encoding + ".txt" for encoding in ("utf-8", "utf-8-sig", "utf-16")] if output == "files" else
+                [{"path": "encoded/" + encoding + ".txt", "count": 2} for encoding in ("utf-8", "utf-8-sig", "utf-16")] if output == "count" else
+                [{"path": "encoded/" + encoding + ".txt", "line": line, "text": ENCODED_TEXTS[encoding][0] + " marker", "type": "match"} for encoding in ("utf-8", "utf-8-sig", "utf-16") for line in (2, 3)],
+            "skipped_files": [], "truncated": False,
         }) for output in ("files", "content", "count")],
-        ("混合编码精确排除", {"path": "encoded", "pattern": "marker", "exclude": ["encoded/gbk.txt"]}, {"files": ["encoded/" + encoding + ".txt" for encoding in ENCODED_TEXTS if encoding != "gbk"]}),
-        ("混合编码恰好满页", {"path": "encoded", "pattern": "marker", "limit": len(ENCODED_TEXTS)}, {"count": len(ENCODED_TEXTS), "truncated": False, "next_offset": None}),
-        ("混合编码最后一页", {"path": "encoded", "pattern": "marker", "limit": 1, "offset": len(ENCODED_TEXTS) - 1}, {"count": 1, "truncated": False, "next_offset": None}),
-        ("其他编码忽略大小写", {"path": "encoded/cp1252.txt", "pattern": "CAFÉ", "ignore_case": True, "output": "count"}, {"counts": [{"path": "encoded/cp1252.txt", "count": 2}]}),
-        ("其他编码跨行匹配", {"path": "encoded/gbk.txt", "pattern": "marker\n编码", "multiline": True, "output": "count"}, {"counts": [{"path": "encoded/gbk.txt", "count": 1}]}),
-        ("其他编码上下文", {"path": "encoded/gbk.txt", "pattern": "编码自适应搜索", "output": "content", "context": 1}, {"matches": [
+        ("不猜测其他编码", {"path": "encoded/gbk.txt", "pattern": "编码自适应搜索"}, {"files": []}),
+        ("非法编码", {"path": "encoded/gbk.txt", "encoding": "not-an-encoding", "pattern": "marker"}, {"error": "ripgrep_failed"}),
+        ("其他编码忽略大小写", {"path": "encoded/cp1252.txt", "encoding": "windows-1252", "pattern": "CAFÉ", "ignore_case": True, "output": "count"}, {"counts": [{"path": "encoded/cp1252.txt", "count": 2}]}),
+        ("其他编码跨行匹配", {"path": "encoded/gbk.txt", "encoding": "gbk", "pattern": "marker\n编码", "multiline": True, "output": "count"}, {"counts": [{"path": "encoded/gbk.txt", "count": 1}]}),
+        ("其他编码上下文", {"path": "encoded/gbk.txt", "encoding": "gbk", "pattern": "编码自适应搜索", "output": "content", "context": 1}, {"matches": [
             {"path": "encoded/gbk.txt", "line": 1, "text": "head", "type": "context"},
             *[{"path": "encoded/gbk.txt", "line": line, "text": ENCODED_TEXTS["gbk"][0] + " marker", "type": "match"} for line in (2, 3)],
             {"path": "encoded/gbk.txt", "line": 4, "text": "tail", "type": "context"},
         ]}),
-        ("二进制文本不参与搜索", {"path": "encoded/binary.txt", "pattern": "marker"}, {"files": [], "skipped_files": ["encoded/binary.txt"]}),
-        *[("编码特征位于长文件末尾-" + output, {"path": "src/long-legacy.txt", "pattern": "编码自适应搜索", "output": output}, {
+        ("二进制文件原生过滤", {"path": "encoded", "glob": "binary.txt", "pattern": "marker"}, {"files": [], "skipped_files": []}),
+        *[("编码特征位于长文件末尾-" + output, {"path": "src/long-legacy.txt", "encoding": "gbk", "pattern": "编码自适应搜索", "output": output}, {
             "files" if output == "files" else "counts" if output == "count" else "matches":
                 ["src/long-legacy.txt"] if output == "files" else
                 [{"path": "src/long-legacy.txt", "count": 1}] if output == "count" else
@@ -212,14 +212,14 @@ GREP_CASES = {
 }
 
 
-@pytest.mark.parametrize("engine", ["rg", "python"])
 @pytest.mark.parametrize("group", [*GREP_CASES, "visibility"])
-def test_grep_mock_declared_parameters(http_v3_runtime, monkeypatch, subtests, engine, group):
+def test_grep_mock_declared_parameters(http_v3_runtime, monkeypatch, subtests, group):
+    engine = "rg"
     runtime = http_v3_runtime
     executable = shutil.which("rg")
-    if engine == "rg" and executable is None:
+    if executable is None:
         pytest.skip("ripgrep is not installed")
-    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: Path(executable) if engine == "rg" else None)
+    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: Path(executable))
     monkeypatch.setitem(cfg.data["tools"], "max_result_length", 100000)
     monkeypatch.setitem(cfg.data["tools"], "max_round_result_length", 1000000)
     files = {
@@ -233,18 +233,19 @@ def test_grep_mock_declared_parameters(http_v3_runtime, monkeypatch, subtests, e
         "scope/nested/ignored.py": "scope-marker\n", "scope/local.py": "scope-marker\n",
         ".git/config": "needle\n",
     }
+    if group != "visibility":
+        files = {name: text for name, text in files.items() if not name.startswith("scope/") or name in {"scope/keep.py", "scope/nested/keep.py", "scope/keep.txt"}}
     for name, content in files.items():
         path = runtime.home / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8", newline="\n")
     (runtime.home / "src/legacy.txt").write_bytes("中文needle\n".encode("utf-16"))
     (runtime.home / "scope/nested/keep.py").write_bytes("scope-marker\n".encode("utf-16"))
-    (runtime.home / "scope/.hidden-dir/ignored.py").write_bytes("scope-marker\n".encode("utf-32"))
     if group == "encodings":
         (runtime.home / "encoded").mkdir()
         for encoding, (text, _) in ENCODED_TEXTS.items():
             (runtime.home / "encoded" / (encoding + ".txt")).write_bytes(("head\n" + text + " marker\n" + text + " marker\ntail\n").encode(encoding))
-        (runtime.home / "encoded/binary.txt").write_bytes(b"marker\x00\n")
+        (runtime.home / "encoded/binary.txt").write_bytes(b"\x00marker\n")
         (runtime.home / "src/long-legacy.txt").write_bytes(("A" * 220000 + "\n" + ENCODED_TEXTS["gbk"][0] + "\n").encode("gbk"))
     (runtime.home / ".git/info").mkdir()
     (runtime.home / ".git/info/exclude").write_text("scope/local.py\n", encoding="utf-8")
@@ -254,9 +255,11 @@ def test_grep_mock_declared_parameters(http_v3_runtime, monkeypatch, subtests, e
     if group == "visibility":
         cases = []
         for hidden, respect in [(False, True), (True, True), (False, False), (True, False)]:
-            expected = sorted(name for name in files if name.startswith("scope/") and name.endswith(".py") and
-                              (hidden or not any(part.startswith(".") for part in Path(name).parts)) and
-                              (not respect or name not in {"scope/ignored.py", "scope/drop/secret.py", "scope/.hidden-dir/ignored.py", "scope/nested/ignored.py", "scope/local.py"}))
+            native = subprocess.run([executable, "--no-config", "--no-require-git", "--files-with-matches", "--glob", "scope/**/*.py",
+                                     *(["--hidden"] if hidden else []), *([] if respect else ["--no-ignore"]), "--", "scope-marker", "."],
+                                    cwd=runtime.home, capture_output=True, text=True, encoding="utf-8", check=False)
+            assert native.returncode == 0, native.stderr
+            expected = sorted(line.replace("\\", "/").removeprefix("./") for line in native.stdout.splitlines())
             for output in ("files", "content", "count"):
                 arguments = {"path": ".", "pattern": "scope-marker", "glob": "scope/**/*.py", "include_hidden": hidden, "respect_gitignore": respect, "output": output}
                 rows = expected if output == "files" else [{"path": name, **({"count": 1} if output == "count" else {"line": 1, "text": "scope-marker", "type": "match"})} for name in expected]
@@ -292,9 +295,9 @@ def test_grep_mock_declared_parameters(http_v3_runtime, monkeypatch, subtests, e
             payload = json.loads(result["output"])
             if group == "visibility":
                 assert payload.get("notice") == {
-                    (False, True): "忽略文件被过滤\n隐藏文件被过滤",
-                    (True, True): "忽略文件被过滤",
-                    (False, False): "隐藏文件被过滤",
+                    (False, True): "遵循原生忽略规则，显式路径或包含规则可覆盖\n遵循原生隐藏规则，显式路径或包含规则可覆盖",
+                    (True, True): "遵循原生忽略规则，显式路径或包含规则可覆盖",
+                    (False, False): "遵循原生隐藏规则，显式路径或包含规则可覆盖",
                     (True, False): None,
                 }[(arguments["include_hidden"], arguments["respect_gitignore"])]
             if "error" not in expected:
@@ -447,15 +450,15 @@ def test_read_mock_explicit_batch_round_budget(http_v3_runtime, monkeypatch, sub
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows hidden attributes")
-@pytest.mark.parametrize("engine", ["rg", "python"])
-def test_grep_mock_windows_attributes(http_v3_runtime, monkeypatch, subtests, engine):
+def test_grep_mock_windows_attributes(http_v3_runtime, monkeypatch, subtests):
+    engine = "rg"
     import ctypes
 
     runtime = http_v3_runtime
     executable = shutil.which("rg")
-    if engine == "rg" and executable is None:
+    if executable is None:
         pytest.skip("ripgrep is not installed")
-    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: Path(executable) if engine == "rg" else None)
+    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: Path(executable))
     monkeypatch.setitem(cfg.data["tools"], "max_result_length", 100000)
     monkeypatch.setitem(cfg.data["tools"], "max_round_result_length", 100000)
     files = ["system/visible.txt", "system/secret.txt", "system/secret-dir/child.txt"]
@@ -484,7 +487,8 @@ def test_grep_mock_windows_attributes(http_v3_runtime, monkeypatch, subtests, en
             assert message["content"] == result["output"]
             payload = json.loads(result["output"])
             paths = payload["files"] if output == "files" else [item["path"] for item in payload["matches" if output == "content" else "counts"]]
-            assert sorted(paths) == sorted(files if hidden else ["system/visible.txt"])
+            native = subprocess.run([executable, "--no-config", "--no-require-git", "--files-with-matches", "--glob", "system/**/*.txt", *(["--hidden"] if hidden else []), "--", "needle", "."], cwd=runtime.home, capture_output=True, text=True, encoding="utf-8", check=True)
+            assert sorted(paths) == sorted(line.replace("\\", "/").removeprefix("./") for line in native.stdout.splitlines())
 
 
 @pytest.mark.parametrize("vision", [False, True])
@@ -546,11 +550,7 @@ def test_grep_mock_timeout_stops_native_process(http_v3_runtime, monkeypatch):
         now[0] += 301
         return process
 
-    def unexpected_fallback(**kwargs):
-        raise AssertionError("timed-out native search restarted in Python")
-
     monkeypatch.setattr(ripgrep.subprocess, "Popen", popen)
-    monkeypatch.setattr(python_fallback, "_grep_files_python", unexpected_fallback)
     scenario = "test_grep_timeout_contract"
     monkeypatch.setitem(SCENARIOS, scenario, {
         0: [ToolCall("grep", '{"pattern":"needle","path":"file.txt"}'), Finish("tool_calls")],

@@ -4,6 +4,8 @@ import asyncio
 from contextlib import contextmanager
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import threading
@@ -149,14 +151,15 @@ def test_mock_provider_glob_scans_only_requested_prefix_and_preserves_visibility
     assert results[1]["scanned_entries"] == 4
     assert results[2]["files"] == ["artist-sync/download.py"]
     assert len(scans) == 3
-    assert all(argv[-1] == "artist-sync" and cwd == str(runtime.home) for argv, cwd in scans)
+    assert all(argv[-1] == "artist-sync" and cwd == str(runtime.home) for argv, cwd in scans[:2])
+    assert scans[2][0][-1] == "." and scans[2][1] == str(runtime.home)
     requests = runtime.mock_state.snapshot()["requests"]
     assert len(requests) == 4
     for name in ("glob", "grep"):
         schema = next(tool["function"] for tool in requests[0]["tools"] if tool["function"]["name"] == name)
         properties = schema["parameters"]["properties"]
-        assert properties["include_hidden"]["description"] == "Disabled by default; excludes hidden files and directories."
-        assert properties["respect_gitignore"]["description"] == "Enabled by default; excludes paths specified by version control ignore files."
+        assert "Disabled by default" in properties["include_hidden"]["description"]
+        assert "Enabled by default" in properties["respect_gitignore"]["description"]
     assert runtime.mock_state.errors == 0
 
 
@@ -202,7 +205,11 @@ def test_mock_provider_file_visibility_flag_matrix(http_v3_runtime, monkeypatch,
     assert len([message for message in requests[1]["messages"] if message["role"] == "tool"]) == 2
     assert runtime.mock_state.errors == 0
     print(json.dumps({"pattern": pattern, "git_repository": git_repository, **flags, "expected": expected, "observed": observed}, ensure_ascii=False))
-    assert observed == {"glob": expected, "grep": expected}
+    native = subprocess.run([shutil.which("rg"), "--no-config", "--no-require-git", "--files-with-matches", "--glob", pattern,
+                             *(["--hidden"] if include_hidden else []), *([] if respect_gitignore else ["--no-ignore"]), "--", "needle", "."],
+                            cwd=runtime.home, capture_output=True, text=True, encoding="utf-8", check=True)
+    native_files = sorted(line.replace("\\", "/").removeprefix("./") for line in native.stdout.splitlines())
+    assert observed == {"glob": expected, "grep": native_files}
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows hidden attributes")
@@ -237,7 +244,9 @@ def test_mock_provider_windows_hidden_attributes(http_v3_runtime, monkeypatch, i
     observed = {"glob": sorted(payloads["glob"]["files"]), "grep": sorted(grep_files)}
     print(json.dumps({"include_hidden": include_hidden, "expected": expected, "observed": observed}, ensure_ascii=False))
     assert runtime.mock_state.errors == 0
-    assert observed == {"glob": expected, "grep": expected}
+    native = subprocess.run([shutil.which("rg"), "--no-config", "--no-require-git", "--files-with-matches", "--glob", "**/*.txt", *(["--hidden"] if include_hidden else []), "--", "needle", "."], cwd=runtime.home, capture_output=True, text=True, encoding="utf-8", check=True)
+    native_files = sorted(line.replace("\\", "/").removeprefix("./") for line in native.stdout.splitlines())
+    assert observed == {"glob": expected, "grep": native_files}
 
 
 def test_binding_notification_starts_model_only_reply_once(http_v3_runtime):

@@ -37,68 +37,38 @@ def test_default_search_budget_is_five_minutes(tmp_path):
 
 
 @pytest.mark.parametrize("output", ["files", "content", "count"])
-def test_grep_native_page_does_not_preload_or_walk_unmatched_files(tmp_path, monkeypatch, engine, output):
-    for index in range(5):
+@pytest.mark.parametrize("matched_files", [0, 1, 5])
+def test_grep_delegates_all_search_to_one_native_process(tmp_path, monkeypatch, engine, output, matched_files):
+    for index in range(matched_files):
         (tmp_path / f"match-{index}.txt").write_text("needle\n" * 7, encoding="utf-8")
     (tmp_path / "noise").mkdir()
     for index in range(64):
         (tmp_path / "noise" / f"file-{index}.txt").write_text("irrelevant\n", encoding="utf-8")
-    original_read, original_popen = Path.read_bytes, ripgrep.subprocess.Popen
-    reads, processes = [], []
+    tool = SearchFilesTool(config(tmp_path))
+    original_popen = ripgrep.subprocess.Popen
+    processes = []
 
-    def read(path):
-        if path.is_relative_to(tmp_path):
-            assert path.parent != tmp_path / "noise"
-            reads.append(path)
-        return original_read(path)
+    def unexpected_python(*args, **kwargs):
+        pytest.fail("Native search must not read files or walk directories in Python")
 
     def popen(argv, **kwargs):
-        assert reads == []
+        assert kwargs.get("stdin") is None
         process = original_popen(argv, **kwargs)
         processes.append(process)
         return process
 
-    def unexpected_walk(*args, **kwargs):
-        pytest.fail("A full native result page must not start an encoding scan")
-
-    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(Path, "read_bytes", unexpected_python)
+    monkeypatch.setattr(Path, "read_text", unexpected_python)
+    monkeypatch.setattr(os, "walk", unexpected_python)
+    monkeypatch.setattr(python_fallback, "_iter_glob_candidates", unexpected_python)
     monkeypatch.setattr(ripgrep.subprocess, "Popen", popen)
-    monkeypatch.setattr(python_fallback, "_iter_glob_candidates", unexpected_walk)
-    result = execute(SearchFilesTool(config(tmp_path)), pattern="needle", output=output, limit=2, offset=1, respect_gitignore=False)
+    result = execute(tool, pattern="needle", glob="*.txt", output=output, limit=2, offset=1)
+    total = matched_files * (7 if output == "content" else 1)
     assert result["engine"] == engine
-    assert result["count"] == 2
-    assert result["truncated"] is True
-    assert result["next_offset"] == 3
-    assert 1 <= len(reads) <= 4
-    assert all(process.poll() is not None for process in processes)
-    if output == "count":
-        assert all(item["count"] == 7 for item in result["counts"])
-
-
-@pytest.mark.parametrize("output", ["files", "content", "count"])
-def test_grep_decoded_page_stops_reading_remaining_candidates(tmp_path, monkeypatch, engine, output):
-    paths = [tmp_path / f"legacy-{index}.txt" for index in range(5)]
-    for path in paths:
-        path.write_bytes(("编码自适应搜索，包含中文内容与重复匹配。\n" * 7).encode("gbk"))
-    tail = tmp_path / "irrelevant.txt"
-    tail.write_text("irrelevant", encoding="utf-8")
-    original_read = Path.read_bytes
-    reads = []
-
-    def read(path):
-        if path.is_relative_to(tmp_path):
-            assert path != tail
-            reads.append(path)
-        return original_read(path)
-
-    monkeypatch.setattr(Path, "read_bytes", read)
-    monkeypatch.setattr(python_fallback, "_iter_glob_candidates", lambda *args, **kwargs: iter([*paths, tail]))
-    result = execute(SearchFilesTool(config(tmp_path)), pattern="编码自适应搜索", output=output, limit=2, offset=1)
-    assert result["engine"] == engine
-    assert result["count"] == 2
-    assert result["truncated"] is True
-    assert result["next_offset"] == 3
-    assert 1 <= len(reads) <= 4
+    assert result["count"] == min(2, max(0, total - 1))
+    assert result["truncated"] is (total > 3)
+    assert result["next_offset"] == (3 if total > 3 else None)
+    assert len(processes) == 1 and processes[0].poll() is not None
     if output == "count":
         assert all(item["count"] == 7 for item in result["counts"])
 
@@ -122,7 +92,7 @@ def test_fixed_prefix_avoids_python_resolution_of_unrelated_subtrees(tmp_path, m
 
     def popen(argv, **kwargs):
         assert kwargs["cwd"] == str(tmp_path)
-        assert argv[-1] == "tmp/target"
+        assert argv[-1] == ("tmp/target" if "--files" in argv else ".")
         return original_popen(argv, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve)
@@ -135,7 +105,7 @@ def test_fixed_prefix_avoids_python_resolution_of_unrelated_subtrees(tmp_path, m
     assert result["scanned_entries"] == 2
     found = execute(SearchFilesTool(config(tmp_path)), pattern="needle", glob="tmp/target/**/*.txt", output="files")
     assert set(found["files"]) == set(result["files"])
-    assert visited == [tmp_path / "tmp/target"]
+    assert visited == []
 
 
 def test_multiple_prefixes_keep_sort_pagination_and_directory_results(tmp_path, engine):
@@ -195,26 +165,15 @@ def test_narrowed_prefix_preserves_parent_file_ignore_rules(tmp_path, engine, pa
     result = execute(ListFilesTool(config(tmp_path)), path=path, pattern=pattern, sort="path")
     assert result["files"] == ["src/branch/keep.py"]
     found = execute(SearchFilesTool(config(tmp_path)), path=path, pattern="x", glob=pattern)
-    assert found["files"] == result["files"]
+    assert found["files"] == sorted(f"src/branch/{name}" for name in ["inside-secret.py", "keep.py", "parent-secret.py", "root-secret.py"])
 
 
-@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("filename", [".hidden.txt", "ignored.txt"])
-def test_single_file_search_respects_visibility_flags(tmp_path, monkeypatch, native, filename):
-    executable = shutil.which("rg") if native else None
-    if native and executable is None:
-        pytest.skip("ripgrep is not installed")
-    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: Path(executable) if executable else None)
-    (tmp_path / filename).write_text("needle", encoding="utf-8")
+def test_grep_explicit_file_uses_native_filter_precedence(tmp_path, engine, filename):
     (tmp_path / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
-    for include_hidden, respect_gitignore in [(False, True), (True, True), (False, False), (True, False)]:
-        flags = {"include_hidden": include_hidden, "respect_gitignore": respect_gitignore}
-        expected = [filename] if (include_hidden or not filename.startswith(".")) and (not respect_gitignore or filename != "ignored.txt") else []
-        if native:
-            listing = execute(ListFilesTool(config(tmp_path)), path=filename, pattern="*.txt", **flags)
-            assert listing["files"] == expected
-        found = execute(SearchFilesTool(config(tmp_path)), path=filename, pattern="needle", glob="*.txt", **flags)
-        assert found["files"] == expected
+    (tmp_path / filename).write_text("needle", encoding="utf-8")
+    found = execute(SearchFilesTool(config(tmp_path)), path=filename, pattern="needle", glob="*.missing", exclude=[filename])
+    assert found["files"] == [filename]
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is not installed")
@@ -224,23 +183,6 @@ def test_grep_prefix_does_not_treat_native_glob_alternatives_as_literal(tmp_path
         (tmp_path / directory / "file.txt").write_text("needle", encoding="utf-8")
     result = execute(SearchFilesTool(config(tmp_path)), pattern="needle", glob="src/{a,b}/*.txt")
     assert set(result["files"]) == {"src/a/file.txt", "src/b/file.txt"}
-
-
-def test_python_grep_budget_expires_even_without_matches(tmp_path, monkeypatch):
-    now = [1000.0]
-    clock = SimpleNamespace(monotonic=lambda: now[0])
-    for module in [common, list_files, search_files]:
-        monkeypatch.setattr(module, "time", clock)
-    monkeypatch.setattr(ripgrep, "_resolve_ripgrep_executable", lambda: None)
-
-    def walk(*args, **kwargs):
-        now[0] += 301
-        yield str(tmp_path), [], ["irrelevant.txt"]
-
-    monkeypatch.setattr(python_fallback.os, "walk", walk)
-    result = execute(SearchFilesTool(config(tmp_path)), pattern="needle", glob="**/*.missing")
-    assert result["error"]["type"] == "search_timeout"
-    assert "files" not in result
 
 
 @pytest.mark.parametrize("elapsed,success", [(150, True), (299, True), (301, False)])
@@ -332,3 +274,13 @@ def test_rg_execution_error_does_not_start_fallback(tmp_path, monkeypatch, tool_
     monkeypatch.setattr(ripgrep.subprocess, "Popen", denied)
     result = execute(tool_class(config(tmp_path)), **params)
     assert result["error"]["type"] == "ripgrep_failed"
+
+
+@pytest.mark.parametrize("unrestricted", [False, True])
+def test_grep_native_exclusions_enforce_workspace_protection(tmp_path, engine, unrestricted):
+    (tmp_path / "protected[1]").mkdir()
+    (tmp_path / "protected[1]/secret.txt").write_text("needle", encoding="utf-8")
+    (tmp_path / "visible.txt").write_text("needle", encoding="utf-8")
+    tool = SearchFilesTool(CodeToolConfig(workspace_roots=[tmp_path], protected_paths=[Path("protected[1]")], unrestricted=unrestricted))
+    found = execute(tool, pattern="needle", glob="**/*.txt")
+    assert found["files"] == (["protected[1]/secret.txt", "visible.txt"] if unrestricted else ["visible.txt"])
