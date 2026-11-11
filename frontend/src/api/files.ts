@@ -40,13 +40,13 @@ export const filesApi = {
     return response.data;
   },
   // 列出目录内容（单层，供文件树懒加载）
-  list: async (path: string): Promise<ListDirectoryResponse> => {
-    const response = await apiClient.get('/files/list', { params: { path } });
+  list: async (path: string, signal?: AbortSignal): Promise<ListDirectoryResponse> => {
+    const response = await apiClient.get('/files/list', { params: { path }, signal });
     return response.data;
   },
   // 读取文本文件内容；二进制/超长时只返回元信息
-  content: async (path: string): Promise<FileContentResponse> => {
-    const response = await apiClient.get('/files/content', { params: { path } });
+  content: async (path: string, signal?: AbortSignal): Promise<FileContentResponse> => {
+    const response = await apiClient.get('/files/content', { params: { path }, signal });
     return response.data;
   },
   // 在系统文件管理器中定位显示

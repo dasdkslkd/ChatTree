@@ -13,6 +13,7 @@ import {
 import { toast } from '@/utils/toast';
 import { filesApi, type FileEntry } from '../api/files';
 import { getApiErrorMessage } from '../api/errors';
+import { useFileRefresh } from '../hooks/useFileRefresh';
 import { useThemeStore } from '../store/themeStore';
 import { MarkdownView } from './markdown/MarkdownView';
 import { SyntaxHighlighter, oneDark, oneLight } from './markdown/languages';
@@ -89,6 +90,19 @@ function toNode(entry: FileEntry, parentPath: string): TreeNode {
   };
 }
 
+/** 目录重新读取后保留同一路径的展开状态；未变化的节点沿用原引用。 */
+function mergeEntries(node: TreeNode, entries: FileEntry[]): TreeNode {
+  const existing = new Map(node.children.map((child) => [child.name, child]));
+  const children = entries.map((entry) => {
+    const child = existing.get(entry.name);
+    if (!child || child.type !== entry.type) return toNode(entry, node.path);
+    return child.size === entry.size ? child : { ...child, size: entry.size };
+  });
+  return children.length === node.children.length && children.every((child, index) => child === node.children[index])
+    ? node
+    : { ...node, children };
+}
+
 /** 按路径在树中查找节点（含子目录，递归）。 */
 function findNode(nodes: TreeNode[], path: string): TreeNode | null {
   for (const node of nodes) {
@@ -103,7 +117,7 @@ function findNode(nodes: TreeNode[], path: string): TreeNode | null {
 
 /** 按路径重建树，仅替换目标节点为新对象，其余引用保持不变。 */
 function updateNodeInTree(nodes: TreeNode[], path: string, updater: (node: TreeNode) => TreeNode): TreeNode[] {
-  return nodes.map((node) => {
+  const updated = nodes.map((node) => {
     if (node.path === path) return updater(node);
     if (node.type === 'dir' && node.children.length) {
       const newer = updateNodeInTree(node.children, path, updater);
@@ -111,9 +125,10 @@ function updateNodeInTree(nodes: TreeNode[], path: string, updater: (node: TreeN
     }
     return node;
   });
+  return updated.every((node, index) => node === nodes[index]) ? nodes : updated;
 }
 
-export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
+export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string[]; visible?: boolean }) {
   // 去重、去空后的多根目录（森林的顶级节点来源于此）。
   const roots = useMemo(() => [...new Set(rawRoots.filter(Boolean))], [rawRoots]);
   const [nodes, setNodes] = useState<TreeNode[] | null>(null);
@@ -134,49 +149,44 @@ export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
   const tabBarRef = useRef<HTMLDivElement | null>(null);
   const treeDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    if (roots.length === 0) {
-      setNodes([]);
-      setLoading(false);
-      return;
-    }
+  const loadTree = useCallback(async (signal: AbortSignal) => {
     const existing = nodesRef.current ?? [];
-    const missing = roots.filter((root) => !existing.some((n) => n.path === root));
-    Promise.all(
-      missing.map(async (root) => {
-        const data = await filesApi.list(root);
-        return {
-          name: baseName(root),
-          path: root,
-          type: 'dir' as const,
-          size: 0,
-          expanded: true,
-          loading: false,
-          children: data.entries.map((entry) => toNode(entry, root)),
-        };
-      }),
-    )
-      .then((added) => {
-        if (cancelled) return;
-        setNodes((curr) => {
-          const keep = (curr ?? []).filter((n) => roots.includes(n.path));
-          const keepPaths = new Set(keep.map((n) => n.path));
-          return [...keep, ...added.filter((n) => !keepPaths.has(n.path))];
-        });
-      })
-      .catch((loadError) => {
-        if (!cancelled) setError(getApiErrorMessage(loadError, '加载目录失败'));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
+    const paths: string[] = [];
+    const collect = (node: TreeNode) => {
+      if (node.type !== 'dir' || !node.expanded || node.loading) return;
+      paths.push(node.path);
+      node.children.forEach(collect);
     };
+    roots.forEach((root) => {
+      const node = existing.find((item) => item.path === root);
+      if (node) collect(node);
+      else paths.push(root);
+    });
+    const results = await Promise.allSettled(paths.map((path) => filesApi.list(path, signal)));
+    if (signal.aborted) return;
+    setNodes((current) => {
+      const previous = current ?? [];
+      let next = roots.map((root) => previous.find((node) => node.path === root) ?? {
+        name: baseName(root),
+        path: root,
+        type: 'dir' as const,
+        size: 0,
+        expanded: true,
+        loading: false,
+        children: [],
+      });
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+          next = updateNodeInTree(next, paths[index], (node) => mergeEntries(node, result.value.entries));
+        }
+      });
+      return next.length === previous.length && next.every((node, index) => node === previous[index]) ? previous : next;
+    });
+    const failure = results.find((result, index) => result.status === 'rejected' && roots.includes(paths[index]));
+    setError(failure?.status === 'rejected' ? getApiErrorMessage(failure.reason, '加载目录失败') : null);
+    setLoading(false);
   }, [roots]);
+  const reloadTop = useFileRefresh(loadTree, visible && treeOpen);
 
   const openNode = useCallback((node: TreeNode) => {
     if (node.type === 'dir') return;
@@ -218,8 +228,7 @@ export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
     filesApi
       .list(dirPath)
       .then((data) => {
-        const children = data.entries.map((entry) => toNode(entry, dirPath));
-        setNodes((curr) => (curr ? updateNodeInTree(curr, dirPath, (node) => ({ ...node, loading: false, expanded: true, children })) : curr));
+        setNodes((curr) => (curr ? updateNodeInTree(curr, dirPath, (node) => ({ ...mergeEntries(node, data.entries), loading: false, expanded: true })) : curr));
       })
       .catch(() => {
         setNodes((curr) => (curr ? updateNodeInTree(curr, dirPath, (node) => ({ ...node, loading: false, expanded: false })) : curr));
@@ -256,26 +265,6 @@ export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
   }, []);
 
   // ── 右键菜单 ─────────────────────────────────────────────────────────
-  const reloadTop = useCallback(() => {
-    if (roots.length === 0) return;
-    Promise.all(
-      roots.map(async (root) => {
-        const data = await filesApi.list(root);
-        return {
-          name: baseName(root),
-          path: root,
-          type: 'dir' as const,
-          size: 0,
-          expanded: true,
-          loading: false,
-          children: data.entries.map((entry) => toNode(entry, root)),
-        };
-      }),
-    )
-      .then(setNodes)
-      .catch((loadError) => setError(getApiErrorMessage(loadError, '加载目录失败')));
-  }, [roots]);
-
   const openRowMenu = useCallback((node: TreeNode, event: React.MouseEvent) => {
     event.preventDefault();
     setMenu({ x: event.clientX, y: event.clientY, kind: node.type, path: node.path, name: node.name });
@@ -486,6 +475,7 @@ export function FileBrowser({ roots: rawRoots }: { roots: string[] }) {
               key={activePath}
               path={activePath}
               name={openFiles.find((f) => f.path === activePath)?.name ?? ''}
+              visible={visible}
             />
           ) : (
             <Empty text="从文件树中选择文件以查看内容" />
@@ -648,7 +638,7 @@ const TreeRow = memo(function TreeRow({
   );
 });
 
-const FileViewer = memo(function FileViewer({ path, name }: { path: string; name: string }) {
+const FileViewer = memo(function FileViewer({ path, name, visible }: { path: string; name: string; visible: boolean }) {
   const resolvedTheme = useThemeStore((s) => s.resolvedTheme);
   const [state, setState] = useState<{ loading: boolean; error: string | null; data: { content: string; binary: boolean; truncated: boolean } | null }>({
     loading: true,
@@ -656,21 +646,21 @@ const FileViewer = memo(function FileViewer({ path, name }: { path: string; name
     data: null,
   });
 
-  useEffect(() => {
-    let cancelled = false;
-    setState({ loading: true, error: null, data: null });
-    filesApi
-      .content(path)
-      .then((data) => {
-        if (!cancelled) setState({ loading: false, error: null, data });
-      })
-      .catch((loadError) => {
-        if (!cancelled) setState({ loading: false, error: getApiErrorMessage(loadError, '加载文件失败'), data: null });
-      });
-    return () => {
-      cancelled = true;
-    };
+  const loadContent = useCallback(async (signal: AbortSignal) => {
+    try {
+      const data = await filesApi.content(path, signal);
+      if (signal.aborted) return;
+      setState((current) => (
+        !current.loading && !current.error && current.data?.content === data.content
+        && current.data.binary === data.binary && current.data.truncated === data.truncated
+          ? current
+          : { loading: false, error: null, data }
+      ));
+    } catch (loadError) {
+      if (!signal.aborted) setState({ loading: false, error: getApiErrorMessage(loadError, '加载文件失败'), data: null });
+    }
   }, [path]);
+  useFileRefresh(loadContent, visible);
 
   if (state.loading) return <Empty text="加载中..." />;
   if (state.error) return <Empty text={state.error} />;

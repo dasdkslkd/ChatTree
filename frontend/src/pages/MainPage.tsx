@@ -3715,7 +3715,7 @@ export default function ChatPage() {
             style={{ display: outlineCollapsed || rightPanelView !== 'files' ? 'none' : undefined }}
           >
             {fileBrowserRoots.length > 0 ? (
-              <FileBrowser key={fileBrowserProjectId} roots={fileBrowserRoots} />
+              <FileBrowser key={fileBrowserProjectId} roots={fileBrowserRoots} visible={!outlineCollapsed && rightPanelView === 'files'} />
             ) : (
               <div className="px-3 py-4 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
                 暂无可浏览的项目目录。
