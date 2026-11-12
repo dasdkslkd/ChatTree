@@ -21,7 +21,8 @@ await writeFile(
     "import MarkdownRich from '@/components/markdown/MarkdownRich';",
     "import { parseMarkdown } from '@/utils/markdownParser';",
     "import { createMarkdownParser } from '@/services/markdownWorker';",
-    "export { MarkdownBasic, MarkdownRich, parseMarkdown, createMarkdownParser };",
+    "import { fileLinkComponents } from '@/components/markdown/fileLinks';",
+    "export { MarkdownBasic, MarkdownRich, parseMarkdown, createMarkdownParser, fileLinkComponents };",
     '',
   ].join('\n'),
   'utf8',
@@ -31,7 +32,15 @@ await build({
   root: projectRoot,
   logLevel: 'silent',
   configFile: false,
-  plugins: [(await import('@vitejs/plugin-react')).default()],
+  plugins: [(await import('@vitejs/plugin-react')).default(), {
+    name: 'file-link-ports',
+    load(id) {
+      const file = id.replaceAll('\\', '/');
+      if (file.endsWith('/src/api/files.ts')) return 'export const filesApi = { open: async () => ({}) };';
+      if (file.endsWith('/src/store/conversationStore.ts')) return 'export const useConversationStore = { getState: () => ({}) };';
+      if (file.endsWith('/src/utils/toast.ts')) return 'export const toast = { error() {} };';
+    },
+  }],
   build: {
     ssr: entryPath,
     outDir: outputDir,
@@ -123,6 +132,40 @@ for (const source of [
 }
 assert.equal(bundle.parseMarkdown('普通文字🙂'.repeat(500)).previewTree, null);
 assert.equal(bundle.parseMarkdown('🙂'.repeat(8000)).previewTree, null);
+
+// 用真实解析、过滤和组件链路验证，避免组件替身掩盖链接被提前清空或重复嵌套。
+const linkCases = [
+  ['访问https://example.com/data提供了数据；[**说明**](https://example.org)', ['https://example.com/data', 'https://example.org'], '<strong>说明</strong>'],
+  ['联系 a.b+tag@example.com 或 <a@example.com>', ['mailto:a.b+tag@example.com', 'mailto:a@example.com']],
+  ['`https://example.com/中文`', ['https://example.com/中文']],
+  ['[文件](file:///C:/docs/a.txt)', ['#chattree-file-C%3A%2Fdocs%2Fa.txt'], '>文件</a>'],
+  ['[中文](<D:/资料/my report.md>)', ['#chattree-file-D%3A%2F%E8%B5%84%E6%96%99%2Fmy%20report.md'], '>中文</a>'],
+  ['[说明](docs/readme.md#L12)', ['#chattree-file-docs%2Freadme.md'], '>说明</a>'],
+  ['[文档](https://example.com/中文?q=中文)', ['https://example.com/%E4%B8%AD%E6%96%87?q=%E4%B8%AD%E6%96%87'], '>文档</a>'],
+  ['[**docs/readme.md**](https://example.com)', ['https://example.com'], '<strong>docs/readme.md</strong>'],
+  ['访问https://example.com/data提供了数据', ['https://example.com/data'], '>https://example.com/data</a>提供了数据'],
+  ['见 docs/readme.md, ./a.txt; D:/a.txt。', ['#chattree-file-docs%2Freadme.md', '#chattree-file-.%2Fa.txt', '#chattree-file-D%3A%2Fa.txt']],
+  ['`D:\\资料\\my report.md` 与 `README.md`', ['#chattree-file-D%3A%5C%E8%B5%84%E6%96%99%5Cmy%20report.md', '#chattree-file-README.md']],
+  ['`cat docs/readme.md`\n\n> ```ts\n> const p = "docs/readme.md";\n> ```', []],
+  ['- [x] 完成\n\n| 左 | 右 |\n| :--- | ---: |\n| docs/readme.md | 正文 |', ['#chattree-file-docs%2Freadme.md'], 'class="task-list-item"'],
+  ['[引用][file]\n\n[file]: file:///C:/docs/a.txt "标题"', ['#chattree-file-C%3A%2Fdocs%2Fa.txt'], 'title="标题"'],
+  ['[危险](javascript:alert%281%29) [损坏](file:///C:/bad%XX.txt)', ['', '']],
+  ['[锚点](#top) [邮件](mailto:a@example.com) [网页](//example.com/a)', ['#top', 'mailto:a@example.com', '//example.com/a']],
+];
+for (const [source, hrefs, contains] of linkCases) {
+  const parsed = bundle.parseMarkdown(source);
+  for (const Renderer of [bundle.MarkdownBasic, bundle.MarkdownRich]) {
+    for (const parsedTree of [undefined, parsed.tree]) {
+      const html = renderToStaticMarkup(React.createElement(Renderer, {
+        components: bundle.fileLinkComponents, parsedTree,
+      }, source));
+      assert.deepEqual([...html.matchAll(/<a\b([^>]*)>/g)].map(match => match[1].match(/href="([^"]*)"/)?.[1] ?? ''), hrefs, source);
+      assert.doesNotMatch(html, /<a\b[^>]*>(?:(?!<\/a>)[\s\S])*<a\b/, source);
+      assert.doesNotMatch(html, /node="\[object Object\]"/, source);
+      if (contains) assert.ok(html.includes(contains), `${source}\n${html}`);
+    }
+  }
+}
 
 const previousWorker = globalThis.Worker;
 globalThis.Worker = class {

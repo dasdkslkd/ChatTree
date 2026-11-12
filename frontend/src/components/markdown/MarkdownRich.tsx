@@ -1,3 +1,4 @@
+import { rehypeLinks } from '../../utils/rehypeLinks';
 import ReactMarkdown, { type Options } from 'react-markdown';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize from 'rehype-sanitize';
@@ -13,6 +14,7 @@ const katexOptions = { throwOnError: false, trust: false };
 export default function MarkdownRich({ children, components, parsedTree, enableMermaid = false }: MarkdownRendererProps & { enableMermaid?: boolean }) {
   const rehypePlugins: NonNullable<Options['rehypePlugins']> = [
     rehypeRaw,
+    rehypeLinks,
     rehypeSanitize,
     [rehypeKatex, katexOptions],
   ];

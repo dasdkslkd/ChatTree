@@ -1,13 +1,31 @@
 import type { PhrasingContent, Root } from 'mdast';
 import { unified, type Processor, type PluggableList } from 'unified';
 import remarkParse from 'remark-parse';
-import remarkGfm from 'remark-gfm';
+import { gfmFootnote } from 'micromark-extension-gfm-footnote';
+import { gfmStrikethrough } from 'micromark-extension-gfm-strikethrough';
+import { gfmTable } from 'micromark-extension-gfm-table';
+import { gfmTaskListItem } from 'micromark-extension-gfm-task-list-item';
+import { gfmFootnoteFromMarkdown } from 'mdast-util-gfm-footnote';
+import { gfmStrikethroughFromMarkdown } from 'mdast-util-gfm-strikethrough';
+import { gfmTableFromMarkdown } from 'mdast-util-gfm-table';
+import { gfmTaskListItemFromMarkdown } from 'mdast-util-gfm-task-list-item';
 import remarkMath from 'remark-math';
 import { visit } from 'unist-util-visit';
 import { detectMarkdownFeatures } from './markdownFeatures';
 import { normalizeMathDelimiters } from './normalizeMathDelimiters';
 
-export const basicRemarkPlugins: PluggableList = [[remarkGfm, { singleTilde: false }]];
+function remarkFormatting(this: Processor) {
+  const data = this.data();
+  // 使用原扩展的正式语法组件；裸链接统一交给渲染前处理，避免提前吞掉中文及后续标记。
+  (data.micromarkExtensions ??= []).push(
+    gfmFootnote(), gfmStrikethrough({ singleTilde: false }), gfmTable(), gfmTaskListItem(),
+  );
+  (data.fromMarkdownExtensions ??= []).push(
+    gfmFootnoteFromMarkdown(), gfmStrikethroughFromMarkdown(), gfmTableFromMarkdown(), gfmTaskListItemFromMarkdown(),
+  );
+}
+
+export const basicRemarkPlugins: PluggableList = [remarkFormatting];
 export const richRemarkPlugins: PluggableList = [...basicRemarkPlugins, remarkMath];
 const basicParser = unified().use(remarkParse).use(basicRemarkPlugins);
 const richParser = unified().use(remarkParse).use(richRemarkPlugins);

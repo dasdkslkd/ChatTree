@@ -1,93 +1,80 @@
 export const FILE_LINK_PREFIX = '#chattree-file-';
+export const ABSOLUTE_FILE_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/(?!\/)|~[\\/])/;
 
 export interface LinkRange {
   start: number;
   end: number;
-  kind: 'url' | 'file';
+  kind: 'url' | 'file' | 'email';
   value: string;
 }
 
-// 路径段字符集：排除空白、引号、括号、冒号、CJK 与全角标点，
-// 避免把括号备注、相邻中文误并入路径
-const PATH_SEGMENT = String.raw`[^\s<>"'|?*:()\[\]{}\u3000-\u303f\u3400-\u9fff\uff00-\uffef]`;
-
-// 匹配文件路径：
-// - Windows 绝对路径：盘符 + 至少两级
-// - POSIX 绝对路径：根 + 至少两级（要求扩展名）
-// - 相对路径：仅 ASCII 词字符、至少两级（要求扩展名），可带 ./ 或 ../ 前缀
-export const FILE_PATH_PATTERN = new RegExp(
-  [
-    String.raw`[A-Za-z]:[\\/]${PATH_SEGMENT}+(?:[\\/]${PATH_SEGMENT}+)+`,
-    `/(?:${PATH_SEGMENT}+/)+${PATH_SEGMENT}+`,
-    String.raw`(?:\.\.?/)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+`,
-  ].join('|'),
-  'g',
-);
-
-// 网页链接：仅识别 http(s) 协议；字符集排除 CJK 与全角标点，防止吞并紧随的中文
-const URL_PATTERN = /https?:\/\/[^\s<>"'\u3000-\u303f\u3400-\u9fff\uff00-\uffef]+/g;
-
-// 扩展名必须以字母开头：排除 3.10/3.11 这类数字点号文本
+// 普通正文以空白和标点分隔；带空格的路径交给显式链接或独立行内代码。
+const PATH_TOKEN = /(?<![\p{L}\p{N}_./\\:@%#?=-])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\.{1,2}[\\/]|\/(?!\/)|[\p{L}\p{N}_.-]+[\\/])[^\s<>"'`|?*:#，。；：、！？（）「」『』【】[\]{}]+/gu;
+const URL_TOKEN = /(?:https?:\/\/|www\.)[^\s<>"'`\u3000-\u303f\u3400-\u9fff\uff00-\uffef]+/gi;
 const HAS_EXTENSION = /\.[A-Za-z][A-Za-z0-9]*$/;
-const WINDOWS_ABSOLUTE = /^[A-Za-z]:[\\/]/;
-export const TRAILING_PUNCTUATION = /[.,;:!?，。；：、」』）)\]>]+$/;
 
-function trimTrailingPunctuation(value: string): string {
-  let result = value;
-  while (TRAILING_PUNCTUATION.test(result)) {
-    result = result.replace(TRAILING_PUNCTUATION, '');
+function trimEnd(value: string): string {
+  let result = value.replace(/[.,;:!?]+$/, '');
+  for (;;) {
+    const last = result.at(-1);
+    const open = last === ')' ? '(' : last === ']' ? '[' : last === '}' ? '{' : null;
+    if (!open || result.split(last!).length <= result.split(open).length) return result;
+    result = result.slice(0, -1).replace(/[.,;:!?]+$/, '');
   }
-  return result;
 }
 
-// URL 尾部裁剪：剥离句末标点；括号保持平衡（Wikipedia 式 URL 保留成对括号）
-function trimUrlEnd(url: string): string {
-  let result = url;
-  for (;;) {
-    const stripped = result.replace(/[.,;:!?，。；：、」』\]>]+$/, '');
-    if (stripped.length < result.length) {
-      result = stripped;
-      continue;
+export function isFilePath(value: string): boolean {
+  if (!value || /[\r\n<>"`|?*]/.test(value)) return false;
+  if (value.replace(/^[A-Za-z]:/, '').includes(':')) return false;
+  if (ABSOLUTE_FILE_PATH.test(value) || /^\.{1,2}[\\/]/.test(value)) return true;
+  // 无路径前缀时要求扩展名，且首段不能是带空格的命令文字。
+  return HAS_EXTENSION.test(value) && !/\s/.test(value.split(/[\\/]/)[0]);
+}
+
+// 显式链接已给出目标边界，不再按普通正文的字符集截断。
+// 在安全过滤之前转换为应用内文件链接，保留其余协议的默认过滤规则。
+export function filePathFromHref(href: string): string | null {
+  if (!href || /^[#?]/.test(href) || href.startsWith('//')) return null;
+  try {
+    if (/^file:\/\//i.test(href)) {
+      const url = new URL(href);
+      const path = decodeURIComponent(url.pathname);
+      return url.hostname ? `//${url.hostname}${path}` : path.replace(/^\/([A-Za-z]:)/, '$1');
     }
-    const last = result[result.length - 1];
-    if (last !== ')' && last !== '）') break;
-    const closes = [...result].filter((ch) => ch === ')' || ch === '）').length;
-    const opens = [...result].filter((ch) => ch === '(' || ch === '（').length;
-    if (closes <= opens) break;
-    result = result.slice(0, -1);
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(href) && !/^[A-Za-z]:[\\/]/.test(href)) return null;
+    return decodeURIComponent(href.split(/[?#]/, 1)[0]).replace(/:\d+(?::\d+)?$/, '') || null;
+  } catch {
+    return null;
   }
-  return result;
 }
 
 export function findLinkRanges(text: string): LinkRange[] {
+  if (!/[\\/@]|www\./i.test(text)) return [];
   const results: LinkRange[] = [];
-  const urlRanges: LinkRange[] = [];
-
-  for (const match of text.matchAll(URL_PATTERN)) {
-    const start = match.index ?? 0;
-    const value = trimUrlEnd(match[0]);
-    const end = start + value.length;
-    if (end > start) {
-      const range = { start, end, kind: 'url' as const, value };
-      results.push(range);
-      urlRanges.push(range);
+  // 未支持的协议也不能被局部识别成本地文件。
+  const addresses = [...text.matchAll(/(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`]+/g)];
+  for (const match of text.matchAll(URL_TOKEN)) {
+    const start = match.index;
+    if (start > 0 && /[\w@/]/.test(text[start - 1])) continue;
+    const value = trimEnd(match[0]);
+    try {
+      const url = new URL(/^www\./i.test(value) ? `http://${value}` : value);
+      if (url.hostname) results.push({ start, end: start + value.length, kind: 'url', value });
+    } catch { /* 不把流式输出中的未完成地址变成链接。 */ }
+  }
+  for (const match of text.matchAll(PATH_TOKEN)) {
+    const start = match.index;
+    const value = trimEnd(match[0]);
+    if (addresses.some((address) => start < address.index + address[0].length && start + value.length > address.index)) continue;
+    if (results.some((range) => start < range.end && start + value.length > range.start)) continue;
+    if (isFilePath(value)) results.push({ start, end: start + value.length, kind: 'file', value });
+  }
+  for (const match of text.matchAll(/(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!results.some((range) => start < range.end && end > range.start)) {
+      results.push({ start, end, kind: 'email', value: match[0] });
     }
   }
-
-  for (const match of text.matchAll(FILE_PATH_PATTERN)) {
-    const start = match.index ?? 0;
-    const raw = match[0];
-    // URL 优先：跳过与网页链接重叠的匹配（避免把 URL 片段当作本地路径）
-    if (urlRanges.some((range) => start < range.end && start + raw.length > range.start)) continue;
-    // 非 Windows 路径要求最后一段带字母开头的扩展名
-    if (!WINDOWS_ABSOLUTE.test(raw)) {
-      const segments = raw.split(/[\\/]+/);
-      if (!HAS_EXTENSION.test(segments[segments.length - 1])) continue;
-    }
-    const value = trimTrailingPunctuation(raw);
-    const end = start + value.length;
-    if (end > start) results.push({ start, end, kind: 'file', value });
-  }
-
   return results.sort((a, b) => a.start - b.start);
 }

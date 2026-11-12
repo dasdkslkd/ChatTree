@@ -1,17 +1,10 @@
 const assert = require('node:assert/strict');
+const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 
 const sourceRoot = path.join(__dirname, '../src');
-
-function readSource(relativePath) {
-  return fs.readFileSync(path.join(__dirname, '..', relativePath), 'utf8');
-}
-
-function readRootSource(relativePath) {
-  return fs.readFileSync(path.join(__dirname, '../..', relativePath), 'utf8');
-}
 
 function transpile(relativePath) {
   const source = fs.readFileSync(path.join(sourceRoot, relativePath), 'utf8');
@@ -75,315 +68,98 @@ function loadFileLinks(currentConversation = null) {
   return { ...loadModule('components/markdown/fileLinks.tsx', requireMock), opened };
 }
 
-function rangesOf(text) {
-  return loadFileLinkDetection().findLinkRanges(text);
-}
 
-function filesOf(text) {
-  return rangesOf(text).filter((range) => range.kind === 'file').map((range) => range.value);
-}
+const { findLinkRanges, filePathFromHref, isFilePath, FILE_LINK_PREFIX } = loadFileLinkDetection();
 
-function urlsOf(text) {
-  return rangesOf(text).filter((range) => range.kind === 'url').map((range) => range.value);
-}
-
-// ===== findLinkRanges: 文件路径 =====
-
-function testMatchesWindowsAbsolutePaths() {
-  assert.deepEqual(filesOf('见 D:\\Workspace\\ChatTree\\main.py 文件'), [
-    'D:\\Workspace\\ChatTree\\main.py',
-  ]);
-}
-
-function testMatchesWindowsForwardSlashPaths() {
-  assert.deepEqual(filesOf('见 C:/Users/foo/a.txt'), ['C:/Users/foo/a.txt']);
-}
-
-function testMatchesPosixAbsolutePaths() {
-  assert.deepEqual(filesOf('见 /home/user/file.txt'), ['/home/user/file.txt']);
-}
-
-function testMatchesRelativePaths() {
-  assert.deepEqual(filesOf('保存到 papers/the-social-signal.pdf 完成'), [
-    'papers/the-social-signal.pdf',
-  ]);
-  assert.deepEqual(filesOf('见 ./a/b.c 与 ../d/e.f'), ['./a/b.c', '../d/e.f']);
-}
-
-function testTrimsTrailingPunctuation() {
-  assert.deepEqual(filesOf('见 C:\\a\\b\\c.py。'), ['C:\\a\\b\\c.py']);
-  assert.deepEqual(filesOf('见 C:\\a\\b\\c.py，'), ['C:\\a\\b\\c.py']);
-  assert.deepEqual(filesOf('(C:\\a\\b\\c.py)'), ['C:\\a\\b\\c.py']);
-}
-
-function testIgnoresPlainWords() {
-  assert.deepEqual(filesOf('main.py'), []);
-  assert.deepEqual(filesOf('运行 npm test'), []);
-}
-
-function testIgnoresPathsWithSpaces() {
-  assert.deepEqual(filesOf('见 C:\\my folder\\x.txt'), []);
-}
-
-function testIgnoresVersionRangesAndParens() {
-  assert.deepEqual(filesOf('pyc (3.10/3.11)'), []);
-  assert.deepEqual(filesOf('pyc(3.10/3.11)'), []);
-  assert.deepEqual(filesOf('搜索实际的pyc缓存(3.10/3.11)目录'), []);
-  assert.deepEqual(filesOf('比例 3.10/3.11 的文本'), []);
-  assert.deepEqual(filesOf('data/{symbol}/{date}/ 组织'), []);
-}
-
-function testIgnoresDoiLikeText() {
-  assert.deepEqual(filesOf('DOI: 10.1016/j.jfineco.2024.103870'), []);
-}
-
-// ===== findLinkRanges: 网页链接 =====
-
-function testDetectsUrlInChineseSentence() {
-  const text = '核心接口已确认： https://xueqiu.com/statuses/search.json ，按 symbol 分页';
-  assert.deepEqual(urlsOf(text), ['https://xueqiu.com/statuses/search.json']);
-  assert.deepEqual(filesOf(text), []);
-}
-
-function testDetectsUrlWithQueryAndFragment() {
-  assert.deepEqual(urlsOf('访问 https://example.com/path?query=1#section 查看'), [
-    'https://example.com/path?query=1#section',
-  ]);
-}
-
-function testTrimsUrlTrailingPunctuation() {
-  assert.deepEqual(urlsOf('见 https://example.com. 结尾'), ['https://example.com']);
-  assert.deepEqual(urlsOf('见 https://example.com，然后'), ['https://example.com']);
-}
-
-function testKeepsBalancedParenthesesInUrl() {
-  assert.deepEqual(urlsOf('见 (https://en.wikipedia.org/wiki/Foo_(bar)) 参考'), [
-    'https://en.wikipedia.org/wiki/Foo_(bar)',
-  ]);
-}
-
-function testUrlAdjacentToCjkNotSwallowed() {
-  assert.deepEqual(urlsOf('作者在https://www.tonycookson.com/data-and-programs提供了数据'), [
-    'https://www.tonycookson.com/data-and-programs',
-  ]);
-  assert.deepEqual(
-    filesOf('作者在https://www.tonycookson.com/data-and-programs提供了数据'),
-    [],
-  );
-}
-
-function testMultipleLinksStayIndependent() {
-  const text = 'Link1: https://a.com/x, Link2: https://b.com/y';
-  assert.deepEqual(urlsOf(text), ['https://a.com/x', 'https://b.com/y']);
-}
-
-// ===== FileLinkWrapper =====
-
-function testFileLinkWrapperRendersPathLinks() {
-  const { fileLinkComponents } = loadFileLinks();
-  const wrapped = fileLinkComponents.p({ children: '见 C:\\a\\b\\c.py 文件' });
-  assert.equal(wrapped.type, 'p');
-  const nodes = wrapped.children;
-  assert.equal(nodes[0], '见 ');
-  const link = nodes[1];
-  assert.equal(typeof link.type, 'function');
-  assert.equal(link.props.path, 'C:\\a\\b\\c.py');
-  assert.equal(nodes[2], ' 文件');
-}
-
-function testFileLinkWrapperRendersUrlLinks() {
-  const { fileLinkComponents } = loadFileLinks();
-  const wrapped = fileLinkComponents.p({ children: '访问 https://example.com/x 吧' });
-  assert.equal(wrapped.type, 'p');
-  const nodes = wrapped.children;
-  assert.equal(nodes[0], '访问 ');
-  const link = nodes[1];
-  assert.equal(link.type, 'a');
-  assert.equal(link.props.href, 'https://example.com/x');
-  assert.equal(link.props.target, '_blank');
-  assert.equal(link.props.rel, 'noopener noreferrer');
-  assert.equal(nodes[2], ' 吧');
-}
-
-function testLongPlainParagraphUsesStableTextChunks() {
-  const { fileLinkComponents } = loadFileLinks();
-  const text = `${'长'.repeat(255)}🙂`.repeat(128);
-  const wrapped = fileLinkComponents.p({ children: text });
-  assert.equal(wrapped.children.length, 128);
-  assert.equal(
-    wrapped.children.map((chunk) => chunk.children.join('')).join(''),
-    text,
-  );
-}
-
-function testBlockComponentsPreserveTheirTag() {
-  const { fileLinkComponents } = loadFileLinks();
-  for (const tag of ['h1', 'h2', 'td', 'th', 'li', 'blockquote']) {
-    const wrapped = fileLinkComponents[tag]({ children: tag });
-    assert.equal(wrapped.type, tag, `expected ${tag} preserved`);
+test('正文路径和网址按完整边界识别，标点不进入目标', () => {
+  for (const [text, expected] of [
+    ['见 D:\\Workspace\\ChatTree\\main.py 文件', ['D:\\Workspace\\ChatTree\\main.py']],
+    ['C:/a.txt 与 /etc/hosts 和 ~/docs/a.md', ['C:/a.txt', '/etc/hosts', '~/docs/a.md']],
+    ['docs/a.md, ../b.txt; ./文件.txt。', ['docs/a.md', '../b.txt', './文件.txt']],
+    ['见 C:/资料/报告.md 与 docs/说明.md', ['C:/资料/报告.md', 'docs/说明.md']],
+    ['(C:/a(b)/c.txt) 和 (docs/a(b).md)', ['C:/a(b)/c.txt', 'docs/a(b).md']],
+    ['\\\\server\\share\\a.txt 与 src\\main.py', ['\\\\server\\share\\a.txt', 'src\\main.py']],
+    ['https://example.com/a.py?x=1#top', ['https://example.com/a.py?x=1#top']],
+    ['HTTPS://example.com/a 与 www.example.com/a', ['HTTPS://example.com/a', 'www.example.com/a']],
+    ['见 (https://en.wikipedia.org/wiki/Foo_(bar))。', ['https://en.wikipedia.org/wiki/Foo_(bar)']],
+    ['作者在https://example.com/data提供了数据', ['https://example.com/data']],
+    ['https://a.com/x, https://b.com/y', ['https://a.com/x', 'https://b.com/y']],
+    ['main.py 3.10/3.11 DOI:10.1016/j.jfineco.2024.103870', []],
+    ['ftp://server/docs/a.txt data/{symbol}/{date}/', []],
+  ]) {
+    const ranges = findLinkRanges(text);
+    assert.deepEqual(ranges.map(range => range.value), expected, text);
+    for (const [index, range] of ranges.entries()) {
+      assert.equal(text.slice(range.start, range.end), range.value);
+      if (index) assert.ok(ranges[index - 1].end <= range.start);
+    }
   }
-}
+});
 
-function testFileLinkWrapperProcessesInlineCodeChildren() {
-  const { fileLinkComponents } = loadFileLinks();
-  const codeElement = { type: 'code', props: { children: 'D:\\x\\y\\z.py' } };
-  const result = fileLinkComponents.p({ children: [codeElement] });
-  assert.equal(result.type, 'p');
-  const processedCode = result.children[0];
-  assert.equal(processedCode.type, 'code');
-  const inner = processedCode.props.children;
-  assert.ok(Array.isArray(inner));
-  assert.equal(typeof inner[0].type, 'function');
-  assert.equal(inner[0].props.path, 'D:\\x\\y\\z.py');
-}
+test('独立行内代码区分文件目标和命令文字', () => {
+  for (const value of ['README.md', '.env', 'D:\\资料\\my report.md', 'docs/my report.md', './LICENSE', '/etc/hosts']) {
+    assert.equal(isFilePath(value), true, value);
+  }
+  for (const value of ['cat docs/readme.md', 'https://example.com/a.md', 'const x = "docs/a.md";', '3.10/3.11']) {
+    assert.equal(isFilePath(value), false, value);
+  }
+});
 
-function testFileLinkWrapperProcessesFencedCodeBlocks() {
-  const { fileLinkComponents } = loadFileLinks();
-  const codeElement = { type: 'code', props: { children: '见 https://example.com/x 与 D:\\a\\b\\c.py' } };
-  const result = fileLinkComponents.pre({ children: [codeElement] });
-  assert.equal(result.type, 'pre');
-  const processedCode = result.children[0];
-  assert.equal(processedCode.type, 'code');
-  const inner = processedCode.props.children;
-  assert.ok(Array.isArray(inner));
-  assert.equal(inner[0], '见 ');
-  assert.equal(inner[1].type, 'a');
-  assert.equal(inner[1].props.href, 'https://example.com/x');
-  assert.equal(inner[2], ' 与 ');
-  assert.equal(typeof inner[3].type, 'function');
-  assert.equal(inner[3].props.path, 'D:\\a\\b\\c.py');
-}
-
-// ===== FileOpenLink =====
-
-function testFileOpenLinkDecodesFilePrefix() {
-  const { fileLinkComponents, FILE_LINK_PREFIX } = loadFileLinks();
-  const { FILE_LINK_PREFIX: detectionPrefix } = loadFileLinkDetection();
-  const prefix = detectionPrefix || FILE_LINK_PREFIX;
-  const encoded = prefix + encodeURIComponent('C:\\a\\b\\c.py');
-  const element = fileLinkComponents.a({ href: encoded, children: ['C:\\a\\b\\c.py'] });
-  assert.equal(typeof element.type, 'function');
-  assert.equal(element.props.path, 'C:\\a\\b\\c.py');
-}
-
-function testFileOpenLinkConvertsFileProtocol() {
-  const { fileLinkComponents } = loadFileLinks();
-  const windows = fileLinkComponents.a({ href: 'file:///C:/a/b.txt', children: ['b.txt'] });
-  assert.equal(typeof windows.type, 'function');
-  assert.equal(windows.props.path, 'C:/a/b.txt');
-  const posix = fileLinkComponents.a({ href: 'file:///home/user/x.txt', children: ['x.txt'] });
-  assert.equal(posix.props.path, '/home/user/x.txt');
-}
-
-function testFileOpenLinkKeepsNormalLinks() {
-  const { fileLinkComponents } = loadFileLinks();
-  const element = fileLinkComponents.a({ href: 'https://example.com', children: ['example'] });
-  assert.equal(element.type, 'a');
-  assert.equal(element.props.href, 'https://example.com');
-  assert.equal(element.props.target, '_blank');
-}
-
-function testFileOpenLinkTrimsSwallowedCjk() {
-  const { fileLinkComponents } = loadFileLinks();
-  const result = fileLinkComponents.a({
-    href: 'https://a.com/data提供了数据',
-    children: ['https://a.com/data提供了数据'],
-  });
-  assert.ok(Array.isArray(result));
-  assert.equal(result[0].props.href, 'https://a.com/data');
-  assert.equal(result[1], '提供了数据');
-}
-
-function testFileOpenLinkKeepsNonHttpLinks() {
-  const { fileLinkComponents } = loadFileLinks();
-  const element = fileLinkComponents.a({ href: '#top', children: ['top'] });
-  assert.equal(element.type, 'a');
-  assert.equal(element.props.href, '#top');
-  assert.equal(element.props.target, undefined);
-}
-
-// ===== FilePathLink 点击跳转 =====
+test('显式文件地址只解码一次，区分文件、网页和锚点', () => {
+  for (const [href, expected] of [
+    ['file:///C:/docs/a%20b.txt', 'C:/docs/a b.txt'],
+    ['file:///home/user/a.txt', '/home/user/a.txt'],
+    ['file://server/share/a.txt', '//server/share/a.txt'],
+    ['file://localhost/C:/a.txt', 'C:/a.txt'],
+    ['C:/资料/a.md', 'C:/资料/a.md'],
+    ['docs/a%2520b.md#L12', 'docs/a%20b.md'],
+    ['docs/a.md:12:4', 'docs/a.md'],
+    ['README.md', 'README.md'],
+    ['#top', null], ['//example.com/a', null], ['https://example.com/a', null],
+    ['mailto:a@example.com', null], ['javascript:alert(1)', null], ['file:///C:/bad%XX.txt', null],
+  ]) assert.equal(filePathFromHref(href), expected, href);
+});
 
 function clickLink(element) {
-  element.props.onClick({ preventDefault: () => {} });
+  let prevented = false;
+  element.props.onClick({ preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
 }
 
-function testFilePathLinkResolvesRelativeAgainstWorkspace() {
+test('文件点击优先使用会话工作目录，绝对地址和网络共享保持原样', () => {
   const { FilePathLink, opened } = loadFileLinks({
-    workspace: { cwd: 'D:/proj', workspace_roots: ['D:/proj'] },
+    workspace: { cwd: 'D:/proj/sub', workspace_roots: ['D:/proj', 'E:/other'] },
   });
-  clickLink(FilePathLink({ path: 'papers/x.pdf' }));
-  assert.deepEqual(opened, ['D:/proj/papers/x.pdf']);
-}
+  for (const value of ['papers/x.pdf', 'README.md', '../x.md', 'C:\\abs\\x.py', '/home/user/x.txt', '\\\\server\\share\\a.txt', '//server/share/a.txt', '~/a.md']) {
+    clickLink(FilePathLink({ path: value }));
+  }
+  assert.deepEqual(opened, ['D:/proj/sub/papers/x.pdf', 'D:/proj/sub/README.md', 'D:/proj/sub/../x.md', 'C:\\abs\\x.py', '/home/user/x.txt', '\\\\server\\share\\a.txt', '//server/share/a.txt', '~/a.md']);
+  const noWorkspace = loadFileLinks(null);
+  clickLink(noWorkspace.FilePathLink({ path: 'papers/x.pdf' }));
+  assert.deepEqual(noWorkspace.opened, ['papers/x.pdf']);
+});
 
-function testFilePathLinkKeepsAbsolutePaths() {
-  const { FilePathLink, opened } = loadFileLinks({
-    workspace: { cwd: 'D:/proj', workspace_roots: ['D:/proj'] },
-  });
-  clickLink(FilePathLink({ path: 'C:\\abs\\x.py' }));
-  clickLink(FilePathLink({ path: '/home/user/x.txt' }));
-  assert.deepEqual(opened, ['C:\\abs\\x.py', '/home/user/x.txt']);
-}
+test('文件链接保留标题和显示文字，网页不再在组件中二次截断', () => {
+  const { FileOpenLink, FilePathLink } = loadFileLinks();
+  const file = FileOpenLink({ href: FILE_LINK_PREFIX + encodeURIComponent('C:/a.txt'), children: '说明', title: '标题', node: {} });
+  assert.equal(file.props.path, 'C:/a.txt');
+  assert.equal(file.props.title, '标题');
+  assert.equal(file.props.node, undefined);
+  assert.deepEqual(file.children, ['说明']);
+  const label = FilePathLink({ path: 'C:/a.txt', children: '说明', title: '标题' });
+  assert.deepEqual(label.children, ['说明']);
+  const web = FileOpenLink({ href: 'https://example.com/中文', children: '中文网页', node: {} });
+  assert.equal(web.props.href, 'https://example.com/中文');
+  assert.equal(web.props.target, '_blank');
+  assert.equal(web.props.node, undefined);
+  assert.doesNotThrow(() => FileOpenLink({ href: FILE_LINK_PREFIX + '%XX', children: '损坏链接' }));
+});
 
-function testFilePathLinkSendsRawPathWithoutWorkspace() {
-  const { FilePathLink, opened } = loadFileLinks(null);
-  clickLink(FilePathLink({ path: 'papers/x.pdf' }));
-  assert.deepEqual(opened, ['papers/x.pdf']);
-}
-
-// ===== integration (source-level) =====
-
-function testMarkdownContentMergesFileLinkComponents() {
-  const source = readSource('src/components/MarkdownContent.tsx');
-  assert.match(source, /fileLinkComponents/);
-  assert.match(source, /pre:\s*CodeBlockWrapper/);
-  assert.match(source, /\{ \.\.\.defaultComponents, \.\.\.components \}/);
-}
-
-function testFilesApiPostsToOpenEndpoint() {
-  const source = readSource('src/api/files.ts');
-  assert.match(source, /apiClient\.post\('\/files\/open'/);
-}
-
-function testRouterRegistersFilesRoutes() {
-  const source = readRootSource('backend/api/router.py');
-  assert.match(source, /files\.router/);
-}
-
-function main() {
-  testMatchesWindowsAbsolutePaths();
-  testMatchesWindowsForwardSlashPaths();
-  testMatchesPosixAbsolutePaths();
-  testMatchesRelativePaths();
-  testTrimsTrailingPunctuation();
-  testIgnoresPlainWords();
-  testIgnoresPathsWithSpaces();
-  testIgnoresVersionRangesAndParens();
-  testIgnoresDoiLikeText();
-  testDetectsUrlInChineseSentence();
-  testDetectsUrlWithQueryAndFragment();
-  testTrimsUrlTrailingPunctuation();
-  testKeepsBalancedParenthesesInUrl();
-  testUrlAdjacentToCjkNotSwallowed();
-  testMultipleLinksStayIndependent();
-  testFileLinkWrapperRendersPathLinks();
-  testFileLinkWrapperRendersUrlLinks();
-  testLongPlainParagraphUsesStableTextChunks();
-  testBlockComponentsPreserveTheirTag();
-  testFileLinkWrapperProcessesInlineCodeChildren();
-  testFileLinkWrapperProcessesFencedCodeBlocks();
-  testFileOpenLinkDecodesFilePrefix();
-  testFileOpenLinkConvertsFileProtocol();
-  testFileOpenLinkKeepsNormalLinks();
-  testFileOpenLinkTrimsSwallowedCjk();
-  testFileOpenLinkKeepsNonHttpLinks();
-  testFilePathLinkResolvesRelativeAgainstWorkspace();
-  testFilePathLinkKeepsAbsolutePaths();
-  testFilePathLinkSendsRawPathWithoutWorkspace();
-  testMarkdownContentMergesFileLinkComponents();
-  testFilesApiPostsToOpenEndpoint();
-  testRouterRegistersFilesRoutes();
-  console.log('fileLinks tests passed');
-}
-
-main();
+test('长段落保留文本分块和原有属性', () => {
+  const { fileLinkComponents } = loadFileLinks();
+  const text = `${'长'.repeat(255)}🙂`.repeat(128);
+  const element = fileLinkComponents.p({ children: text, className: 'paragraph', node: {} });
+  assert.equal(element.props.className, 'paragraph');
+  assert.equal(element.props.node, undefined);
+  assert.equal(element.children.map(chunk => chunk.children.join('')).join(''), text);
+});
