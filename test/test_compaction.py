@@ -132,7 +132,7 @@ def _messages_for_node(manager, conversation_id, node_id):
 
 def _add_turn(
     manager, conv, user_content, assistant_content=None, *,
-    import_files=None, parent_id=None, focus=True, usage_info=None,
+    import_files=None, image_refs=None, parent_id=None, focus=True, usage_info=None,
 ):
     parent_id = parent_id or conv.current_node_id
     node = NodeManager.create_node(parent_id=parent_id, model_id="fake-model")
@@ -144,7 +144,7 @@ def _add_turn(
     )
     records = [message_record("user", user_content, **(
         {"import_files": import_files} if import_files else {}
-    ))]
+    ), **({"image_refs": image_refs} if image_refs else {}))]
     if assistant_content is not None:
         usage = canonical_usage_event(usage_info) if usage_info else {}
         records.append(message_record("assistant", assistant_content, **(
@@ -1064,6 +1064,197 @@ def test_sidebar_guidance_during_compaction_survives_context_rebuild(tmp_path, m
             context = manager._prepare_messages_for_api_with_conversation(manager.get_conversation(cid))
             assert sum(guidance in str(message.get("content")) for message in context) == 1
             assert any(message.get("content") == "按照引导检查日志。" for message in context)
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_image_compaction_keeps_latest_batch_and_original_references(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from io import BytesIO
+    from PIL import Image
+    from backend.core.chat.compact import image_payload_size
+    from backend.core.chat import chat_manager as module
+
+    manager = _manager(str(tmp_path))
+    route = fake_model_route()
+    route["capabilities"]["supports_vision"] = True
+    monkeypatch.setattr(manager.model_manager, "get_route", lambda *args: route)
+    conv = manager.create_conversation("图片体积压缩")
+    conv.metadata.update(provider_id="fake", model_id="fake-model")
+    originals, refs = [], []
+    for index in range(3):
+        output = BytesIO()
+        Image.new("RGB", (7, 5), (index, 34, 51)).save(output, format="PNG")
+        originals.append(output.getvalue())
+        refs.append(manager.storage.save_import_file(conv.metadata["id"], f"{index}.png", originals[-1], "image/png"))
+    _add_turn(manager, conv, "历史图片", "旧图检查完成", image_refs=refs[:1])
+    _add_turn(manager, conv, "最新一批图片", "保留细节", image_refs=refs[1:])
+    before = manager._prepare_messages_for_api_with_conversation(conv, model_route=route)
+    snapshot = deepcopy(before)
+    size = image_payload_size(before)
+    monkeypatch.setattr(module, "CONTEXT_IMAGE_BYTES", size)
+
+    async def scenario():
+        try:
+            # 图片体积不再触发摘要；手动压缩仍只向摘要模型附送最新批次。
+            automatic = await manager._auto_compact_if_needed(
+                conv.metadata["id"], parent_node_id=conv.current_node_id,
+                target_model="fake-model", target_provider="fake", context_window=1_000_000,
+                context_tokens=100, created_by_run_id=None, context_messages=before,
+            )
+            assert not automatic["was_compacted"]
+            assert not manager.model_manager.provider.calls
+            result = await manager.compact_conversation(conv.metadata["id"], messages_to_keep=0)
+            summary_messages = manager.model_manager.provider.calls[-1]["messages"]
+            images = lambda messages: [block for message in messages if isinstance(message.get("content"), list)
+                                       for block in message["content"] if block["type"] == "image_url"]
+            assert images(summary_messages) == images(before)[1:]
+            assert image_payload_size(summary_messages) < size
+            summary_text = str(summary_messages)
+            assert all(ref["blob"]["blob_id"] in summary_text for ref in refs)
+            assert "历史图片" in summary_text and "旧图检查完成" in summary_text
+            assert before == snapshot
+            for ref, original in zip(refs, originals):
+                assert manager.storage.read_attachment(conv.metadata["id"], ref["blob"]["blob_id"])[0] == original
+            reloaded = manager.get_conversation(conv.metadata["id"])
+            reloaded.switch_to_node(result["node_id"])
+            assert image_payload_size(manager._prepare_messages_for_api_with_conversation(reloaded)) == 0
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("budget,retained", [(501, 5), (500, 4), (301, 3), (200, 2), (0, 2)])
+def test_image_budget_preserves_newest_batch_and_only_removes_required_images(budget, retained):
+    from copy import deepcopy
+    from backend.core.chat.compact import prepare_image_messages, image_payload_size
+
+    images = [{"type": "image_url", "image_url": {"url": str(index) * 100}} for index in range(5)]
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "旧图及附件编号"}, *images[:2]]},
+        {"role": "assistant", "content": "旧图分析"},
+        {"role": "user", "content": [{"type": "text", "text": "中间图片"}, images[2]]},
+        {"role": "assistant", "content": "继续读取最新批次"},
+        {"role": "tool", "content": [images[3]]},
+        {"role": "tool", "content": [images[4]]},
+    ]
+    snapshot = deepcopy(messages)
+    prepared = prepare_image_messages(messages, budget)
+    actual = [block for message in prepared if isinstance(message["content"], list)
+              for block in message["content"] if block["type"] == "image_url"]
+    assert actual == images[-retained:]
+    assert image_payload_size(prepared) == retained * 100
+    assert prepared[-2:] == messages[-2:]
+    assert all(text in str(prepared) for text in ("旧图及附件编号", "旧图分析", "中间图片"))
+    assert (prepared is messages) == (retained == 5)
+    assert prepare_image_messages(prepared, budget) is prepared
+    assert messages == snapshot
+
+
+def test_tool_loop_limits_images_without_compaction_and_replays_same_context(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from io import BytesIO
+    from PIL import Image
+    from backend.core.chat import chat_manager as module
+    from backend.core.chat.compact import image_payload_size
+    from backend.core.model.providers.multimodal import image_content
+    from test_stream_tool_approval import FakeStreamingToolManager, make_tool_call
+
+    originals, images = [], []
+    for color in ((17, 34, 51), (50, 60, 70), (80, 90, 100)):
+        output = BytesIO()
+        Image.new("RGB", (2048, 2048), color).save(output, format="PNG")
+        originals.append(output.getvalue())
+        images.append(image_content(originals[-1], "image/png"))
+    # 可容纳任意 2 张，累计 3 张时必须按时间替换最旧图片。
+    budget = sum(sorted(len(image["image_url"]["url"]) for image in images)[-2:]) + 1
+    monkeypatch.setattr(module, "CONTEXT_IMAGE_BYTES", budget)
+    monkeypatch.setitem(cfg.data, "context_window", 200_000)
+    manager = _manager(str(tmp_path))
+    route = fake_model_route()
+    route["capabilities"]["supports_vision"] = True
+    monkeypatch.setattr(manager.model_manager, "get_route", lambda *args: route)
+
+    class ImageTools(FakeStreamingToolManager):
+        async def execute_tool(self, name, arguments, workspace=None, runtime_context=None):
+            if "attachment_id" in arguments:
+                data, mime_type = manager.storage.read_attachment(runtime_context["conversation_id"], arguments["attachment_id"])
+                image = image_content(data, mime_type)
+            else:
+                image = images[int(arguments["path"].split(".")[0])]
+            return [{"type": "text", "text": "图片读取记录"}, image]
+
+    class Provider(CompactProvider):
+        def __init__(self):
+            super().__init__()
+            self.requests = []
+
+        async def generate_response_stream(self, model, messages, stream_controller=None, **kwargs):
+            if kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS:
+                async for chunk in super().generate_response_stream(model, messages, stream_controller, **kwargs):
+                    yield chunk
+                return
+            self.requests.append(deepcopy(messages))
+            index = len(self.requests)
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text=f"检查第{index}轮")
+            if index < 5:
+                if index < 4:
+                    arguments = {"path": f"{index - 1}.png"}
+                else:
+                    records = manager.run_manager.read_records(stream_controller.run_id)
+                    reference = next(record["image_refs"][0] for record in records if record.get("image_refs"))
+                    assert reference["blob"]["blob_id"] in str(messages)
+                    arguments = {"attachment_id": reference["blob"]["blob_id"]}
+                call = make_tool_call("filesystem__read_file", arguments)
+                call["id"] = f"call-{index}"
+                yield StreamChunk(status=StreamStatus.CONTENT, event_type="tool_calls_committed", tool_calls=[call])
+            # 第 3 轮已有用量接近词元阈值；替换图片后不能继续沿用旧请求用量。
+            total = 179_999 if index == 3 else 101
+            yield StreamChunk(status=StreamStatus.COMPLETE, usage_info={
+                "input_tokens": total - 1, "output_tokens": 1, "total_tokens": total, "source": "api",
+            }, metadata={"finish_reason": "tool_calls" if index < 5 else "stop"})
+
+    manager.tool_manager = ImageTools()
+    manager.model_manager.provider = provider = Provider()
+    conv = manager.create_conversation("连续读图")
+
+    async def scenario():
+        try:
+            chunks = [chunk async for chunk in stream_run(
+                manager, conv.metadata["id"], "检查图片", model_id="fake-model", parent_node_id=conv.root_node_id,
+            )]
+            assert not [chunk for chunk in chunks if chunk.get("error")]
+            assert not provider.calls and len(provider.requests) == 5
+            actual_images = lambda messages: [block for message in messages if isinstance(message.get("content"), list)
+                                               for block in message["content"] if block["type"] == "image_url"]
+            assert [actual_images(request) for request in provider.requests] == [
+                [], images[:1], images[:2], images[1:], [images[2], images[0]],
+            ]
+            assert all(image_payload_size(request) < budget for request in provider.requests)
+            assert all(f"检查第{index}轮" in str(provider.requests[-1]) for index in range(1, 5))
+            records = manager.run_manager.read_records(chunks[-1]["run_id"])
+            assert not any(record.get("subtype") == "compact_boundary" for record in records)
+            references = [record["image_refs"][0] for record in records if record.get("image_refs")]
+            assert len(references) == 4
+            for reference, original in zip(references, [*originals, originals[0]]):
+                assert manager.storage.read_attachment(conv.metadata["id"], reference["blob"]["blob_id"])[0] == original
+                assert reference["blob"]["blob_id"] in str(provider.requests[-1])
+            estimates = [chunk["usage_info"] for chunk in chunks if chunk.get("event_type") == "usage_updated"
+                         and chunk["usage_info"].get("source") == "estimate"]
+            assert estimates and max(item["total_tokens"] for item in estimates) < 180_000
+            assert records[-1]["status"] == "completed"
+            reloaded = manager.get_conversation(conv.metadata["id"])
+            assert len(reloaded.nodes) == 2
+            assert reloaded.nodes[reloaded.current_node_id]["usage"]["active_context_usage"]["total_tokens"] == 101
+            followup = [chunk async for chunk in stream_run(
+                manager, conv.metadata["id"], "继续", model_id="fake-model", parent_node_id=reloaded.current_node_id,
+            )]
+            assert not [chunk for chunk in followup if chunk.get("error")]
+            assert not provider.calls and len(provider.requests) == 6
+            assert actual_images(provider.requests[-1]) == actual_images(provider.requests[-2])
         finally:
             await manager.run_manager.close()
 

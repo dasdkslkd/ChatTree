@@ -128,10 +128,15 @@ def test_image_references_are_injected_as_multimodal_user_content():
 
         assert messages[-1]["role"] == "user"
         assert messages[-1]["content"][0] == {"type": "text", "text": "看看这张图"}
-        assert messages[-1]["content"][1]["type"] == "image_url"
-        assert messages[-1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        blocks = messages[-1]["content"]
+        images = [block for block in blocks if block["type"] == "image_url"]
+        assert len(images) == 1 and images[0]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert any(reference["blob"]["blob_id"] in block["text"] for block in blocks if block["type"] == "text")
         sources = manager._input_token_breakdown(messages)
-        assert sources["user_input"] == 5 + 4 + 1568
+        text_tokens = manager._rough_token_count_for_messages([
+            {**messages[-1], "content": [block for block in blocks if block["type"] == "text"]},
+        ])
+        assert sources["user_input"] == text_tokens + 1568
         assert sum(sources.values()) == manager._rough_token_count_for_messages(messages)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -147,7 +152,10 @@ def test_image_estimate_uses_pixel_dimensions_for_supported_formats(tmp_path, fo
     conv = manager.create_conversation("图片词元")
     reference = storage.save_import_file(conv.metadata["id"], "image", image.getvalue(), mime_type=Image.MIME[format])
     content = manager._prepare_multimodal_messages([{"content": "看图", "image_refs": [reference]}])[0]["content"]
-    assert manager._rough_token_count_for_messages([{"content": content}]) == 2 + 4 + expected
+    text_tokens = manager._rough_token_count_for_messages([
+        {"content": [block for block in content if block["type"] == "text"]},
+    ])
+    assert manager._rough_token_count_for_messages([{"content": content}]) == text_tokens + expected
 
 
 def test_image_estimate_is_independent_of_compression_and_counts_each_image(tmp_path):
@@ -164,10 +172,16 @@ def test_image_estimate_is_independent_of_compression_and_counts_each_image(tmp_
         reference = storage.save_import_file(conv.metadata["id"], f"{level}.png", raw, mime_type="image/png")
         references.append(reference)
         content = manager._prepare_multimodal_messages([{"content": "", "image_refs": [reference]}])[0]["content"]
-        assert manager._rough_token_count_for_messages([{"content": content}]) == 4 + 1568
+        text_tokens = manager._rough_token_count_for_messages([
+            {"content": [block for block in content if block["type"] == "text"]},
+        ])
+        assert manager._rough_token_count_for_messages([{"content": content}]) == text_tokens + 1568
     assert sizes[0] > sizes[1] * 10
     content = manager._prepare_multimodal_messages([{"content": "看图", "image_refs": references}])[0]["content"]
-    assert manager._rough_token_count_for_messages([{"content": content}]) == 2 + 4 + 1568 * 2
+    text_tokens = manager._rough_token_count_for_messages([
+        {"content": [block for block in content if block["type"] == "text"]},
+    ])
+    assert manager._rough_token_count_for_messages([{"content": content}]) == text_tokens + 1568 * 2
 
 
 def test_upload_import_accepts_images_as_image_references():

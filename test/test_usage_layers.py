@@ -362,6 +362,9 @@ def test_live_usage_and_rate_follow_model_rounds(tmp_path, monkeypatch):
         route["capabilities"]["supports_vision"] = True
         return route
     monkeypatch.setattr(models, "get_route", vision_route)
+    user_input_tokens = manager._rough_token_count_for_messages(manager._prepare_multimodal_messages([
+        {"role": "user", "content": "读", "image_refs": [reference]},
+    ]))
 
     async def scenario():
         try:
@@ -386,7 +389,7 @@ def test_live_usage_and_rate_follow_model_rounds(tmp_path, monkeypatch):
             last_sources = usage_events[-1]["usage_info"]["input_breakdown"]
             assert first_sources["history"] == 0
             assert last_sources["history"] > 0
-            assert first_sources["user_input"] == last_sources["user_input"] == 5 + 6
+            assert first_sources["user_input"] == last_sources["user_input"] == user_input_tokens
             assert first_sources["tool_schema"] == last_sources["tool_schema"] > 0
             assert usage["active_context_usage"]["input_breakdown"] == last_sources
             assert "input_breakdown" not in usage["turn_usage"]

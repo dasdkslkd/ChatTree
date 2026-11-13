@@ -27,6 +27,7 @@ from .canonical_reader import (
     tool_history_by_node,
 )
 from .compact import (
+    CONTEXT_IMAGE_BYTES,
     COMPACT_MAX_OUTPUT_TOKENS,
     COMPACT_SUMMARY_MAX_TOKENS,
     POST_COMPACT_MAX_CHARS_PER_FILE,
@@ -36,6 +37,7 @@ from .compact import (
     get_compact_user_summary_message,
     get_compact_prompt,
     format_compact_summary,
+    prepare_image_messages,
 )
 from .prune_summary import (
     PRUNE_BRANCH_DIGEST_MAX_OUTPUT_TOKENS,
@@ -770,6 +772,7 @@ class ChatManager:
             )
         ]
         messages.append(Message({"role": Role.USER, "content": content}))
+        messages = prepare_image_messages(messages, CONTEXT_IMAGE_BYTES)
 
         controller = StreamController(
             node_id=f"side_{run_id or uuid.uuid4().hex}",
@@ -1570,6 +1573,13 @@ class ChatManager:
                 provider_reasoning_chars = 0
                 provider_tool_call_chunks = 0
                 first_provider_chunk = True
+                image_messages = prepare_image_messages(messages, CONTEXT_IMAGE_BYTES)
+                images_replaced = image_messages is not messages
+                if images_replaced:
+                    messages = image_messages
+                    # 旧请求用量包含已移除的图片，不能再按仅追加内容的方式校准。
+                    context_usage = None
+                    context_estimate = 0
                 input_breakdown = self._input_token_breakdown(messages, tools)
                 live_context_input_tokens = sum(input_breakdown.values())
                 if context_usage:
@@ -3011,10 +3021,14 @@ class ChatManager:
                     raise ModelRouteError("当前模型不支持图片输入，无法读取包含图片的上下文。")
                 content = out.get("content") or ""
                 blocks = list(content) if isinstance(content, list) else [{"type": "text", "text": str(content)}]
-                blocks.extend(
-                    image_content(self.storage.blobs.get_bytes_by_id(ref["blob"]["blob_id"]), ref["blob"]["mime_type"])
-                    for ref in image_refs
-                )
+                for ref in image_refs:
+                    blocks.append({"type": "text", "text": (
+                        f"图片 `{ref['filename']}` 的对象编号：{ref['blob']['blob_id']}；"
+                        "可用 read 的 attachment_id 参数重新读取原图。"
+                    )})
+                    blocks.append(image_content(
+                        self.storage.blobs.get_bytes_by_id(ref["blob"]["blob_id"]), ref["blob"]["mime_type"],
+                    ))
                 out["content"] = blocks
             prepared.append(out)
         return prepared
@@ -3103,7 +3117,9 @@ class ChatManager:
             active = usage.get("active_context_usage")
             if active and active.get("total_tokens"):
                 return int(active.get("total_tokens") or 0)
-        return self._rough_token_count_for_messages(self._prepare_messages_for_api_with_conversation(conversation))
+        return self._rough_token_count_for_messages(prepare_image_messages(
+            self._prepare_messages_for_api_with_conversation(conversation), CONTEXT_IMAGE_BYTES,
+        ))
 
     async def _auto_compact_if_needed(
         self,
@@ -3346,7 +3362,7 @@ class ChatManager:
             "role": "user",
             "content": get_compact_prompt(custom_instructions),
         }
-        compact_messages = [*messages_to_summarize, summary_request]
+        compact_messages = [*prepare_image_messages(messages_to_summarize, 0), summary_request]
         memory_section = build_memory_section(
             normalize_workspace(
                 conversation.metadata.get("workspace"),

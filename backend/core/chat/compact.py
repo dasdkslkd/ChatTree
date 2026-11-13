@@ -7,6 +7,8 @@ from typing import Any, Dict, List, Optional
 COMPACT_MAX_OUTPUT_TOKENS = 64_000
 COMPACT_SUMMARY_MAX_TOKENS = 20_000
 AUTO_COMPACT_RATIO = 0.9
+# 历史图片附送预算独立于词元压缩；最新一批图片始终保留。
+CONTEXT_IMAGE_BYTES = 16 * 1024 * 1024
 MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3
 POST_COMPACT_MAX_FILES_TO_RESTORE = 5
@@ -30,6 +32,8 @@ history instead of exceeding the limit. Use short factual bullets and include ea
 Allocate space in this order:
 1. Current task: objective, user constraints, relevant paths and symbols, decisions, actual
    changes and verification, unresolved errors, and the next requested action.
+   Keep the attachment object IDs of images needed to continue; the read tool can retrieve
+   their original bytes with attachment_id. Older images may be represented by references.
 2. Durable user facts and preferences that affect future answers. Keep corrections and the
    latest value; include earlier values and dates only when the change itself matters.
 3. Earlier unfinished tasks and the most useful concrete findings from completed topics.
@@ -148,3 +152,45 @@ def format_restored_file_context(restored_files: List[Dict[str, Any]]) -> str:
 def get_auto_compact_threshold(context_window: int, max_output_tokens: Optional[int] = None) -> int:
     _ = max_output_tokens
     return max(floor(int(context_window or 0) * AUTO_COMPACT_RATIO), 0)
+
+
+def image_payload_size(messages: List[Dict[str, Any]]) -> int:
+    """图片数据地址是 ASCII，长度就是传输字节数，不作为词元数。"""
+    return sum(
+        len(block["image_url"]["url"])
+        for message in messages if isinstance(message.get("content"), list)
+        for block in message["content"] if block["type"] == "image_url"
+    )
+
+
+def prepare_image_messages(messages: List[Dict[str, Any]], max_bytes: int) -> List[Dict[str, Any]]:
+    """超预算时按时间移除旧图，保留引用和最新批次；预算为 0 时用于摘要请求。"""
+    size = image_payload_size(messages)
+    if size < max_bytes:
+        return messages
+    latest = next((i for i in range(len(messages) - 1, -1, -1)
+                   if image_payload_size([messages[i]])), 0)
+    if messages and messages[latest].get("role") == "tool":
+        while latest > 0 and messages[latest - 1].get("role") == "tool":
+            latest -= 1
+    prepared = messages
+    for i in range(latest):
+        message = messages[i]
+        if not isinstance(message.get("content"), list):
+            continue
+        blocks = []
+        replaced = False
+        for block in message["content"]:
+            if block["type"] == "image_url" and size >= max_bytes:
+                size -= len(block["image_url"]["url"])
+                blocks.append({"type": "text", "text": "[历史图片未附送；需要原图时可按相邻对象编号重新读取。]"})
+                replaced = True
+            else:
+                blocks.append(block)
+        if replaced:
+            if prepared is messages:
+                prepared = list(messages)
+            prepared[i] = {**message, "content": blocks}
+        if size < max_bytes:
+            break
+    return prepared
