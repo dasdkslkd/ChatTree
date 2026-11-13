@@ -40,9 +40,11 @@ function createMemoryStorage(initial = {}) {
 }
 
 function testClampsConfiguredWidths() {
-  assert.equal(clampSidebarWidth(120, LEFT_SIDEBAR_WIDTH), 220);
-  assert.equal(clampSidebarWidth(640, LEFT_SIDEBAR_WIDTH), 520);
-  assert.equal(clampSidebarWidth(360, LEFT_SIDEBAR_WIDTH), 360);
+  for (const config of [LEFT_SIDEBAR_WIDTH, RIGHT_PANEL_WIDTH]) {
+    assert.equal(clampSidebarWidth(config.minWidth - 100, config), config.minWidth);
+    assert.equal(clampSidebarWidth(config.maxWidth + 100, config), config.maxWidth);
+    assert.equal(clampSidebarWidth(config.defaultWidth, config), config.defaultWidth);
+  }
 }
 
 function testPointerResizeDirectionMatchesSidebarEdge() {
@@ -58,7 +60,7 @@ function testKeyboardResizeDirectionMatchesSidebarEdge() {
   assert.equal(getKeyboardResizedSidebarWidth('right', 'ArrowLeft', 280, RIGHT_PANEL_WIDTH), 296);
   assert.equal(getKeyboardResizedSidebarWidth('right', 'ArrowRight', 280, RIGHT_PANEL_WIDTH), 264);
   assert.equal(getKeyboardResizedSidebarWidth('right', 'Home', 300, RIGHT_PANEL_WIDTH), 240);
-  assert.equal(getKeyboardResizedSidebarWidth('right', 'End', 300, RIGHT_PANEL_WIDTH), 680);
+  assert.equal(getKeyboardResizedSidebarWidth('right', 'End', 300, RIGHT_PANEL_WIDTH), 1200);
   assert.equal(getKeyboardResizedSidebarWidth('right', 'Enter', 300, RIGHT_PANEL_WIDTH), 300);
 }
 
@@ -73,7 +75,7 @@ function testStoredWidthFallsBackForMissingOrInvalidValues() {
   assert.equal(readStoredSidebarWidth(storage, 'missing', RIGHT_PANEL_WIDTH), 280);
   assert.equal(readStoredSidebarWidth(storage, 'badText', RIGHT_PANEL_WIDTH), 280);
   assert.equal(readStoredSidebarWidth(storage, 'badNumber', RIGHT_PANEL_WIDTH), 280);
-  assert.equal(readStoredSidebarWidth(storage, 'tooLarge', RIGHT_PANEL_WIDTH), 680);
+  assert.equal(readStoredSidebarWidth(storage, 'tooLarge', RIGHT_PANEL_WIDTH), 1200);
   assert.equal(readStoredSidebarWidth(storage, 'valid', RIGHT_PANEL_WIDTH), 444);
 }
 
@@ -83,12 +85,24 @@ function testWriteStoredWidthPersistsClampedInteger() {
   assert.equal(storage.getItem('width'), '520');
 }
 
+function testRightPanelExpandedRangeRoundTrips() {
+  const storage = createMemoryStorage();
+  for (const width of [720, 960, 1200]) {
+    const resized = getPointerResizedSidebarWidth('right', 280, 1500, 1500 - (width - 280), RIGHT_PANEL_WIDTH);
+    assert.equal(resized, width);
+    writeStoredSidebarWidth(storage, 'width', resized, RIGHT_PANEL_WIDTH);
+    assert.equal(readStoredSidebarWidth(storage, 'width', RIGHT_PANEL_WIDTH), width);
+    assert.equal(getKeyboardResizedSidebarWidth('right', 'ArrowRight', width, RIGHT_PANEL_WIDTH), width - 16);
+  }
+}
+
 function main() {
   testClampsConfiguredWidths();
   testPointerResizeDirectionMatchesSidebarEdge();
   testKeyboardResizeDirectionMatchesSidebarEdge();
   testStoredWidthFallsBackForMissingOrInvalidValues();
   testWriteStoredWidthPersistsClampedInteger();
+  testRightPanelExpandedRangeRoundTrips();
   console.log('sidebarResize tests passed');
 }
 

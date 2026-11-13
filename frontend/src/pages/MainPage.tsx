@@ -228,6 +228,16 @@ export default function ChatPage() {
   const [rightPanelWidth, setRightPanelWidth] = useState(() =>
     readStoredSidebarWidth(getBrowserStorage(), PROFILE_RIGHT_PANEL_STORAGE_KEY, RIGHT_PANEL_WIDTH),
   );
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  const activeRightPanelConfig = useMemo(() => ({
+    ...RIGHT_PANEL_WIDTH,
+    // 中间栏保留 320px，右侧栏使用窗口中剩余的可用宽度。
+    maxWidth: Math.max(RIGHT_PANEL_WIDTH.minWidth, Math.min(
+      RIGHT_PANEL_WIDTH.maxWidth,
+      viewportWidth - (sidebarCollapsed ? 56 : leftSidebarWidth) - 320,
+    )),
+  }), [viewportWidth, sidebarCollapsed, leftSidebarWidth]);
+  const activeRightPanelWidth = Math.min(rightPanelWidth, activeRightPanelConfig.maxWidth);
   const [resizingSidebar, setResizingSidebar] = useState<SidebarResizeSide | null>(null);
   const [scrollPositions, setScrollPositions] = useState<Record<string, TranscriptScrollAnchor | null>>({});
   const [isScrolling, setIsScrolling] = useState(false);
@@ -378,6 +388,12 @@ export default function ChatPage() {
     [importAssetPreviewCache],
   );
 
+  useEffect(() => {
+    const handleResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
   const beginSidebarResize = useCallback((
     event: ReactPointerEvent<HTMLDivElement>,
     side: SidebarResizeSide,
@@ -395,16 +411,16 @@ export default function ChatPage() {
       : {
           side,
           startClientX: event.clientX,
-          startWidth: rightPanelWidth,
+          startWidth: activeRightPanelWidth,
           storageKey: PROFILE_RIGHT_PANEL_STORAGE_KEY,
-          config: RIGHT_PANEL_WIDTH,
+          config: activeRightPanelConfig,
         };
 
     sidebarResizeRef.current = session;
     setResizingSidebar(side);
     event.currentTarget.setPointerCapture?.(event.pointerId);
     event.preventDefault();
-  }, [leftSidebarWidth, rightPanelWidth]);
+  }, [leftSidebarWidth, activeRightPanelWidth, activeRightPanelConfig]);
 
   const adjustSidebarWidthFromKeyboard = useCallback((
     event: ReactKeyboardEvent<HTMLDivElement>,
@@ -425,14 +441,14 @@ export default function ChatPage() {
       return;
     }
 
-    const nextWidth = getKeyboardResizedSidebarWidth(side, event.key, rightPanelWidth, RIGHT_PANEL_WIDTH);
+    const nextWidth = getKeyboardResizedSidebarWidth(side, event.key, activeRightPanelWidth, activeRightPanelConfig);
     setRightPanelWidth(writeStoredSidebarWidth(
       getBrowserStorage(),
       PROFILE_RIGHT_PANEL_STORAGE_KEY,
       nextWidth,
-      RIGHT_PANEL_WIDTH,
+      activeRightPanelConfig,
     ));
-  }, [leftSidebarWidth, rightPanelWidth]);
+  }, [leftSidebarWidth, activeRightPanelWidth, activeRightPanelConfig]);
 
   useEffect(() => {
     if (!resizingSidebar) return;
@@ -2996,9 +3012,6 @@ export default function ChatPage() {
       </div>
     );
   };
-
-  const activeRightPanelWidth = rightPanelWidth;
-  const activeRightPanelConfig = RIGHT_PANEL_WIDTH;
 
   return (
     <div

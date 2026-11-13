@@ -25,7 +25,7 @@ export const LEFT_SIDEBAR_WIDTH: SidebarWidthConfig = {
 export const RIGHT_PANEL_WIDTH: SidebarWidthConfig = {
   defaultWidth: 280,
   minWidth: 240,
-  maxWidth: 680,
+  maxWidth: 1200,
 };
 
 type SidebarStorage = Pick<Storage, 'getItem' | 'setItem'>;
