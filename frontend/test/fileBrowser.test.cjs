@@ -90,9 +90,9 @@ function harness(filesApi, extraImports = {}) {
   };
   const viewer = load('src/components/FileViewer.tsx', imports);
   const office = load('src/components/OfficePreview.tsx', imports);
-  const { FileBrowser } = load('src/components/FileBrowser.tsx', { ...imports, './FileViewer': viewer });
+  const browser = load('src/components/FileBrowser.tsx', { ...imports, './FileViewer': viewer });
   return {
-    FileBrowser, ...viewer, ...office, ...refresh, timers, listeners, created, revoked,
+    ...browser, ...viewer, ...office, ...refresh, timers, listeners, created, revoked,
     load: (relative) => load(relative, imports),
     render(component, props) {
       cursor = 0;
@@ -120,6 +120,68 @@ function find(element, predicate) {
   }
   return null;
 }
+
+test('按对话保留已访问的文件浏览器，同项目隔离，隐藏不创建，删除释放', () => {
+  const h = harness({});
+  const sharedRoots = ['/project'];
+  let props = { conversationId: 'a', conversations: ['a', 'b', 'c'].map((id) => ({ id })), roots: sharedRoots, visible: true };
+  const render = () => { h.render(h.ConversationFileBrowser, props); return h.render(h.ConversationFileBrowser, props); };
+  const session = (tree, id) => tree.props.children[0].find((el) => el.key === id) ?? null;
+  const first = session(render(), 'a');
+  props = { ...props, conversationId: 'b' };
+  let tree = render();
+  assert.equal(session(tree, 'a').props.children.type, first.props.children.type);
+  assert.equal(session(tree, 'a').props.children.props.roots, sharedRoots);
+  assert.equal(session(tree, 'a').props.children.props.visible, false);
+  assert.equal(session(tree, 'b').props.children.props.visible, true);
+  props = { ...props, conversationId: 'c', roots: ['/other'], visible: false };
+  tree = render();
+  assert.equal(session(tree, 'c'), null);
+  assert.equal(session(tree, 'b').props.children.props.visible, false);
+  props = { ...props, visible: true };
+  assert.deepEqual(session(render(), 'c').props.children.props.roots, ['/other']);
+  props = { ...props, conversationId: 'a', roots: sharedRoots };
+  tree = render();
+  assert.equal(session(tree, 'a').props.children.props.visible, true);
+  assert.equal(session(tree, 'c').props.children.props.visible, false);
+  props = { ...props, conversationId: undefined };
+  tree = render();
+  assert.equal(session(tree, 'a').props.children.props.visible, false);
+  assert.equal(tree.props.children[1].type, h.FileBrowser);
+  assert.equal(tree.props.children[1].key, JSON.stringify(sharedRoots));
+  props = { ...props, conversations: [{ id: 'b' }] };
+  tree = render();
+  assert.equal(session(tree, 'a'), null);
+  assert.equal(session(tree, 'c'), null);
+  assert.ok(session(tree, 'b'));
+  h.dispose();
+});
+
+test('切换标签保留文件实例，只刷新可见文件，关闭标签移除实例', async () => {
+  const h = harness({ list: async () => ({ entries: [entry('first.txt'), entry('second.pdf')] }) });
+  let props = { roots: ['/repo'], visible: true };
+  const render = () => h.render(h.FileBrowser, props);
+  const viewer = (tree, path) => find(tree, (el) => el.type === h.FileViewer && el.props.path === path);
+  render(); await settled();
+  for (const node of find(render(), (el) => !!el.props.node).props.node.children) {
+    find(render(), (el) => !!el.props.node).props.onSelect(node);
+    render();
+  }
+  const first = viewer(render(), '/repo/first.txt');
+  assert.equal(first.props.visible, false);
+  assert.equal(viewer(render(), '/repo/second.pdf').props.visible, true);
+  find(render(), (el) => el.type === 'button' && el.props.children?.[0]?.props.children === 'first.txt').props.onClick();
+  assert.equal(viewer(render(), '/repo/first.txt').type, first.type);
+  assert.equal(viewer(render(), '/repo/first.txt').props.visible, true);
+  props = { ...props, visible: false }; render();
+  assert.equal(viewer(render(), '/repo/first.txt').props.visible, false);
+  assert.equal(viewer(render(), '/repo/second.pdf').props.visible, false);
+  props = { ...props, visible: true }; render();
+  find(render(), (el) => el.props['aria-label'] === '关闭 first.txt').props.onClick({ stopPropagation() {} });
+  assert.equal(viewer(render(), '/repo/first.txt'), null);
+  assert.equal(viewer(render(), '/repo/second.pdf').props.visible, true);
+  h.dispose();
+});
 
 test('目录同步覆盖多根目录和增删改，保留展开、选择及未变节点，不扫描折叠目录', async () => {
   const data = new Map([

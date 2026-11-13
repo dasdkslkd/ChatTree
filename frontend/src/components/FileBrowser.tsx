@@ -107,6 +107,36 @@ function updateNodeInTree(nodes: TreeNode[], path: string, updater: (node: TreeN
   return updated.every((node, index) => node === nodes[index]) ? nodes : updated;
 }
 
+/** 只保留实际浏览过的对话；隐藏而不卸载，阅读位置与文件内容留在内存中。 */
+export function ConversationFileBrowser({ conversationId, conversations, roots, visible }: {
+  conversationId?: string; conversations: readonly { id: string }[]; roots: string[]; visible: boolean;
+}) {
+  const [sessions, setSessions] = useState<Record<string, string[]>>({});
+  useEffect(() => {
+    setSessions((current) => {
+      const ids = new Set(conversations.map((conversation) => conversation.id));
+      const next = Object.fromEntries(Object.entries(current).filter(([id]) => ids.has(id) || id === conversationId));
+      if (conversationId && visible) {
+        if (roots.length > 0) next[conversationId] = roots;
+        else delete next[conversationId];
+      }
+      return Object.keys(next).length === Object.keys(current).length
+        && Object.entries(next).every(([id, paths]) => paths === current[id]) ? current : next;
+    });
+  }, [conversationId, conversations, roots, visible]);
+
+  return <>
+    {Object.entries(sessions).map(([id, paths]) => {
+      const active = visible && id === conversationId;
+      return <div key={id} className="min-h-0 flex-1 flex-col" style={{ display: active ? 'flex' : 'none' }}>
+        <FileBrowser roots={paths} visible={active} />
+      </div>;
+    })}
+    {!conversationId && roots.length > 0 && <FileBrowser key={JSON.stringify(roots)} roots={roots} visible={visible} />}
+    {roots.length === 0 && <Empty text="暂无可浏览的项目目录。" />}
+  </>;
+}
+
 export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string[]; visible?: boolean }) {
   // 去重、去空后的多根目录（森林的顶级节点来源于此）。
   const roots = useMemo(() => [...new Set(rawRoots.filter(Boolean))], [rawRoots]);
@@ -127,6 +157,14 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
   const [busy, setBusy] = useState(false);
   const tabBarRef = useRef<HTMLDivElement | null>(null);
   const treeDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+
+  useEffect(() => {
+    if (visible) return;
+    setMenu(null);
+    setRenameNode(null);
+    setDeleteTarget(null);
+    treeDragRef.current = null;
+  }, [visible]);
 
   const loadTree = useCallback(async (signal: AbortSignal) => {
     const existing = nodesRef.current ?? [];
@@ -284,6 +322,7 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
   };
 
   const confirmRename = useCallback(async () => {
+    if (!visible) return;
     const { path, original, value } = renameRef.current;
     const newName = value.trim();
     setRenameNode(null);
@@ -300,7 +339,7 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
     } finally {
       setBusy(false);
     }
-  }, [reloadTop]);
+  }, [reloadTop, visible]);
 
   const cancelRename = useCallback(() => setRenameNode(null), []);
 
@@ -455,16 +494,12 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {/* 左：文件查看器 */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {activePath ? (
-            <FileViewer
-              key={activePath}
-              path={activePath}
-              name={openFiles.find((f) => f.path === activePath)?.name ?? ''}
-              visible={visible}
-            />
-          ) : (
-            <Empty text="从文件树中选择文件以查看内容" />
-          )}
+          {openFiles.map((file) => (
+            <div key={file.path} className="min-h-0 flex-1 flex-col" style={{ display: file.path === activePath ? 'flex' : 'none' }}>
+              <FileViewer path={file.path} name={file.name} visible={visible && file.path === activePath} />
+            </div>
+          ))}
+          {!activePath && <Empty text="从文件树中选择文件以查看内容" />}
         </div>
 
         {/* 分割线 */}
@@ -497,12 +532,12 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
         )}
       </div>
 
-      {menu && (
+      {visible && menu && (
         <FileContextMenu x={menu.x} y={menu.y} items={menuItems} onClose={() => setMenu(null)} />
       )}
 
       <Dialog
-        open={!!deleteTarget}
+        open={visible && !!deleteTarget}
         onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
       >
         <DialogContent className="max-w-[420px]">

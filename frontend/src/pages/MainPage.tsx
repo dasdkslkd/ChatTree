@@ -134,7 +134,7 @@ import {
 import { ChatInput } from '../components/ChatInput';
 import { TranscriptList, type TranscriptListHandle, type TranscriptScrollAnchor } from '../components/transcript/TranscriptList';
 import TreeView from './TreeView';
-import { FileBrowser } from '../components/FileBrowser';
+import { ConversationFileBrowser } from '../components/FileBrowser';
 import { ReviewPanel } from '../components/ReviewPanel';
 import {
   getVisibleProjectConversations,
@@ -498,7 +498,7 @@ export default function ChatPage() {
     };
   }, [resizingSidebar]);
 
-  const { chatViewMode, setChatViewMode, toggleChatViewMode, openSettings } = useNavigationStore();
+  const { activePage, chatViewMode, setChatViewMode, toggleChatViewMode, openSettings } = useNavigationStore();
 
   const updateToolPermissionDraft = useCallback((draft: ToolPermissionDraft) => {
     toolPermissionDraftRef.current = draft;
@@ -1271,8 +1271,6 @@ export default function ChatPage() {
     || selectedNewConversationWorkspace
     || defaultWorkspace
     || null;
-  const fileBrowserProjectId = fileBrowserWorkspace?.project_id
-    || encodeProjectId(fileBrowserWorkspace?.cwd || '');
   const fileBrowserRootsKey = JSON.stringify(fileBrowserWorkspace?.workspace_roots?.length
     ? fileBrowserWorkspace.workspace_roots
     : (fileBrowserWorkspace?.cwd ? [fileBrowserWorkspace.cwd] : []));
@@ -3756,13 +3754,8 @@ export default function ChatPage() {
             className="flex min-h-0 flex-1 flex-col"
             style={{ display: outlineCollapsed || rightPanelView !== 'files' ? 'none' : undefined }}
           >
-            {fileBrowserRoots.length > 0 ? (
-              <FileBrowser key={fileBrowserProjectId} roots={fileBrowserRoots} visible={!outlineCollapsed && rightPanelView === 'files'} />
-            ) : (
-              <div className="px-3 py-4 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
-                暂无可浏览的项目目录。
-              </div>
-            )}
+            <ConversationFileBrowser conversationId={currentConversation?.id} conversations={conversations} roots={fileBrowserRoots}
+              visible={activePage === 'chat' && chatViewMode === 'chat' && !outlineCollapsed && rightPanelView === 'files'} />
           </div>
         </aside>
 
