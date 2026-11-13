@@ -1699,7 +1699,7 @@ class StreamChunkRoutingTests(unittest.TestCase):
             "run_id": "run-plan",
             "conversation_id": "conversation-1",
             "event_type": "permission_mode_changed",
-            "tool_permission_mode": "modify_only",
+            "payload": {"permission_mode": "modify_only", "changed_at": 1.0},
             "tokens_used": 0,
         }
 

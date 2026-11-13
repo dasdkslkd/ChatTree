@@ -1,5 +1,6 @@
 import { apiClient } from './client';
 import type { TranscriptPatch, TranscriptSnapshot } from '../types/transcript';
+import type { ToolPermissionMode } from '../types/message';
 import type { RunRecord, RunStreamEvent } from '../types/run';
 import { perfNow, recordMark, recordSpan } from '../perf/marks';
 import { leaseGuardedFetch } from './leaseFetch';
@@ -177,6 +178,13 @@ export async function* parseRunStreamSseResponse(
 }
 
 export const runsApi = {
+  updatePermissionMode: async (runId: string, mode: ToolPermissionMode): Promise<RunRecord> => {
+    const response = await apiClient.patch<RunRecord>(`/runs/${encodeURIComponent(runId)}/permission-mode`, {
+      permission_mode: mode,
+    });
+    return response.data;
+  },
+
   get: async (runId: string): Promise<RunRecord> => {
     const response = await apiClient.get(`/runs/${encodeURIComponent(runId)}`);
     return response.data;

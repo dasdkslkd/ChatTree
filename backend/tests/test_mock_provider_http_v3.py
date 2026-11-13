@@ -474,6 +474,7 @@ def _open_http_v3_runtime(tmp_path: Path, mock_server):
         permission_engine=PermissionEngine.default(),
         approval_manager=approval_manager,
         logical_sandbox=LogicalSandbox.for_config(runtime_config, tmp_path),
+        run_manager=run_manager,
     )
     mailbox = AgentMailbox()
     subagent_executor = SubagentExecutor(

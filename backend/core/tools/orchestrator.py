@@ -6,12 +6,14 @@ import re
 import time
 import uuid
 from contextlib import suppress
+from dataclasses import replace
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from backend.core.perf import get_profiler
 from backend.core.config.types import Message, Role
+from backend.core.runs import RunManager
 from backend.core.runs.events import canonical_run_event
 from backend.core.tools.security.approval import ApprovalManager, ApprovalRequest
 from backend.core.tools.security.command_policy import CommandPolicy
@@ -96,11 +98,13 @@ class ToolOrchestrator:
         permission_engine: PermissionEngine,
         approval_manager: ApprovalManager,
         logical_sandbox: LogicalSandbox,
+        run_manager: Optional[RunManager] = None,
     ):
         self.tool_manager = tool_manager
         self.permission_engine = permission_engine
         self.approval_manager = approval_manager
         self.logical_sandbox = logical_sandbox
+        self.run_manager = run_manager
 
     async def execute_tool_call(
         self,
@@ -137,45 +141,39 @@ class ToolOrchestrator:
             agent_name=_run_context_value(run_context, "agent_name"),
             task_summary=_run_context_value(run_context, "task_summary"),
         )
-        full_allow = normalize_permission_mode(permission_mode) == "full_allow"
-        command_decision = None if full_allow else _command_policy_decision(name, arguments)
-        if command_decision and command_decision.behavior == "deny":
-            return _tool_message(
-                name=name,
-                tool_call_id=tool_call_id,
-                content=_permission_denied_content(
-                    tool_name=name,
-                    reason=command_decision.reason,
-                    message="Tool execution requires permission.",
-                ),
-            )
+        run = self.run_manager.get_run(context.run_id) if self.run_manager and context.run_id else None
+        permission_revision = run["stream_revision"] if run else 0
 
-        decision = self.permission_engine.evaluate(context)
-        if full_allow and any(
-            is_system_sensitive_path(target)
-            for target in _direct_operation_targets(name, arguments, workspace)
-        ):
-            decision = PermissionDecision("ask", "Direct operation on a system-sensitive directory requires approval")
+        def evaluate_permission():
+            nonlocal permission_mode, context, full_allow
+            if run is not None:
+                permission_mode = self.run_manager.get_run(context.run_id)["metadata"]["permission_mode"]
+            context = replace(context, mode=permission_mode)
+            full_allow = normalize_permission_mode(permission_mode) == "full_allow"
+            command_decision = None if full_allow else _command_policy_decision(name, arguments)
+            if command_decision and command_decision.behavior == "deny":
+                return command_decision, False
+            decision = self.permission_engine.evaluate(context)
+            if full_allow and any(
+                is_system_sensitive_path(target)
+                for target in _direct_operation_targets(name, arguments, workspace)
+            ):
+                decision = PermissionDecision("ask", "Direct operation on a system-sensitive directory requires approval")
+            command_policy_ask = _command_policy_ask_applies(command_decision, permission_mode)
+            if decision.behavior != "deny" and command_policy_ask:
+                decision = PermissionDecision(
+                    "ask", f"Command approval required: {command_decision.reason}", decision.matched_rules,
+                )
+            return decision, command_policy_ask
+
+        full_allow = False
+        decision, command_policy_ask = evaluate_permission()
         if decision.behavior == "deny":
             return _tool_message(
-                name=name,
-                tool_call_id=tool_call_id,
+                name=name, tool_call_id=tool_call_id,
                 content=_permission_denied_content(
-                    tool_name=name,
-                    reason=decision.reason,
-                    message="Tool execution requires permission.",
+                    tool_name=name, reason=decision.reason, message="Tool execution requires permission.",
                 ),
-            )
-
-        command_policy_ask = _command_policy_ask_applies(
-            command_decision,
-            permission_mode,
-        )
-        if command_policy_ask:
-            decision = PermissionDecision(
-                "ask",
-                f"Command approval required: {command_decision.reason}",
-                decision.matched_rules,
             )
 
         session_allow_applies = decision.behavior == "ask" and _session_allow_applies(
@@ -221,7 +219,27 @@ class ToolOrchestrator:
                 **_approval_source_payload(run_context),
             )
 
+            async def reconsider_approval():
+                subscription = self.run_manager.subscribe(context.run_id, permission_revision)
+                try:
+                    async for event in subscription:
+                        if event["event_type"] != "permission_mode_changed":
+                            continue
+                        updated, _ = evaluate_permission()
+                        if approval_request.status != "pending":
+                            return
+                        if updated.behavior != "ask":
+                            self.approval_manager.decide(
+                                approval_request.id,
+                                "approve" if updated.behavior == "allow" else "deny",
+                                "once",
+                            )
+                            return
+                finally:
+                    await subscription.aclose()
+
             approval_wait_task = self.approval_manager.begin_request(approval_request)
+            permission_watch = asyncio.create_task(reconsider_approval()) if run is not None else None
             try:
                 await _maybe_await(
                     emit_event(canonical_run_event("tool_approval", {
@@ -253,6 +271,11 @@ class ToolOrchestrator:
                     with suppress(asyncio.CancelledError):
                         await approval_wait_task
                 raise
+            finally:
+                if permission_watch is not None:
+                    permission_watch.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await permission_watch
             await _maybe_await(
                 emit_event(canonical_run_event("tool_approval", {
                     "ref": tool_ref,
@@ -318,9 +341,9 @@ class ToolOrchestrator:
             "conversation_id": conversation_id,
             "node_id": node_id,
             "tool_call_id": tool_call_id,
-            "permission_mode": permission_mode,
             "workspace": workspace,
             **(run_context if isinstance(run_context, dict) else {}),
+            "permission_mode": permission_mode,
         }
         execute_attrs = {
             "conversation_id": conversation_id,

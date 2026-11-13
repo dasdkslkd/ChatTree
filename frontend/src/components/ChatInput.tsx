@@ -88,6 +88,7 @@ interface Props {
   toolPermissionDraft?: ToolPermissionDraft;
   getToolPermissionDraft?: () => ToolPermissionDraft;
   onToolPermissionDraftChange?: (draft: ToolPermissionDraft) => void;
+  onToolPermissionModeChange?: (mode: ToolPermissionMode) => Promise<void>;
   onValueChange?: (value: string) => void;
   variant?: 'dock' | 'composer' | 'compact';
   conversation?: Conversation;
@@ -120,6 +121,7 @@ export function ChatInput({
   toolPermissionDraft,
   getToolPermissionDraft,
   onToolPermissionDraftChange,
+  onToolPermissionModeChange,
   onValueChange,
   variant = 'dock',
   conversation,
@@ -245,6 +247,18 @@ export function ChatInput({
       console.error('加载节点建议失败:', err);
     });
   }, [variant, conversationId, currentConversation?.current_node_id, referNodeCompletionState.active, loadTree]);
+
+  const [permissionUpdating, setPermissionUpdating] = useState(false);
+  const handlePermissionSelect = async (mode: ToolPermissionMode) => {
+    if (permissionUpdating) return;
+    setPermissionUpdating(true);
+    try {
+      if (onToolPermissionModeChange) await onToolPermissionModeChange(mode);
+      else onToolPermissionDraftChange!(selectToolPermissionMode(getToolPermissionDraft!(), mode));
+    } finally {
+      setPermissionUpdating(false);
+    }
+  };
 
   const handleSend = async () => {
     if (isSending || !value.trim() || (disabled && !isStreaming)) return;
@@ -868,6 +882,8 @@ export function ChatInput({
                   type="button"
                   className="composer-chip composer-permission flex h-8 items-center gap-1.5 rounded-full px-2 text-xs cursor-pointer"
                   aria-label={`工具权限：${currentPermissionLabel}`}
+                  disabled={permissionUpdating}
+                  aria-busy={permissionUpdating}
                 >
                   {currentPermissionLabel}
                 </button>
@@ -875,11 +891,7 @@ export function ChatInput({
               <DropdownMenuContent align="start" className="w-48">
                 <DropdownMenuRadioGroup
                   value={toolPermissionDraft!.mode}
-                  onValueChange={(value) => {
-                    onToolPermissionDraftChange!(
-                      selectToolPermissionMode(getToolPermissionDraft!(), value as ToolPermissionMode),
-                    );
-                  }}
+                  onValueChange={(value) => { void handlePermissionSelect(value as ToolPermissionMode); }}
                 >
                   {TOOL_PERMISSION_MODE_OPTIONS.map((option) => (
                     <DropdownMenuRadioItem key={option.value} value={option.value}>{option.label}</DropdownMenuRadioItem>

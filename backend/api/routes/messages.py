@@ -163,11 +163,6 @@ def build_run_event_data(
             "usage": {key: value for key, value in usage.items() if key != "event_type"},
             "created_at": payload["created_at"],
         })
-    if event_type == "permission_mode_changed":
-        return canonical_run_event("permission_mode_changed", {
-            "permission_mode": str(chunk.get("tool_permission_mode") or ""),
-            "changed_at": float(chunk.get("changed_at") or time()),
-        })
     if event_type == "message_committed":
         payload = chunk.get("payload")
         if not isinstance(payload, dict):
@@ -211,7 +206,7 @@ def build_run_event_data(
                 for value in artifact_outputs
             ]
         return canonical_run_event(event_type, data)
-    if event_type in TOOL_EVENT_TYPES or event_type == "provider_status":
+    if event_type in TOOL_EVENT_TYPES or event_type in {"provider_status", "permission_mode_changed"}:
         payload = chunk.get("payload")
         if not isinstance(payload, dict):
             raise ValueError(f"{event_type} stream event requires payload")

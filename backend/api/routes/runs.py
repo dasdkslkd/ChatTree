@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
+from time import time
+
+from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -19,7 +22,7 @@ from backend.core.agents import SubagentExecutor
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.config.config import cfg
 from backend.core.perf import get_profiler
-from backend.core.runs import RunManager
+from backend.core.runs import RunManager, canonical_run_event
 from backend.core.runs.types import FINISHED_RUN_STATUSES
 from backend.core.runs.public import public_run_dict
 from backend.core.transcript import TranscriptAssembler
@@ -395,6 +398,40 @@ async def stream_run_events(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+class PermissionModeUpdate(BaseModel):
+    permission_mode: Literal["auto_approve", "full_allow", "modify_only", "ask_always", "plan"]
+
+
+@router.patch("/runs/{run_id}/permission-mode", response_model=Dict[str, Any])
+async def update_run_permission_mode(
+    run_id: str,
+    body: PermissionModeUpdate,
+    run_manager: RunManager = Depends(get_run_manager),
+    chat_manager: ChatManager = Depends(get_chat_manager),
+):
+    run = run_manager.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="运行不存在")
+    if run["kind"] != "chat":
+        raise HTTPException(status_code=400, detail="只能修改对话运行的权限")
+    if run["status"] not in {"queued", "running", "waiting_approval"}:
+        raise HTTPException(status_code=409, detail="运行已停止或结束")
+    conversation = chat_manager.get_conversation(run["conversation_id"])
+    if conversation.metadata.get("supervised"):
+        raise HTTPException(status_code=409, detail="监督执行的权限已锁定")
+    if body.permission_mode == "plan" and await chat_manager._current_plan(
+        run["conversation_id"], run["target_node_id"] or run["anchor_node_id"],
+    ) is None:
+        raise HTTPException(status_code=409, detail="请通过计划流程进入计划模式")
+    if run["metadata"]["permission_mode"] != body.permission_mode:
+        event = await run_manager.append_event(run_id, canonical_run_event("permission_mode_changed", {
+            "permission_mode": body.permission_mode, "changed_at": time(),
+        }))
+        if event is None:
+            raise HTTPException(status_code=409, detail="运行已结束")
+    return _public_run_payload(run_manager.get_run(run_id), run_manager)
 
 
 @router.post("/runs/{run_id}/stop")

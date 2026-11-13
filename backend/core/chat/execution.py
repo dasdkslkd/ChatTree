@@ -233,7 +233,7 @@ class ConversationExecution:
             self.record_usage(run["run_id"], records)
             goal = self.repository.goal(run["conversation_id"])
             goal["node_id"] = run["target_node_id"]
-            if goal["settings"].get("tool_permission_mode") == "plan" and run["metadata"].get("permission_mode") != "plan":
+            if run["metadata"].get("permission_mode") != "plan":
                 goal["settings"]["tool_permission_mode"] = run["metadata"]["permission_mode"]
             if goal["status"] == "active":
                 if run["status"] != "completed":

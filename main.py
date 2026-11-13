@@ -340,6 +340,7 @@ async def _initialize_server() -> None:
         permission_engine=PermissionEngine.default(),
         approval_manager=approval_manager,
         logical_sandbox=logical_sandbox,
+        run_manager=run_manager,
     )
     chat_manager = ChatManager(
         model_manager,

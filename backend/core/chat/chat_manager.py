@@ -6,6 +6,7 @@ import json
 import base64
 from pathlib import Path
 from copy import deepcopy
+from dataclasses import replace
 from contextlib import ExitStack, aclosing, suppress
 from io import BytesIO
 from tempfile import SpooledTemporaryFile
@@ -1507,6 +1508,14 @@ class ChatManager:
                     assistant_message_id = str(uuid.uuid4())
                     pending_terminal_chunks.clear()
                     loop_finished = False
+                if run_id and self.run_manager:
+                    mode = self.run_manager.get_run(run_id)["metadata"]["permission_mode"]
+                    new_node["tool_permission_mode"] = mode
+                mode = new_node.get("tool_permission_mode") or "default"
+                if mode != exposure_context.permission_mode:
+                    exposure_context = replace(exposure_context, permission_mode=mode)
+                    available_tools = self._get_openai_tools_for_workspace(workspace_context, exposure_context)
+                tool_run_context["permission_mode"] = mode
                 if slash_result.tool_policy != SlashToolPolicy.DISABLED:
                     tools = self._filter_tools_for_runtime(
                         available_tools,
@@ -1558,7 +1567,7 @@ class ChatManager:
                             ),
                             prompt_conversation.metadata if prompt_conversation is not None else {},
                         ),
-                        permission_mode=self._current_node_permission_mode(prompt_conversation),
+                        permission_mode=new_node.get("tool_permission_mode") or "default",
                         task_context_mode=self._current_node_task_context_mode(prompt_conversation),
                         plan_ledger=getattr(self, "plan_ledger", None),
                         plan_session=current_plan,
@@ -2234,6 +2243,7 @@ class ChatManager:
                         asyncio.get_running_loop().create_future()
                         if event.get("event_type") in {
                             "tool_approval",
+                            "permission_mode_changed",
                             "tool_execution_started",
                             "tool_result_committed",
                         }
@@ -2290,6 +2300,8 @@ class ChatManager:
                 def observe_tool_event(event: Dict[str, Any]) -> Dict[str, Any]:
                     event_type = str(event.get("event_type") or "")
                     ref = int(event["ref"]) if event.get("ref") is not None else None
+                    if event_type == "permission_mode_changed":
+                        new_node["tool_permission_mode"] = event["permission_mode"]
                     if event_type == "tool_execution_started" and ref is not None:
                         started_tool_refs.add(ref)
                     elif event_type == "tool_result_committed" and ref is not None:
@@ -2376,34 +2388,6 @@ class ChatManager:
                                 ))
                                 break
                             tool_messages = await execute_task
-                            next_permission_mode = self._permission_mode_after_plan_tools(
-                                tool_messages,
-                                new_node.get("tool_permission_mode") or "default",
-                            )
-                            if next_permission_mode != new_node.get("tool_permission_mode"):
-                                new_node["tool_permission_mode"] = next_permission_mode
-                                yield StreamChunk(
-                                    status=StreamStatus.CONTENT,
-                                    content=None,
-                                    node_id=new_node["id"],
-                                    target_node_id=new_node["id"],
-                                    conversation_id=conversation_id,
-                                    run_id=run_id,
-                                    error=None,
-                                    tokens_used=0,
-                                    event_type="permission_mode_changed",
-                                    tool_permission_mode=next_permission_mode,
-                                )
-                                if slash_result.tool_policy != SlashToolPolicy.DISABLED:
-                                    exposure_context = self._tool_exposure_context(
-                                        slash_result=slash_result,
-                                        multi_agent_mode=multi_agent_mode,
-                                        permission_mode=next_permission_mode,
-                                    )
-                                    available_tools = self._get_openai_tools_for_workspace(
-                                        workspace_context,
-                                        exposure_context,
-                                    )
                             break
                 finally:
                     if not event_get_task.done():
@@ -4164,6 +4148,9 @@ class ChatManager:
             )
 
         for wave in waves:
+            run_id = (run_context or {}).get("run_id")
+            if run_id and self.run_manager:
+                current_permission_mode = self.run_manager.get_run(run_id)["metadata"]["permission_mode"]
             if wave.parallel:
                 wave_permission_mode = current_permission_mode
                 wave_messages = await asyncio.gather(*[
@@ -4183,10 +4170,15 @@ class ChatManager:
                     task_turn_context=task_turn_context,
                     conversation_id=conversation_id,
                 )
-                current_permission_mode = self._permission_mode_after_plan_tools(
-                    [message],
-                    current_permission_mode,
-                )
+                next_permission_mode = self._permission_mode_after_plan_tools([message], current_permission_mode)
+                if next_permission_mode != current_permission_mode:
+                    current_permission_mode = next_permission_mode
+                    if emit_event is not None:
+                        result = emit_event(canonical_run_event("permission_mode_changed", {
+                            "permission_mode": next_permission_mode, "changed_at": time(),
+                        }))
+                        if isawaitable(result):
+                            await result
 
         return [message for message in results if message is not None]
 

@@ -1086,6 +1086,21 @@ export default function ChatPage() {
   const currentSteerRunId = activeRunStates.find((run) =>
     run.kind === 'chat' && currentBranchStreamingRunIds.includes(run.runId)
   )?.runId;
+  const handleToolPermissionModeChange = useCallback(async (mode: ToolPermissionMode) => {
+    if (!currentSteerRunId) {
+      updateToolPermissionDraft({ mode, explicit: true });
+      return;
+    }
+    try {
+      const run = await runsApi.updatePermissionMode(currentSteerRunId, mode);
+      streamManager.trackRun(run);
+      if (currentConversationIdRef.current === run.conversation_id) {
+        updateToolPermissionDraft(createToolPermissionDraft(mode));
+      }
+    } catch (error) {
+      toast.error(getApiErrorMessage(error, '修改运行权限失败'));
+    }
+  }, [currentSteerRunId, updateToolPermissionDraft]);
   const taskPanelItem = useMemo(() => createTaskPanelItem(activeTask), [activeTask]);
   const taskPanelOpenCount = taskPanelItem ? 1 : 0;
   const displayTranscriptItems = transcriptItems;
@@ -3354,6 +3369,7 @@ export default function ChatPage() {
                     toolPermissionDraft={toolPermissionDraft}
                     getToolPermissionDraft={getToolPermissionDraft}
                     onToolPermissionDraftChange={updateToolPermissionDraft}
+                    onToolPermissionModeChange={handleToolPermissionModeChange}
                   />
                 </div>
               </div>
@@ -3464,6 +3480,7 @@ export default function ChatPage() {
                   toolPermissionDraft={toolPermissionDraft}
                   getToolPermissionDraft={getToolPermissionDraft}
                   onToolPermissionDraftChange={updateToolPermissionDraft}
+                  onToolPermissionModeChange={handleToolPermissionModeChange}
                 />
               </footer>
             </>

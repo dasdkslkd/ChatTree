@@ -126,6 +126,7 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
     if capability_registry is not None:
         app.state.capability_registry = capability_registry
 
+    run_manager = getattr(app.state, 'run_manager', None)
     old_orchestrator = getattr(app.state, 'tool_orchestrator', None)
     approval_manager = getattr(app.state, 'approval_manager', None) or getattr(
         old_orchestrator,
@@ -149,6 +150,7 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
             permission_engine=PermissionEngine.default(),
             approval_manager=approval_manager,
             logical_sandbox=logical_sandbox,
+            run_manager=run_manager,
         )
         app.state.tool_orchestrator = tool_orchestrator
 
@@ -158,7 +160,6 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
         chat_manager.tool_orchestrator = tool_orchestrator
         chat_manager.capability_registry = capability_registry
     subagent_executor = getattr(app.state, 'subagent_executor', None)
-    run_manager = getattr(app.state, 'run_manager', None)
     if run_manager is not None:
         run_manager.subagent_concurrency_limits = {
             provider_id: provider.get('max_concurrent_subagents', DEFAULT_SUBAGENT_CONCURRENCY_LIMIT)

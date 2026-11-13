@@ -1147,6 +1147,7 @@ class RunManager:
             "tool_result_committed",
             "tool_approval",
             "run_input_received",
+            "permission_mode_changed",
         }:
             return True
         return record_type == "message_committed" and (
