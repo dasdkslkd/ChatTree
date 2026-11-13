@@ -10,6 +10,11 @@ const entry = (name, type = 'file', size = 1) => ({ name, type, size });
 
 function harness(filesApi) {
   const slots = [], pending = [], timers = new Map(), listeners = new Set();
+  const created = [], revoked = [];
+  const objectUrls = {
+    createObjectURL(blob) { const url = `blob:preview-${created.length}`; created.push({ blob, url }); return url; },
+    revokeObjectURL(url) { revoked.push(url); },
+  };
   let cursor = 0, timerId = 0;
   const hooks = {
     ...React,
@@ -55,16 +60,17 @@ function harness(filesApi) {
       fileName: filename,
     }).outputText;
     const module = { exports: {} };
-    new Function('require', 'module', 'exports', 'document', 'setTimeout', 'clearTimeout', output)(
+    new Function('require', 'module', 'exports', 'document', 'setTimeout', 'clearTimeout', 'URL', output)(
       (name) => name === 'react' ? hooks : name in imports ? imports[name] : require(name),
       module, module.exports, document,
       (callback) => { timers.set(++timerId, callback); return timerId; },
       (id) => timers.delete(id),
+      objectUrls,
     );
     return module.exports;
   }
   const refresh = load('src/hooks/useFileRefresh.ts', {});
-  const { FileBrowser } = load('src/components/FileBrowser.tsx', {
+  const imports = {
     '../hooks/useFileRefresh': refresh,
     '../api/files': { filesApi },
     '../api/errors': { getApiErrorMessage: (error) => error.message },
@@ -77,9 +83,11 @@ function harness(filesApi) {
     './ui/input': { Input: 'input' },
     './ui/text-tooltip': { TextTooltip: 'aside' },
     './FileContextMenu': { FileContextMenu: 'menu' },
-  });
+  };
+  const viewer = load('src/components/FileViewer.tsx', imports);
+  const { FileBrowser } = load('src/components/FileBrowser.tsx', { ...imports, './FileViewer': viewer });
   return {
-    FileBrowser, ...refresh, timers, listeners,
+    FileBrowser, ...viewer, ...refresh, timers, listeners, created, revoked,
     render(component, props) {
       cursor = 0;
       const element = component(props);
@@ -188,7 +196,8 @@ test('预览在同一路径、同样大小的内容变化后更新，删除后�
   row.props.onSelect(row.props.node.children[0]);
   const viewer = find(h.render(h.FileBrowser, props), (el) => el.props.path === '/repo/notes.txt');
   h.dispose();
-  const render = () => h.render(viewer.type.type, viewer.props);
+  const textViewer = viewer.type.type(viewer.props);
+  const render = () => h.render(textViewer.type.type, textViewer.props);
   render(); await settled();
   assert.equal(find(render(), (el) => el.type === 'pre').props.children, 'before');
   content = 'after!';
@@ -199,4 +208,38 @@ test('预览在同一路径、同样大小的内容变化后更新，删除后�
   error = false;
   await h.tick(); assert.equal(find(render(), (el) => el.type === 'pre').props.children, 'after!');
   h.dispose();
+});
+
+test('图片、网页和文档按格式预览，未变化不重载，替换与卸载释放资源', async () => {
+  for (const [name, type, tag] of [['照片.PNG', 'image/png', 'img'], ['网页.html', 'text/html', 'iframe'], ['文档.pdf', 'application/pdf', 'iframe']]) {
+    let version = 'v1';
+    const source = '<h1>网页内容</h1>' + ' '.repeat(300000);
+    const requests = [];
+    const h = harness({ preview: async (path, etag) => {
+      requests.push({ path, etag });
+      return { blob: etag === version ? null : new Blob([source], { type }), etag: version };
+    } });
+    const props = { name, path: `/repo/${name}`, visible: true };
+    const viewer = h.FileViewer.type(props);
+    const render = () => h.render(viewer.type, viewer.props);
+    render(); await settled(); render();
+    const first = find(render(), (el) => el.type === tag);
+    assert.ok(first);
+    if (type === 'text/html') {
+      assert.equal(first.props.sandbox, 'allow-scripts');
+      find(render(), (el) => el.props.children === '源码').props.onClick();
+      assert.equal(find(render(), (el) => el.type === 'pre').props.children, source);
+      find(render(), (el) => el.props.children === '预览').props.onClick();
+    }
+    await h.tick(); render();
+    assert.equal(find(render(), (el) => el.type === tag).props.src, first.props.src);
+    assert.equal(requests[1].etag, 'v1');
+    assert.equal(h.created.length, 1);
+    version = 'v2';
+    await h.tick(); render();
+    assert.notEqual(find(render(), (el) => el.type === tag).props.src, first.props.src);
+    assert.deepEqual(h.revoked, [first.props.src]);
+    h.dispose();
+    assert.equal(h.revoked.length, 2);
+  }
 });

@@ -8,7 +8,8 @@ import sys
 from functools import partial
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from backend.api.dependencies import get_config_manager
@@ -23,6 +24,12 @@ _WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\/]")
 _MAX_TEXT_SIZE = 256 * 1024
 _HIDDEN_PREFIXES = (".", "__pycache__", "node_modules")
 _HIDDEN_NAMES = {".venv", "venv", ".git", "dist", "build", "__pycache__"}
+_PREVIEW_MEDIA_TYPES = {
+    ".html": "text/html", ".htm": "text/html", ".pdf": "application/pdf",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".svg": "image/svg+xml", ".ico": "image/x-icon", ".avif": "image/avif",
+}
 
 
 class OpenFileRequest(BaseModel):
@@ -149,6 +156,29 @@ async def read_file(
         "truncated": len(raw) < size,
         "content": raw.decode("utf-8", errors="replace"),
     }
+
+
+@router.get("/files/preview")
+def preview_file(request: Request, path: str = Query(...), config_manager=Depends(get_config_manager)) -> Response:
+    """完整读取可预览文件；未修改时不重复传输图片、网页或文档。"""
+    file_path = _resolve_project_path(path, config_manager)
+    if not file_path.is_file():
+        raise ApiError(404, "file_not_found", "File does not exist", False, {"path": str(file_path)})
+    media_type = _PREVIEW_MEDIA_TYPES.get(file_path.suffix.lower())
+    if media_type is None:
+        raise ApiError(415, "unsupported_preview", "该文件格式不支持预览", False)
+    stat = file_path.stat()
+    etag = f'"{stat.st_mtime_ns:x}-{stat.st_ctime_ns:x}-{stat.st_size:x}"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        # 直接访问时也不允许工作区网页获得应用的同源权限。
+        "Content-Security-Policy": "sandbox",
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return FileResponse(file_path, media_type=media_type, stat_result=stat, headers=headers)
 
 
 @router.get("/files/diff")

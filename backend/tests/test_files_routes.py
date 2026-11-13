@@ -1,5 +1,8 @@
 import sys
+import os
 from types import SimpleNamespace
+
+import pytest
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -184,6 +187,40 @@ def test_read_file_rejects_path_outside_workspace(tmp_path):
     response = _project_client([str(root)]).get("/api/v1/files/content", params={"path": str(outside)})
 
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize("suffix,media_type", files_routes._PREVIEW_MEDIA_TYPES.items())
+def test_preview_preserves_full_bytes_and_refreshes_only_modified_files(tmp_path, suffix, media_type):
+    target = tmp_path / f"预览 文件{suffix.upper()}"
+    content = b"preview\x00" * 40000
+    target.write_bytes(content)
+    client = _project_client([str(tmp_path)])
+    response = client.get("/api/v1/files/preview", params={"path": str(target)})
+    assert response.status_code == 200
+    assert response.content == content
+    assert response.headers["content-type"].split(";")[0] == media_type
+    assert response.headers["content-security-policy"] == "sandbox"
+    etag = response.headers["etag"]
+    unchanged = client.get("/api/v1/files/preview", params={"path": str(target)}, headers={"If-None-Match": etag})
+    assert unchanged.status_code == 304 and unchanged.content == b""
+    stat = target.stat()
+    target.write_bytes(b"updated\x00" * 40000)
+    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+    changed = client.get("/api/v1/files/preview", params={"path": str(target)}, headers={"If-None-Match": etag})
+    assert changed.status_code == 200 and changed.headers["etag"] != etag
+    assert changed.content == b"updated\x00" * 40000
+
+
+def test_preview_enforces_workspace_boundary_and_reports_invalid_files(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    outside = tmp_path / "outside.html"
+    outside.write_text("<h1>outside</h1>", encoding="utf-8")
+    unsupported = root / "data.bin"
+    unsupported.write_bytes(b"\x00")
+    client = _project_client([str(root)])
+    for path, status in [(outside, 403), (root / ".." / "outside.html", 403), (root / "missing.pdf", 404), (root, 404), (unsupported, 415)]:
+        assert client.get("/api/v1/files/preview", params={"path": str(path)}).status_code == status
 
 
 def test_rename_file(tmp_path):

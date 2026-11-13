@@ -369,6 +369,7 @@ function createTabView(profileId) {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
+      plugins: true, // 使用 Chromium 内置的 PDF 阅读器。
     },
   });
   view.webContents.loadURL(

@@ -30,6 +30,20 @@ export interface WorkspaceDiffResponse {
 }
 
 export const filesApi = {
+  preview: async (path: string, etag?: string, signal?: AbortSignal): Promise<{ blob: Blob | null; etag?: string }> => {
+    const response = await apiClient.get<ArrayBuffer>('/files/preview', {
+      params: { path }, signal, responseType: 'arraybuffer',
+      headers: etag ? { 'If-None-Match': etag } : undefined,
+      validateStatus: (status) => (status >= 200 && status < 300) || status === 304,
+      // 二进制成功响应仍走统一的结构化错误处理。
+      transformResponse: [(data, headers) => headers['content-type']?.includes('application/json')
+        ? JSON.parse(new TextDecoder().decode(data)) : data],
+    });
+    return {
+      blob: response.status === 304 ? null : new Blob([response.data], { type: response.headers['content-type'] }),
+      etag: response.headers.etag,
+    };
+  },
   diff: async (path: string): Promise<WorkspaceDiffResponse> => {
     const response = await apiClient.get('/files/diff', { params: { path } });
     return response.data;
