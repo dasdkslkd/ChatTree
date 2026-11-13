@@ -80,19 +80,23 @@ class WindowsJob:
     def start(self, process: Any) -> None:
         """调用者已用 CREATE_SUSPENDED 创建进程；绑定和恢复之间不能让出执行权。"""
         try:
-            handle = _kernel32.OpenProcess(_PROCESS_SET_QUOTA_AND_TERMINATE, False, process.pid)
-            if not handle:
-                raise ctypes.WinError(ctypes.get_last_error())
-            try:
-                if not _kernel32.AssignProcessToJobObject(self.handle, handle):
-                    raise ctypes.WinError(ctypes.get_last_error())
-            finally:
-                _kernel32.CloseHandle(handle)
+            self.assign(process.pid)
             self._resume_initial_thread(process.pid)
         except BaseException:
             # 绑定失败时进程仍挂起，尚无后代；不能留下无法运行的外壳。
             process.kill()
             raise
+
+    def assign(self, pid: int) -> None:
+        """将已创建的进程及其后续子进程交给作业持有。"""
+        handle = _kernel32.OpenProcess(_PROCESS_SET_QUOTA_AND_TERMINATE, False, pid)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not _kernel32.AssignProcessToJobObject(self.handle, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            _kernel32.CloseHandle(handle)
 
     @staticmethod
     def _resume_initial_thread(pid: int) -> None:

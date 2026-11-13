@@ -19,6 +19,7 @@ import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { TextTooltip } from '@/components/ui/text-tooltip';
 import { CommandOutput } from '../components/CommandOutput';
+import { TerminalPanel } from '../components/TerminalPanel';
 import { SidebarConversation } from '../components/SidebarConversation';
 import {
   Dialog,
@@ -37,7 +38,7 @@ import {
 import {
   Plus, X, MoreHorizontal, ChevronRight, Square, Bell, ArrowDown,
   Check, Pencil, Loader2, Network, MessageSquare, FileText, Download, FolderOpen, Search, Settings, Trash2,
-  PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, ArrowLeft, Folder,
+  PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, ArrowLeft, Folder, TerminalSquare,
 } from 'lucide-react';
 import { toast } from '@/utils/toast';
 import { conversationApi } from '../api/conversation';
@@ -219,7 +220,7 @@ export default function ChatPage() {
   const [isPageVisible, setIsPageVisible] = useState(() => !document.hidden);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [outlineCollapsed, setOutlineCollapsed] = useState(false);
-  const [rightPanelView, setRightPanelView] = useState<'outline' | 'side' | 'sidebar' | 'tasks' | 'files' | 'review'>('outline');
+  const [rightPanelView, setRightPanelView] = useState<'outline' | 'side' | 'sidebar' | 'tasks' | 'files' | 'review' | 'terminal'>('outline');
   const [selectedSideRunId, setSelectedSideRunId] = useState<string | null>(null);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(() =>
     readStoredSidebarWidth(getBrowserStorage(), PROFILE_LEFT_SIDEBAR_STORAGE_KEY, LEFT_SIDEBAR_WIDTH),
@@ -3537,6 +3538,16 @@ export default function ChatPage() {
                   )}
                 </Button>
                 <Button
+                  variant={rightPanelView === 'terminal' ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className="h-8 shrink-0 gap-1.5 px-2 text-xs"
+                  onClick={() => setRightPanelView('terminal')}
+                  aria-label="终端"
+                >
+                  <TerminalSquare className="h-3.5 w-3.5" />
+                  终端
+                </Button>
+                <Button
                   variant={rightPanelView === 'tasks' ? 'secondary' : 'ghost'}
                   size="sm"
                   className="h-8 shrink-0 gap-1.5 px-2 text-xs"
@@ -3615,7 +3626,7 @@ export default function ChatPage() {
                 <ReviewPanel conversationId={currentConversation?.id} items={displayTranscriptItems} roots={fileBrowserRoots} />
               ) : rightPanelView === 'tasks' ? (
                 renderTaskPanel()
-              ) : rightPanelView === 'files' ? null : selectedSideRunItem ? (
+              ) : rightPanelView === 'files' || rightPanelView === 'terminal' ? null : selectedSideRunItem ? (
                 <div className="flex min-h-0 flex-1 flex-col">
                   <div className="flex shrink-0 items-center gap-2 px-3 pb-3">
                     <Button
@@ -3710,6 +3721,7 @@ export default function ChatPage() {
               )}
             </>
           )}
+          <TerminalPanel visible={!outlineCollapsed && rightPanelView === 'terminal' && chatViewMode === 'chat'} cwd={fileBrowserWorkspace?.cwd || fileBrowserRoots[0]} />
           <div
             className="flex min-h-0 flex-1 flex-col"
             style={{ display: outlineCollapsed || rightPanelView !== 'files' ? 'none' : undefined }}

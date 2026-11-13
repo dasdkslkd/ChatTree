@@ -59,6 +59,7 @@ from backend.core.tools.security.logical_sandbox import LogicalSandbox
 from backend.core.tools.security.permissions import PermissionEngine
 from backend.core.tools.tool_manager import ToolManager
 from backend.core.command_runtime import CommandExecutor
+from backend.core.terminal import TerminalManager
 from backend.core.perf import configure_profiler, get_profiler, load_perf_config
 from backend.core.server import (
     SERVER_VERSION,
@@ -114,6 +115,8 @@ def run_server(
         uvicorn.Config(
             app,
             workers=1,
+            # 长连接先结束传输，再由关闭钩子回收终端和其他后端资源。
+            timeout_graceful_shutdown=5,
             **options,
         )
     )
@@ -234,6 +237,7 @@ async def _close_server_resources() -> list[BaseException]:
     for state_name in (
         "run_start_coordinator",
         "command_executor",
+        "terminal_manager",
         "producer_registry",
         "run_manager",
         "tool_manager",
@@ -327,6 +331,7 @@ async def _initialize_server() -> None:
     task_service.run_manager = run_manager
     command_executor = CommandExecutor(run_manager, task_service=task_service)
     app.state.command_executor = command_executor
+    app.state.terminal_manager = TerminalManager()
     tool_manager.command_executor = command_executor
     agent_mailbox = AgentMailbox()
     logical_sandbox = LogicalSandbox.for_config(runtime_config, Path.cwd())
@@ -427,6 +432,7 @@ async def startup_event() -> None:
     app.state.run_start_coordinator = None
     app.state.producer_registry = None
     app.state.command_executor = None
+    app.state.terminal_manager = None
     app.state.workflow_manager = None
     app.state.subagent_executor = None
     app.state.run_manager = None

@@ -53,7 +53,7 @@ async function acquireSseReader(
   }
 }
 
-async function* parseSseResponse(
+export async function* parseSseResponse(
   response: Response,
   perfAttrs: Record<string, unknown> = {},
 ): AsyncGenerator<unknown, void> {

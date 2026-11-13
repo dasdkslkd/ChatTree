@@ -80,6 +80,7 @@ def test_run_server_owns_uvicorn_server_and_cooperative_shutdown_hook(monkeypatc
         "host": "127.0.0.1",
         "port": 18003,
         "workers": 1,
+        "timeout_graceful_shutdown": 5,
     }
     assert captured["hook_is_callable"] is True
     assert captured["should_exit"] is True
@@ -112,6 +113,7 @@ def test_run_server_uses_explicit_host_and_port(monkeypatch):
         "host": "localhost",
         "port": 18007,
         "workers": 1,
+        "timeout_graceful_shutdown": 5,
     }
     assert main.app.state.request_shutdown is None
 
