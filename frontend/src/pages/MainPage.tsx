@@ -3275,7 +3275,7 @@ export default function ChatPage() {
       >
         {/* Title bar with segmented view toggle */}
         <div
-          className="flex items-center justify-between gap-2 p-3 sticky top-0 z-[1] min-h-[56px]"
+          className="app-pane-header justify-between gap-2"
           style={{ background: 'var(--bg-surface)', borderBottom: '0.5px solid var(--border)' }}
         >
           <span className="min-w-0 truncate font-semibold" style={{ color: 'var(--fg-secondary)' }}>{currentConversation?.title || '请选择对话'}</span>
@@ -3505,7 +3505,7 @@ export default function ChatPage() {
               onKeyDown={(event) => adjustSidebarWidthFromKeyboard(event, 'right')}
             />
           )}
-          <div className="flex items-center p-3 sticky top-0 z-[1] min-h-[56px]"
+          <div className="app-pane-header"
                style={{ background: 'var(--bg-surface)' }}>
             {!outlineCollapsed && (
               <div

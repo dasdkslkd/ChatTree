@@ -7,7 +7,7 @@ import { MarkdownView } from './markdown/MarkdownView';
 import { SyntaxHighlighter, oneDark, oneLight } from './markdown/languages';
 import { Button } from './ui/button';
 import { OfficePreview } from './OfficePreview';
-import { toast } from '@/utils/toast';
+import { PdfPreview } from './PdfPreview';
 
 type ViewerProps = { path: string; name: string; visible: boolean };
 
@@ -66,16 +66,10 @@ function DocumentPreview({ path, name, visible, kind }: ViewerProps & { kind: 'h
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1" style={{ borderColor: 'var(--border)' }}>
-        {kind === 'html' && <>
-          <Button size="sm" variant={!showSource ? 'secondary' : 'ghost'} aria-pressed={!showSource} onClick={() => setShowSource(false)}>预览</Button>
-          <Button size="sm" variant={showSource ? 'secondary' : 'ghost'} aria-pressed={showSource} onClick={() => setShowSource(true)}>源码</Button>
-        </>}
-        <Button className="ml-auto" size="sm" variant="ghost"
-          onClick={() => void filesApi.open(path).catch((openError) => toast.error(getApiErrorMessage(openError, '打开文件失败')))}>
-          在系统应用中打开
-        </Button>
-      </div>
+      {kind === 'html' && <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2" style={{ borderColor: 'var(--border)' }}>
+        <Button size="xs" variant={!showSource ? 'secondary' : 'ghost'} aria-pressed={!showSource} onClick={() => setShowSource(false)}>预览</Button>
+        <Button size="xs" variant={showSource ? 'secondary' : 'ghost'} aria-pressed={showSource} onClick={() => setShowSource(true)}>源码</Button>
+      </div>}
       {error ? <Empty text={error} /> : !url || !data ? <Empty text="加载中..." />
         : kind === 'docx' || kind === 'pptx' ? (
           <OfficePreview blob={data.blob} kind={kind} name={name} visible={visible} />
@@ -97,7 +91,7 @@ function DocumentPreview({ path, name, visible, kind }: ViewerProps & { kind: 'h
           <iframe src={url} aria-label={`网页预览：${name}`} sandbox="allow-scripts" referrerPolicy="no-referrer"
             className="min-h-0 w-full flex-1 border-0 bg-white" />
         ) : (
-          <iframe src={url} aria-label={`文档预览：${name}`} className="min-h-0 w-full flex-1 border-0 bg-white" />
+          <PdfPreview blob={data.blob} url={url} name={name} visible={visible} />
         )}
     </div>
   );

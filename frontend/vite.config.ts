@@ -1,4 +1,5 @@
-import { defineConfig } from 'vite'
+import { defineConfig, normalizePath } from 'vite'
+import { viteStaticCopy } from 'vite-plugin-static-copy'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
@@ -8,7 +9,13 @@ const launcherProxyTarget = process.env.VITE_LAUNCHER_PROXY_TARGET || 'http://12
 const require = createRequire(import.meta.url)
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), viteStaticCopy({
+    targets: ['cmaps', 'standard_fonts', 'wasm', 'web/images'].map((directory) => ({
+      src: normalizePath(path.join(path.dirname(require.resolve('pdfjs-dist/package.json')), directory, '*')),
+      dest: `assets/pdfjs/${path.basename(directory)}`,
+      rename: { stripBase: true },
+    })),
+  })],
   build: {
     // Mermaid 的 ELK/mindmap 图类型由 markdown 渲染路径懒加载，属于非首屏功能块。
     // 保持明确分包，同时把告警阈值调到覆盖这些已知懒加载图模块，避免构建日志误报。

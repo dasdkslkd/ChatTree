@@ -2,6 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   ChevronRight,
   Copy,
+  ExternalLink,
   File,
   Folder,
   FolderOpen,
@@ -387,11 +388,11 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
 
   return (
     <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col">
-      {/* 标签栏：左侧滚动标签 + 右侧固定文件树折叠按钮 */}
-      <div className="flex shrink-0 items-center border-b" style={{ borderColor: 'var(--border)' }}>
+      {/* 标签栏：文件操作与标签同排，给正文留出阅读空间。 */}
+      <div className="flex h-8 shrink-0 items-center border-b" style={{ borderColor: 'var(--border)' }}>
         <div
           ref={tabBarRef}
-          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1.5 py-1"
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1.5"
           style={{ scrollbarWidth: 'thin', scrollbarColor: 'var(--fg-tertiary) transparent' }}
         >
           <div className="flex min-w-0 flex-1 items-center gap-0.5">
@@ -431,10 +432,16 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
             )}
           </div>
         </div>
+        {activePath && <TextTooltip content="在系统应用中打开">
+          <Button variant="ghost" size="icon-xs" className="mx-1" aria-label="在系统应用中打开"
+            onClick={() => void filesApi.open(activePath).catch((openError) => toast.error(getApiErrorMessage(openError, '打开文件失败')))}>
+            <ExternalLink className="h-3.5 w-3.5" />
+          </Button>
+        </TextTooltip>}
         <TextTooltip content="切换文件树">
           <Button
             variant={treeOpen ? 'secondary' : 'ghost'}
-            size="icon-sm"
+            size="icon-xs"
             className="mx-1 shrink-0"
             onClick={() => setTreeOpen((open) => !open)}
             aria-label="切换文件树"

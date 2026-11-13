@@ -60,12 +60,13 @@ function harness(filesApi, extraImports = {}) {
       fileName: filename,
     }).outputText;
     const module = { exports: {} };
-    new Function('require', 'module', 'exports', 'document', 'setTimeout', 'clearTimeout', 'URL', output)(
+    new Function('require', 'module', 'exports', 'document', 'setTimeout', 'clearTimeout', 'URL', 'ResizeObserver', output)(
       (name) => name === 'react' ? hooks : name in imports ? imports[name] : require(name),
       module, module.exports, document,
       (callback) => { timers.set(++timerId, callback); return timerId; },
       (id) => timers.delete(id),
       objectUrls,
+      extraImports.ResizeObserver,
     );
     return module.exports;
   }
@@ -84,6 +85,7 @@ function harness(filesApi, extraImports = {}) {
     './ui/text-tooltip': { TextTooltip: 'aside' },
     './FileContextMenu': { FileContextMenu: 'menu' },
     './OfficePreview': { OfficePreview: 'office-preview' },
+    './PdfPreview': { PdfPreview: 'pdf-preview' },
     ...extraImports,
   };
   const viewer = load('src/components/FileViewer.tsx', imports);
@@ -91,6 +93,7 @@ function harness(filesApi, extraImports = {}) {
   const { FileBrowser } = load('src/components/FileBrowser.tsx', { ...imports, './FileViewer': viewer });
   return {
     FileBrowser, ...viewer, ...office, ...refresh, timers, listeners, created, revoked,
+    load: (relative) => load(relative, imports),
     render(component, props) {
       cursor = 0;
       const element = component(props);
@@ -160,6 +163,84 @@ test('目录同步覆盖多根目录和增删改，保留展开、选择及未�
   h.dispose();
 });
 
+test('系统打开跟随当前文件标签，关闭全部标签后移除入口', async () => {
+  const opened = [];
+  const h = harness({ list: async () => ({ entries: [entry('a.pdf'), entry('b.txt')] }), open: async (path) => opened.push(path) });
+  const props = { roots: ['/repo'] };
+  const render = () => h.render(h.FileBrowser, props);
+  render(); await settled();
+  for (const name of ['a.pdf', 'b.txt']) {
+    const row = find(render(), (el) => !!el.props.node);
+    row.props.onSelect(row.props.node.children.find((node) => node.name === name));
+    find(render(), (el) => el.props['aria-label'] === '在系统应用中打开').props.onClick();
+  }
+  assert.deepEqual(opened, ['/repo/a.pdf', '/repo/b.txt']);
+  for (const name of ['b.txt', 'a.pdf']) find(render(), (el) => el.props['aria-label'] === `关闭 ${name}`).props.onClick({ stopPropagation() {} });
+  assert.equal(find(render(), (el) => el.props['aria-label'] === '在系统应用中打开'), null);
+  h.dispose();
+});
+
+test('文档阅读器复用阅读组件，切换文件取消加载，卸载回收观察器和工作线程', async () => {
+  const tasks = [], viewers = [], observers = [];
+  class EventBus {
+    listeners = new Map();
+    on(name, callback, { signal }) {
+      this.listeners.set(name, callback);
+      signal.addEventListener('abort', () => this.listeners.delete(name));
+    }
+    dispatch(name, value) { this.listeners.get(name)?.(value); }
+  }
+  class Viewer {
+    constructor(options) { this.options = options; this.pagesCount = 0; viewers.push(this); }
+    setDocument(pdf) {
+      this.document = pdf;
+      this.pagesCount = pdf?.numPages || 0;
+      if (pdf) this.options.eventBus.dispatch('pagesinit', {});
+    }
+    set currentPageNumber(value) { this.page = value; this.options.eventBus.dispatch('pagechanging', { pageNumber: value }); }
+    get currentPageNumber() { return this.page; }
+    update() {}
+  }
+  const h = harness({}, {
+    'pdfjs-dist/build/pdf.worker.min.mjs?url': { default: '/assets/pdf.worker.mjs' },
+    './PdfPreview.css': {}, 'pdfjs-dist/web/pdf_viewer.css': {},
+    'pdfjs-dist': { GlobalWorkerOptions: {}, getDocument: (options) => {
+      const task = { options, destroyed: 0, destroy() { this.destroyed++; } };
+      task.promise = new Promise((resolve, reject) => Object.assign(task, { resolve, reject }));
+      tasks.push(task); return task;
+    } },
+    'pdfjs-dist/web/pdf_viewer.mjs': {
+      EventBus, PDFViewer: Viewer,
+      PDFLinkService: class { setViewer() {} setDocument() {} },
+      PDFFindController: class {}, DownloadManager: class {},
+    },
+    ResizeObserver: class { constructor() { this.disconnected = false; observers.push(this); } observe() {} disconnect() { this.disconnected = true; } },
+  });
+  const { PdfPreview } = h.load('src/components/PdfPreview.tsx');
+  let props = { blob: new Blob(['first']), url: 'blob:first', name: 'paper.pdf', visible: true };
+  const render = () => h.render(PdfPreview, props);
+  render(); await settled();
+  props = { ...props, blob: new Blob(['second']), url: 'blob:second' };
+  render(); await settled();
+  assert.equal(tasks[0].destroyed, 1);
+  assert.equal(viewers[0].options.abortSignal.aborted, true);
+  assert.equal(observers[0].disconnected, true);
+  tasks[0].resolve({ numPages: 99 }); tasks[1].resolve({ numPages: 17 }); await settled();
+  assert.equal(find(render(), (el) => el.props['aria-label'] === '页码').props.max, 17);
+  assert.equal(viewers[1].currentScaleValue, 'page-width');
+  const input = find(render(), (el) => el.props['aria-label'] === '页码');
+  input.props.onBlur({ currentTarget: { value: '999' } });
+  assert.equal(viewers[1].currentPageNumber, 17);
+  render(); await settled();
+  assert.equal(tasks.length, 2, '普通重绘不重新加载文档');
+  props = { ...props, blob: new Blob(['broken']) };
+  render(); await settled(); tasks[2].reject(new Error('invalid PDF')); await settled();
+  assert.match(find(render(), (el) => el.props.role === 'status').props.children, /无法预览/);
+  h.dispose();
+  assert.ok(tasks.every((task) => task.destroyed === 1));
+  assert.ok(observers.every((observer) => observer.disconnected));
+});
+
 test('面板和页面隐藏时暂停，显示时立即同步，切换根目录丢弃迟到结果', async () => {
   const pending = [];
   const h = harness({ list: (path, signal) => new Promise((resolve) => pending.push({ path, signal, resolve })) });
@@ -215,7 +296,7 @@ test('预览在同一路径、同样大小的内容变化后更新，删除后�
 
 test('文件按格式预览，未变化不重载，替换与卸载释放资源', async () => {
   for (const [name, type, tag] of [
-    ['照片.PNG', 'image/png', 'img'], ['网页.html', 'text/html', 'iframe'], ['文档.pdf', 'application/pdf', 'iframe'],
+    ['照片.PNG', 'image/png', 'img'], ['网页.html', 'text/html', 'iframe'], ['文档.pdf', 'application/pdf', 'pdf-preview'],
     ['音频.MP3', 'audio/mpeg', 'audio'], ['视频.webm', 'video/webm', 'video'],
     ['文字文档.DOCX', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'office-preview'],
     ['演示文稿.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'office-preview'],

@@ -26,6 +26,8 @@
   "devDependencies": {
     "@aiden0z/pptx-renderer": "1.4.0",
     "docx-preview": "0.4.1",
+    "pdfjs-dist": "6.5.438",
+    "vite-plugin-static-copy": "4.1.1",
     "@eslint/js": "^9.39.1",
     "@types/mdast": "^4.0.0",
     "@types/node": "^24.10.1",
