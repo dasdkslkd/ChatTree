@@ -464,7 +464,7 @@ async def open_sidebar_conversation(
                 "message_id": str(uuid.uuid4()), "role": "system",
                 "content": manager.stored_text(reference), "audience": "model", "created_at": time(),
                 "subtype": "sidebar_context",
-                "data": {"source_conversation_id": conversation_id, "source_node_id": parent["current_node_id"]},
+                "data": {"source_conversation_id": conversation_id, "source_node_id": json.loads(history)["thread"]["nodeId"]},
             })],
         )
         await manager.finish_run(fork.run_id, RunStatus.COMPLETED)

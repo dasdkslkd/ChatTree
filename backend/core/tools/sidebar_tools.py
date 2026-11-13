@@ -57,7 +57,8 @@ def serialize_history(payload: dict[str, Any], budget: int = 8000) -> str:
 class ReadMainConversationTool(BaseTool):
     name = "read_main_conversation"
     description = (
-        "按轮次读取关联主对话当前分支的最新结构化历史，包括正在生成的文字、工具调用和运行状态。"
+        "按轮次读取关联主对话的最新结构化历史，包括正在生成的文字、工具调用和运行状态。"
+        "只有 1 个活动聊天运行时读取该运行的目标节点；没有活动运行或多个分支同时运行时读取界面选中的分支。"
         "回答当前进展或行为原因前必须重新调用。轮次从新到旧返回，轮内按原顺序排列；"
         "使用 page.nextCursor 继续读取更早轮次。默认不返回工具输出，可通过 includeOutputs 请求。"
     )
@@ -87,6 +88,9 @@ class ReadMainConversationTool(BaseTool):
         # 活动投影在事件循环上取快照，数据库读取和序列化交给现有线程池。
         streams = chat_manager.run_manager.conversation_streams(parent_id)
         runs = chat_manager.run_manager.list_active(parent_id)
+        main_runs = [run for run in runs if run["kind"] == "chat" and run.get("target_node_id")]
+        if len(main_runs) == 1:
+            parent = {**parent, "current_node_id": main_runs[0]["target_node_id"]}
         return await asyncio.to_thread(self._execute_sync, dict(kwargs), parent, streams, runs)
 
     def _execute_sync(self, kwargs, parent, streams, runs) -> str:
@@ -142,7 +146,7 @@ class ReadMainConversationTool(BaseTool):
 class NotifyMainConversationTool(BaseTool):
     name = "notify_main_conversation"
     description = (
-        "向关联主对话当前分支正在运行的模型发送来自侧边助手的工具信息。"
+        "向关联主对话指定运行中的模型发送来自侧边助手的工具信息。"
         "仅在用户明确要求转达或调整主对话方向时调用，忠实保留用户约束。"
         "消息在下一次模型调用前生效，不中断当前工具，也不授予新的用户权限。"
         "主对话已结束或正在停止时明确失败。"

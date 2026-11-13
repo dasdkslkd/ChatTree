@@ -2,6 +2,7 @@
 import asyncio
 import json
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +13,7 @@ from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
 from backend.core.runs import RunStatus
 from backend.tests.test_storage_performance import _message
+from backend.tests.test_transcript_routes import _runtime, CHAT_METADATA
 from backend.tests.test_mock_provider_http_v3 import (
     http_v3_runtime, _create_conversation, _start_run, _wait_finished, _wait_value, _records,
 )
@@ -47,7 +49,8 @@ def test_sidebar_forks_reference_context_and_discards_explicitly_or_on_restart(h
 
 
 @pytest.mark.parametrize("during_tool", [False, True])
-def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3_runtime, monkeypatch, during_tool):
+@pytest.mark.parametrize("focus_main", [False, True])
+def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3_runtime, monkeypatch, during_tool, focus_main):
     runtime = http_v3_runtime
     parent = _create_conversation(runtime)
     earlier = _start_run(runtime, parent, "echo:较早的对话", "earlier-main")
@@ -78,16 +81,22 @@ def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3
             ToolCall("read_main_conversation"), Finish("tool_calls")],
         1: [VerifyToolResult('"schemaVersion":1'), Content("已读取实时进展。"), Finish("stop")],
     })
-    main = _start_run(runtime, parent, "test_sidebar_main", "main", parent_node_id=earlier["target_node_id"])
+    main = _start_run(runtime, parent, "test_sidebar_main", "main", parent_node_id=earlier["target_node_id"], focus_new_node=focus_main)
     if during_tool:
         _wait_value(lambda: any(record["record_type"] == "tool_execution_started" for record in _records(runtime, main["run_id"])))
     else:
         _wait_value(lambda: "主对话正在核对原始记录。" in "".join(event.get("text", "") for event in runtime.run_manager.read_events(main["run_id"])))
     sidebar = runtime.client.post(f"/api/v1/conversations/{parent['id']}/sidebar").json()
+    reference = next(record for run in runtime.run_manager.list_runs(sidebar["id"])
+                     for record in _records(runtime, run["run_id"]) if record.get("subtype") == "sidebar_context")
+    assert reference["data"]["source_node_id"] == main["target_node_id"]
     query = _start_run(runtime, sidebar, "test_sidebar_query", "query")
     assert _wait_finished(runtime, query["run_id"])["status"] == "completed"
     query_records = _records(runtime, query["run_id"])
     read_result = json.loads(next(record["output"] for record in query_records if record["record_type"] == "tool_result_committed"))
+    assert read_result["thread"]["nodeId"] == main["target_node_id"]
+    assert "主对话正在核对原始记录。" in json.dumps(read_result, ensure_ascii=False)
+    assert runtime.chat_manager.chat_repository.get_conversation(parent["id"])["current_node_id"] == (main["target_node_id"] if focus_main else earlier["target_node_id"])
     assert read_result["thread"]["activeRuns"][0]["id"] == main["run_id"]
     assert read_result["turns"][0]["status"] == "inProgress"
     assert "history" not in read_result
@@ -97,7 +106,7 @@ def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3
     older = json.loads(asyncio.run(tool.execute(cursor=read_result["page"]["nextCursor"], _runtime_context=runtime_context)))
     assert older["turns"][0]["id"] == earlier["target_node_id"]
     assert "较早的对话" in json.dumps(older, ensure_ascii=False)
-    with pytest.raises(ValueError, match="活动运行已变化"):
+    with pytest.raises(ValueError, match="没有正在接收引导的运行"):
         asyncio.run(runtime.chat_manager.send_run_input(
             conversation_id=parent["id"], source_conversation_id=sidebar["id"],
             source_run_id=query["run_id"], content="不能投递到其他轮次", expected_run_id=earlier["run_id"],
@@ -121,14 +130,16 @@ def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3
     assert len(delegation) == 1
     assert delegation[0]["role"] == "tool"
     assert delegation[0]["data"] == {"source_conversation_id": sidebar["id"], "source_run_id": guide["run_id"]}
-    rebuilt = runtime.chat_manager._prepare_messages_for_api_with_conversation(runtime.chat_manager.get_conversation(parent["id"]))
+    restored = runtime.chat_manager.get_conversation(parent["id"])
+    restored.switch_to_node(main["target_node_id"])
+    rebuilt = runtime.chat_manager._prepare_messages_for_api_with_conversation(restored)
     assert any(message["role"] == "tool" and message.get("source_run_id") == guide["run_id"] for message in rebuilt)
     assert "test_sidebar_query" not in json.dumps(main_records, ensure_ascii=False)
     transcript = runtime.client.get(f"/api/v1/conversations/{parent['id']}/transcript", params={"node_id": main["target_node_id"]}).json()
     assert not any(item["type"] == "user_message" and "只核对原始记录" in item["content"] for item in transcript["items"])
     assert "侧边对话转达" in json.dumps(transcript, ensure_ascii=False)
     assert any(item["type"] == "assistant_answer" and "已按新的方向" in item["content"] for item in transcript["items"])
-    if during_tool:
+    if during_tool and focus_main:
         included = json.loads(asyncio.run(tool.execute(includeOutputs=True, _runtime_context=runtime_context)))
         assert any(item["type"] == "toolCall" and "原始记录核对完成" in item["output"]["text"] for item in included["turns"][0]["items"])
     assert runtime.mock_state.errors == 0
@@ -242,3 +253,40 @@ def test_history_projects_requested_turns_off_loop_and_bounds_initial_reference(
     older = json.loads(runtime.client.portal.call(read_older))
     assert [turn["id"] for turn in older["turns"]] == node_ids[-2:-5:-1]
     assert set(projected) == set(node_ids[-4:])
+
+
+def test_sidebar_follows_live_node_without_moving_focus_and_keeps_parallel_branches_separate(tmp_path):
+    _, repository, parent, root, manager = _runtime(tmp_path)
+    sidebar = repository.create_conversation(sidebar_parent_id=parent)
+    context = {"chat_manager": SimpleNamespace(chat_repository=repository, run_manager=manager),
+               "conversation_id": sidebar}
+
+    async def check():
+        nodes, runs = [], []
+        for index in range(2):
+            node = repository.create_node(parent, parent_id=root)
+            nodes.append(node)
+            run = await manager.create_run(
+                conversation_id=parent, kind="chat", target_node_id=node,
+                metadata=CHAT_METADATA,
+                initial_records=[_message(manager, f"user-{index}", "user", f"分支问题 {index}")],
+            )
+            runs.append(run)
+            await manager.append_event(run.run_id, {"event_type": "process_content_delta", "text": f"实时内容 {index}"})
+
+        tool = ReadMainConversationTool()
+        # 多个分支同时生成时读取当前选择，不混入另一个分支。
+        selected = await tool.execute(_runtime_context=context)
+        assert "实时内容 1" in selected and "实时内容 0" not in selected
+        await manager.finish_run(runs[1].run_id, RunStatus.CANCELLED)
+        # 只剩一个生成任务时跟随真实目标节点，不修改界面选择。
+        live = await tool.execute(_runtime_context=context)
+        assert "实时内容 0" in live and "实时内容 1" not in live
+        assert repository.get_conversation(parent)["current_node_id"] == nodes[1]
+        assert json.loads(live)["thread"]["nodeId"] == nodes[0]
+        assert json.loads(live)["thread"]["activeRuns"] == [{"id": runs[0].run_id, "status": "running"}]
+        await manager.finish_run(runs[0].run_id, RunStatus.CANCELLED)
+        idle = await tool.execute(_runtime_context=context)
+        assert "分支问题 1" in idle and "分支问题 0" not in idle
+
+    asyncio.run(check())

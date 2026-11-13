@@ -2508,7 +2508,7 @@ class ChatManager:
                 payload.update(name="notify_main_conversation", subtype="delegation", data={
                     "source_conversation_id": source_conversation_id, "source_run_id": source_run_id,
                 })
-            controller = self._active_controllers.get(run["target_node_id"] if is_user else conversation.current_node_id)
+            controller = self._active_controllers.get(run["target_node_id"])
             if controller is None or await controller.is_stopped():
                 raise ValueError("主对话当前分支没有正在接收引导的运行")
             run_id = controller.run_id
