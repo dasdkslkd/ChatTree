@@ -3,6 +3,7 @@ import json
 from time import time
 from types import SimpleNamespace, MethodType
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -19,6 +20,7 @@ from backend.core.capabilities.types import (
 from backend.core.config.config import cfg
 from backend.core.config.types import StreamStatus
 from backend.core.persistence import SQLiteRunRepository
+from backend.core.prompts import types as prompt_types
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.runs import RunManager
@@ -331,6 +333,44 @@ def test_subagent_max_turns_limits_model_rounds():
         assert "max_turns" in state["metadata"]["error"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("runtime", [None, "workflow"])
+def test_subagent_refreshes_request_time_after_tools(monkeypatch, runtime):
+    now = datetime(2026, 11, 13, 23, 59, 59, tzinfo=timezone(timedelta(hours=8)))
+    monkeypatch.setattr(prompt_types, "datetime", SimpleNamespace(now=lambda: SimpleNamespace(astimezone=lambda: now)))
+    agent = AgentDefinition(name="worker", tools=["read"], metadata={"runtime": runtime})
+    provider = FakeProvider([
+        [{
+            "status": StreamStatus.COMPLETE,
+            "event_type": "tool_calls_committed",
+            "tool_calls": [{"id": "read-1", "function": {"name": "read"}}],
+        }],
+        [{"status": "content", "event_type": "content_delta", "text": "完成"}, {"status": StreamStatus.COMPLETE}],
+    ])
+    executor, run_manager = make_executor(agent, provider)
+
+    async def execute_tool(*_args, **_kwargs):
+        nonlocal now
+        now += timedelta(seconds=1)
+        return "ok"
+
+    monkeypatch.setattr(executor.chat_manager.tool_manager, "execute_tool", execute_tool)
+
+    async def run():
+        record = await executor.start(conversation_id="conv", agent_name="worker", input_data="读取文件")
+        state, _ = await wait_terminal(run_manager, "conv", record["run_id"])
+        assert state["status"] == "completed", state["metadata"]
+
+    asyncio.run(run())
+    assert provider.call_count == 2
+    for call, expected in zip(provider.calls, ("2026-11-13 23:59:59", "2026-11-14 00:00:00")):
+        lines = [
+            line for message in call["messages"]
+            for line in str(message.get("content") or "").splitlines()
+            if line.startswith("本次请求发送时间：")
+        ]
+        assert lines == [f"本次请求发送时间：{expected} UTC+8"]
 
 
 def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Iterable, Optional
 
 
@@ -35,10 +36,15 @@ class RuntimePromptContext:
     def as_section(self, *, priority: int = 15) -> PromptSection:
         metadata = {"runtime_context": self.name}
         metadata.update(self.metadata)
+        now = datetime.now().astimezone()
+        offset = now.strftime("%z")
+        zone = f"UTC{offset[0]}{int(offset[1:3])}"
+        if offset[3:] != "00":
+            zone += f":{offset[3:]}"
         return PromptSection(
             name=f"runtime_context:{self.name}",
             role=self.role,
-            content=self.content,
+            content=f"{self.content}\n本次请求发送时间：{now:%Y-%m-%d %H:%M:%S} {zone}",
             priority=priority,
             metadata=metadata,
         )

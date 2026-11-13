@@ -622,6 +622,9 @@ class SubagentExecutor:
         model_turn = 0
         context_usage = None
         context_estimate = 0
+        runtime_context = self._runtime_prompt_context(
+            agent, agent.name == "workflow-worker" or agent.metadata.get("runtime") == "workflow",
+        )
         while True:
             if model_turn >= max_turns:
                 raise RuntimeError(f"max_turns exceeded: {max_turns}")
@@ -643,6 +646,11 @@ class SubagentExecutor:
             round_tool_calls: list[dict[str, Any]] = []
             round_output_items: list[dict[str, Any]] = []
             round_usage_info: dict[str, Any] | None = None
+
+            for index, message in enumerate(messages):
+                if (message.get("metadata") or {}).get("runtime_context") == runtime_context.name:
+                    messages[index] = Message(runtime_context.as_section().as_message())
+                    break
 
             async for chunk in provider.generate_response_stream(
                 model=target_model,
