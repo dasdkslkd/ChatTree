@@ -26,9 +26,16 @@ _HIDDEN_PREFIXES = (".", "__pycache__", "node_modules")
 _HIDDEN_NAMES = {".venv", "venv", ".git", "dist", "build", "__pycache__"}
 _PREVIEW_MEDIA_TYPES = {
     ".html": "text/html", ".htm": "text/html", ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
     ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
     ".svg": "image/svg+xml", ".ico": "image/x-icon", ".avif": "image/avif",
+    ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
+    ".oga": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac",
+    ".m4a": "audio/mp4", ".aac": "audio/aac",
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
+    ".ogv": "video/ogg", ".mov": "video/quicktime",
 }
 
 
@@ -160,7 +167,7 @@ async def read_file(
 
 @router.get("/files/preview")
 def preview_file(request: Request, path: str = Query(...), config_manager=Depends(get_config_manager)) -> Response:
-    """完整读取可预览文件；未修改时不重复传输图片、网页或文档。"""
+    """完整读取可预览文件；未修改时不重复传输。"""
     file_path = _resolve_project_path(path, config_manager)
     if not file_path.is_file():
         raise ApiError(404, "file_not_found", "File does not exist", False, {"path": str(file_path)})

@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 const entry = (name, type = 'file', size = 1) => ({ name, type, size });
 
-function harness(filesApi) {
+function harness(filesApi, extraImports = {}) {
   const slots = [], pending = [], timers = new Map(), listeners = new Set();
   const created = [], revoked = [];
   const objectUrls = {
@@ -83,11 +83,14 @@ function harness(filesApi) {
     './ui/input': { Input: 'input' },
     './ui/text-tooltip': { TextTooltip: 'aside' },
     './FileContextMenu': { FileContextMenu: 'menu' },
+    './OfficePreview': { OfficePreview: 'office-preview' },
+    ...extraImports,
   };
   const viewer = load('src/components/FileViewer.tsx', imports);
+  const office = load('src/components/OfficePreview.tsx', imports);
   const { FileBrowser } = load('src/components/FileBrowser.tsx', { ...imports, './FileViewer': viewer });
   return {
-    FileBrowser, ...viewer, ...refresh, timers, listeners, created, revoked,
+    FileBrowser, ...viewer, ...office, ...refresh, timers, listeners, created, revoked,
     render(component, props) {
       cursor = 0;
       const element = component(props);
@@ -210,8 +213,13 @@ test('预览在同一路径、同样大小的内容变化后更新，删除后�
   h.dispose();
 });
 
-test('图片、网页和文档按格式预览，未变化不重载，替换与卸载释放资源', async () => {
-  for (const [name, type, tag] of [['照片.PNG', 'image/png', 'img'], ['网页.html', 'text/html', 'iframe'], ['文档.pdf', 'application/pdf', 'iframe']]) {
+test('文件按格式预览，未变化不重载，替换与卸载释放资源', async () => {
+  for (const [name, type, tag] of [
+    ['照片.PNG', 'image/png', 'img'], ['网页.html', 'text/html', 'iframe'], ['文档.pdf', 'application/pdf', 'iframe'],
+    ['音频.MP3', 'audio/mpeg', 'audio'], ['视频.webm', 'video/webm', 'video'],
+    ['文字文档.DOCX', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'office-preview'],
+    ['演示文稿.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'office-preview'],
+  ]) {
     let version = 'v1';
     const source = '<h1>网页内容</h1>' + ' '.repeat(300000);
     const requests = [];
@@ -232,14 +240,89 @@ test('图片、网页和文档按格式预览，未变化不重载，替换与�
       find(render(), (el) => el.props.children === '预览').props.onClick();
     }
     await h.tick(); render();
-    assert.equal(find(render(), (el) => el.type === tag).props.src, first.props.src);
+    const resource = (element) => element.props.blob ?? element.props.src;
+    assert.equal(resource(find(render(), (el) => el.type === tag)), resource(first));
     assert.equal(requests[1].etag, 'v1');
     assert.equal(h.created.length, 1);
     version = 'v2';
     await h.tick(); render();
-    assert.notEqual(find(render(), (el) => el.type === tag).props.src, first.props.src);
-    assert.deepEqual(h.revoked, [first.props.src]);
+    assert.notEqual(resource(find(render(), (el) => el.type === tag)), resource(first));
+    assert.deepEqual(h.revoked, [h.created[0].url]);
     h.dispose();
     assert.equal(h.revoked.length, 2);
+  }
+});
+
+test('办公文档隔离渲染，替换和卸载取消旧任务，损坏后可随文件更新恢复', async () => {
+  const opened = [], containers = [];
+  const h = harness({}, {
+    '@aiden0z/pptx-renderer': {
+      RECOMMENDED_ZIP_LIMITS: { maxEntries: 10000 },
+      PptxViewer: class {
+        constructor(container, options) { this.container = container; this.options = options; this.destroyed = 0; }
+        open(bytes, { signal }) {
+          return new Promise((resolve, reject) => opened.push({ viewer: this, bytes, signal, resolve, reject }));
+        }
+        destroy() { this.destroyed++; }
+      },
+    },
+  });
+  const doc = {
+    documentElement: {},
+    body: { replaceChildren() {} },
+    createElement() {
+      const element = { removed: false, remove() { this.removed = true; } };
+      containers.push(element);
+      return element;
+    },
+    querySelectorAll: () => [],
+  };
+  let props = { blob: new Blob(['first']), kind: 'pptx', name: 'slides.pptx', visible: true };
+  const render = () => h.render(h.OfficePreview, props);
+  const frame = find(render(), (el) => el.type === 'iframe');
+  assert.equal(frame.props.sandbox, 'allow-same-origin allow-scripts');
+  assert.ok(frame.props.srcDoc.includes("default-src 'none'"));
+  assert.ok(frame.props.srcDoc.includes("script-src 'none'"));
+  frame.props.onLoad({ currentTarget: { contentDocument: doc } });
+  render(); await settled();
+  assert.equal(opened[0].viewer.options.externalMedia, 'block');
+  props = { ...props, blob: new Blob(['second']) };
+  render(); await settled();
+  assert.equal(opened[0].signal.aborted, true);
+  assert.equal(opened[0].viewer.destroyed, 1);
+  assert.equal(containers[0].removed, true);
+  opened[1].reject(new Error('invalid archive')); await settled();
+  assert.ok(find(render(), (el) => el.props.role === 'status').props.children.includes('无法预览'));
+  opened[0].resolve(); await settled();
+  assert.ok(find(render(), (el) => el.props.role === 'status').props.children.includes('无法预览'));
+  props = { ...props, blob: new Blob(['third']) };
+  render(); await settled();
+  opened[2].resolve(); await settled();
+  assert.equal(find(render(), (el) => el.props.role === 'status'), null);
+  h.dispose();
+  assert.equal(opened[2].signal.aborted, true);
+  assert.equal(opened[2].viewer.destroyed, 1);
+  assert.equal(containers[2].removed, true);
+});
+
+test('音视频提供播放控件、不自动播放，隐藏暂停，解码失败明确显示', async () => {
+  for (const name of ['audio.wav', 'video.mp4']) {
+    const h = harness({ preview: async () => ({ blob: new Blob(['media']), etag: 'v1' }) });
+    const viewer = h.FileViewer.type({ name, path: `/repo/${name}`, visible: true });
+    const render = (visible = true) => h.render(viewer.type, { ...viewer.props, visible });
+    render(); await settled(); render();
+    const media = find(render(), (el) => el.type === 'audio' || el.type === 'video');
+    assert.equal(media.props.controls, true);
+    assert.equal(media.props.autoPlay, undefined);
+    let pauses = 0;
+    media.props.ref({ pause() { pauses++; } });
+    h.visibility(true);
+    assert.equal(pauses, 1);
+    h.visibility(false);
+    render(false);
+    assert.equal(pauses, 2);
+    media.props.onError();
+    assert.ok(find(render(false), (el) => el.props.text?.includes('无法播放')));
+    h.dispose();
   }
 });

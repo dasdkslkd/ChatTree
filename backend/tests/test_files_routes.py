@@ -216,10 +216,12 @@ def test_preview_enforces_workspace_boundary_and_reports_invalid_files(tmp_path)
     root.mkdir()
     outside = tmp_path / "outside.html"
     outside.write_text("<h1>outside</h1>", encoding="utf-8")
-    unsupported = root / "data.bin"
-    unsupported.write_bytes(b"\x00")
     client = _project_client([str(root)])
-    for path, status in [(outside, 403), (root / ".." / "outside.html", 403), (root / "missing.pdf", 404), (root, 404), (unsupported, 415)]:
+    for suffix in [".bin", ".doc", ".ppt"]:
+        unsupported = root / f"unsupported{suffix}"
+        unsupported.write_bytes(b"\x00")
+        assert client.get("/api/v1/files/preview", params={"path": str(unsupported)}).status_code == 415
+    for path, status in [(outside, 403), (root / ".." / "outside.html", 403), (root / "missing.pdf", 404), (root, 404)]:
         assert client.get("/api/v1/files/preview", params={"path": str(path)}).status_code == status
 
 

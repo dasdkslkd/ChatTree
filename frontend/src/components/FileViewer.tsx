@@ -6,6 +6,7 @@ import { useThemeStore } from '../store/themeStore';
 import { MarkdownView } from './markdown/MarkdownView';
 import { SyntaxHighlighter, oneDark, oneLight } from './markdown/languages';
 import { Button } from './ui/button';
+import { OfficePreview } from './OfficePreview';
 import { toast } from '@/utils/toast';
 
 type ViewerProps = { path: string; name: string; visible: boolean };
@@ -14,17 +15,21 @@ export const FileViewer = memo(function FileViewer(props: ViewerProps) {
   const extension = props.name.split('.').pop()?.toLowerCase() ?? '';
   const kind = ['html', 'htm'].includes(extension) ? 'html'
     : extension === 'pdf' ? 'pdf'
+    : extension === 'docx' || extension === 'pptx' ? extension
+    : ['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac'].includes(extension) ? 'audio'
+    : ['mp4', 'm4v', 'webm', 'ogv', 'mov'].includes(extension) ? 'video'
     : ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif'].includes(extension) ? 'image' : null;
   return kind ? <DocumentPreview {...props} kind={kind} /> : <TextPreview {...props} />;
 });
 
-function DocumentPreview({ path, name, visible, kind }: ViewerProps & { kind: 'html' | 'pdf' | 'image' }) {
+function DocumentPreview({ path, name, visible, kind }: ViewerProps & { kind: 'html' | 'pdf' | 'image' | 'audio' | 'video' | 'docx' | 'pptx' }) {
   const [data, setData] = useState<{ blob: Blob; source: string } | null>(null);
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [failedImage, setFailedImage] = useState<string | null>(null);
+  const [failedPreview, setFailedPreview] = useState<string | null>(null);
   const [showSource, setShowSource] = useState(false);
   const version = useRef<string | undefined>(undefined);
+  const mediaRef = useRef<HTMLMediaElement | null>(null);
   const load = useCallback(async (signal: AbortSignal) => {
     try {
       const response = await filesApi.preview(path, version.current, signal);
@@ -48,6 +53,17 @@ function DocumentPreview({ path, name, visible, kind }: ViewerProps & { kind: 'h
     return () => URL.revokeObjectURL(objectUrl);
   }, [data]);
 
+  useEffect(() => {
+    const pauseWhenHidden = () => {
+      if (!visible || document.hidden) mediaRef.current?.pause();
+    };
+    pauseWhenHidden();
+    document.addEventListener('visibilitychange', pauseWhenHidden);
+    return () => document.removeEventListener('visibilitychange', pauseWhenHidden);
+  }, [visible]);
+
+  const Media = kind === 'audio' ? 'audio' : 'video';
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center gap-1 border-b px-2 py-1" style={{ borderColor: 'var(--border)' }}>
@@ -61,12 +77,21 @@ function DocumentPreview({ path, name, visible, kind }: ViewerProps & { kind: 'h
         </Button>
       </div>
       {error ? <Empty text={error} /> : !url || !data ? <Empty text="加载中..." />
-        : kind === 'html' && showSource ? (
+        : kind === 'docx' || kind === 'pptx' ? (
+          <OfficePreview blob={data.blob} kind={kind} name={name} visible={visible} />
+        ) : kind === 'html' && showSource ? (
           <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words p-3 text-sm">{data.source}</pre>
         ) : kind === 'image' ? (
-          failedImage === url ? <Empty text="图片加载失败，请检查文件格式或在系统应用中打开。" /> :
+          failedPreview === url ? <Empty text="图片加载失败，请检查文件格式或在系统应用中打开。" /> :
           <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
-            <img src={url} alt={name} className="max-h-full max-w-full object-contain" onError={() => setFailedImage(url)} />
+            <img src={url} alt={name} className="max-h-full max-w-full object-contain" onError={() => setFailedPreview(url)} />
+          </div>
+        ) : kind === 'audio' || kind === 'video' ? (
+          failedPreview === url ? <Empty text="无法播放此文件，当前播放器不支持其编码或文件已损坏。" /> :
+          <div className="flex min-h-0 flex-1 items-center justify-center p-3">
+            <Media ref={(element) => { mediaRef.current = element; }} src={url} controls preload="metadata"
+              aria-label={`${kind === 'audio' ? '音频' : '视频'}预览：${name}`}
+              className="max-h-full w-full object-contain" onError={() => setFailedPreview(url)} />
           </div>
         ) : kind === 'html' ? (
           <iframe src={url} aria-label={`网页预览：${name}`} sandbox="allow-scripts" referrerPolicy="no-referrer"
