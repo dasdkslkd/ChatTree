@@ -79,6 +79,8 @@ def test_openai_frontier_models_resolve_from_metadata_file():
     ("openai/GPT-6.1-Sol", False),
     ("gpt-6-sol", True),
     ("gpt-6-luna", True),
+    ("openai/GPT-6.1-Terra", True),
+    ("gpt-6.1-terra-2026-11-01", True),
 ])
 def test_gpt_6_models_resolve_current_capabilities(model, supports_none):
     meta = resolve_metadata(resolve_route("gateway", model))
@@ -89,6 +91,7 @@ def test_gpt_6_models_resolve_current_capabilities(model, supports_none):
     assert meta["protocol"] == "openai_responses"
     assert meta["endpoint"] == "/responses"
     assert meta["context_length"] == 1_050_000
+    assert meta["max_output_tokens"] == 128_000
     assert meta["supports_vision"] is True
     assert meta["reasoning_effort"] == {"levels": levels, "default": "medium"}
     assert meta["reasoning_profile"]["carrier"] == "responses_items"
@@ -116,6 +119,8 @@ def test_siliconflow_namespaced_models_resolve_from_short_model_name():
 @pytest.mark.parametrize(("model", "toggleable", "default_effort", "default_thinking"), [
     ("claude-opus-4-8", True, None, False),
     ("claude-fable-5-1", False, "high", True),
+    ("claude-fable-5-2", False, "high", True),
+    ("anthropic/claude-mythos-5-2", False, "high", True),
     ("anthropic/claude-mythos-5-1", False, "high", True),
     ("claude-opus-5-5", False, "medium", True),
     ("claude-sonnet-5-5", False, "high", True),
@@ -157,7 +162,7 @@ def test_qwen_deepseek_glm_and_gemini_models_resolve_from_metadata_file():
 
     deepseek = resolve_metadata(resolve_route("test", "deepseek-v4-pro"))
     assert deepseek["context_length"] == 1_000_000
-    assert deepseek["reasoning_effort"]["levels"] == ["high", "max"]
+    assert deepseek["reasoning_effort"]["levels"] == ["low", "high", "max"]
     assert deepseek["reasoning_effort"]["default"] == "high"
     assert deepseek["thinking"] == {"toggleable": True, "default_enabled": True}
 
@@ -175,6 +180,8 @@ def test_qwen_deepseek_glm_and_gemini_models_resolve_from_metadata_file():
 
 @pytest.mark.parametrize(("model", "levels", "default"), [
     ("gemini-4-argon", ["low", "medium", "high"], "medium"),
+    ("models/gemini-4-carbon", ["low", "medium", "high"], "medium"),
+    ("gemini-4-hydrogen", ["low", "medium", "high", "xhigh"], "high"),
     ("models/gemini-3.8-flash", ["low", "medium", "high"], "medium"),
     ("gemini-3.6-flash", ["minimal", "low", "medium", "high"], "medium"),
     ("gemini-3.5-flash-lite", ["minimal", "low", "medium", "high"], "minimal"),
@@ -193,6 +200,8 @@ def test_gemini_models_resolve_current_capabilities(model, levels, default):
     assert meta["thinking"] == {"toggleable": False, "default_enabled": True}
     assert meta["reasoning_profile"]["carrier"] == "gemini_signature"
     assert meta["reasoning_profile"]["controls"] == {"effort_field": "thinkingLevel"}
+    if "gemini-4-" in model:
+        assert meta["max_output_tokens"] == 65_536
 
 
 def test_aggregate_reasoning_aliases_preserve_chat_reasoning():
@@ -203,23 +212,51 @@ def test_aggregate_reasoning_aliases_preserve_chat_reasoning():
         assert meta["reasoning_profile"]["history_policy"] == "all_assistant_messages"
         assert meta["reasoning_profile"]["strict"] is True
 
-    k3 = resolve_metadata(resolve_route("gateway", "kimi-k3"))
-    assert k3["reasoning_effort"] == {
-        "levels": ["low", "high", "max"],
-        "default": "high",
-    }
-    assert k3["thinking"] is None
 
-
-@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-ai/DeepSeek-V4.1-Flash"])
-def test_deepseek_flash_resolves_current_capabilities(model):
+@pytest.mark.parametrize(("model", "vision"), [
+    ("deepseek-flash", True),
+    ("deepseek-ai/DeepSeek-V4.1-Flash", True),
+    ("deepseek-v4-flash", True),
+    ("deepseek-v4-flash-vision-exp", True),
+    ("deepseek-v4-pro", False),
+])
+def test_deepseek_models_resolve_current_capabilities(model, vision):
     meta = resolve_metadata(resolve_route("ustc", model))
     assert meta["protocol"] == "openai_chat_completions"
     assert meta["context_length"] == 1_000_000
-    assert meta["supports_vision"] is True
+    assert meta["supports_vision"] is vision
+    assert meta["max_output_tokens"] == 393_216
     assert meta["reasoning_effort"] == {"levels": ["low", "high", "max"], "default": "high"}
     assert meta["thinking"] == {"toggleable": True, "default_enabled": True}
     assert meta["reasoning_profile"]["history_policy"] == "all_assistant_messages"
+
+
+@pytest.mark.parametrize(("model", "context", "output", "vision", "levels", "default", "toggleable", "history"), [
+    ("kimi-k3", 1_048_576, 1_048_576, True, ["low", "high", "max"], "max", False, "all_assistant_messages"),
+    ("moonshotai/Kimi-K3.1-Pro-Highspeed", 1_048_576, 1_048_576, True, ["low", "high", "max"], "max", False, "all_assistant_messages"),
+    ("kimi-k2.7-code", 262_144, None, True, None, None, False, "all_assistant_messages"),
+    ("zai/GLM-5.3[1m]", 1_000_000, 131_072, False, ["low", "high", "max"], "max", False, "all_assistant_messages"),
+    ("qwen4-max-preview", 1_000_000, 393_216, True, None, None, True, "drop"),
+    ("qwen3.8-max", 1_000_000, None, True, None, None, True, "drop"),
+    ("qwen3.8-flash", 1_000_000, None, True, None, None, True, "drop"),
+    ("mimo-v2.6-pro-ultraspeed", 1_000_000, 131_072, True, None, None, True, "all_assistant_messages"),
+    ("XiaomiMiMo/MiMo-V2.6-Flash", 1_000_000, 131_072, True, None, None, True, "all_assistant_messages"),
+    ("mimo-v2-flash", 262_144, None, False, None, None, True, "tool_assistant_messages"),
+    ("deepseek-v4-flash-0424", 1_000_000, None, False, ["high", "max"], "high", True, "tool_assistant_messages"),
+])
+def test_chat_model_capabilities_keep_version_boundaries(
+    model, context, output, vision, levels, default, toggleable, history,
+):
+    meta = resolve_metadata(resolve_route("gateway", model))
+    assert meta["protocol"] == "openai_chat_completions"
+    assert meta["context_length"] == context
+    assert meta["max_output_tokens"] == output
+    assert meta["supports_vision"] is vision
+    assert meta["supports_tools"] is True
+    assert meta["reasoning_effort"] == ({"levels": levels, "default": default} if levels else None)
+    assert meta["thinking"] == {"toggleable": toggleable, "default_enabled": True}
+    assert meta["reasoning_profile"]["history_policy"] == history
+    assert metadata_module.normalize_thinking(False, meta) is (False if toggleable else None)
 
 
 def test_unknown_model_falls_back_to_plain_chat_completions():

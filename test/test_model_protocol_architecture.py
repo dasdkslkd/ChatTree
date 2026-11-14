@@ -297,12 +297,15 @@ def test_model_manager_probes_default_then_alternate_api_formats(monkeypatch, ch
     assert isinstance(model, OpenAICompatibleProvider)
     assert model.route["protocol"] == ModelProtocol.OPENAI_CHAT_COMPLETIONS.value
     assert calls == []
+    original_limit = model.route["capabilities"]["max_output_tokens"]
+    if channel_limit is not None:
+        assert original_limit == channel_limit
 
     # 真实请求协议失败后才探测，并把结果持久化到供应商配置。
     model.generate_response("kimi-k3", [{"role": "user", "content": "hi"}])
     assert model.route["protocol"] == ModelProtocol.ANTHROPIC_MESSAGES.value
     assert model.route["endpoint"] == "/v1/messages"
-    assert model.route["capabilities"]["max_output_tokens"] == channel_limit
+    assert model.route["capabilities"]["max_output_tokens"] == original_limit
     assert cfg.data["provider"]["gateway"]["model_routes"] == {
         "kimi-k3": {
             **({"max_output_tokens": channel_limit} if channel_limit is not None else {}),
@@ -961,7 +964,8 @@ def test_chat_reasoning_profiles_control_history_and_native_fields():
 
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("thinking_enabled", [False, True])
-def test_deepseek_flash_sends_controls_and_preserves_all_reasoning(streaming, thinking_enabled):
+@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-v4-pro", "mimo-v2.6-pro"])
+def test_chat_models_send_controls_and_preserve_all_reasoning(streaming, thinking_enabled, model):
     from backend.core.model.model_metadata import resolve_route
 
     class Provider(OpenAICompatibleProvider):
@@ -973,7 +977,7 @@ def test_deepseek_flash_sends_controls_and_preserves_all_reasoning(streaming, th
             self.body = body
             yield {"choices": [{"delta": {"content": "完成"}, "finish_reason": "stop"}]}
 
-    model_route = resolve_route("ustc", "deepseek-flash")
+    model_route = resolve_route("gateway", model)
     provider = Provider({"api_key": "test", "model_transport": DEFAULT_MODEL_TRANSPORT}, model_route)
     messages = [
         {"role": "assistant", "content": "第一轮回答", "reasoning": "第一轮推理",
@@ -986,10 +990,12 @@ def test_deepseek_flash_sends_controls_and_preserves_all_reasoning(streaming, th
          }]},
         {"role": "tool", "tool_call_id": "call_read", "content": "81"},
     ]
-    kwargs = {"model": "deepseek-flash", "messages": messages, "reasoning_effort": "low",
+    kwargs = {"model": model, "messages": messages,
               "thinking_enabled": thinking_enabled, "tools": [{"type": "function", "function": {
                   "name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
               }}]}
+    if model_route["capabilities"]["reasoning_effort"]:
+        kwargs["reasoning_effort"] = "low"
     if streaming:
         async def collect():
             return [chunk async for chunk in provider.generate_response_stream(**kwargs)]
@@ -998,7 +1004,10 @@ def test_deepseek_flash_sends_controls_and_preserves_all_reasoning(streaming, th
     else:
         assert provider.generate_response(**kwargs)[0] == "完成"
     assert provider.body["thinking"] == {"type": "enabled" if thinking_enabled else "disabled"}
-    assert provider.body["reasoning_effort"] == "low"
+    if model_route["reasoning_profile"]["controls"].get("effort_field"):
+        assert provider.body["reasoning_effort"] == "low"
+    else:
+        assert "reasoning_effort" not in provider.body
     assistants = [message for message in provider.body["messages"] if message["role"] == "assistant"]
     if thinking_enabled:
         assert [message["reasoning_content"] for message in assistants] == ["第一轮推理", "第二轮推理"]
@@ -1008,6 +1017,8 @@ def test_deepseek_flash_sends_controls_and_preserves_all_reasoning(streaming, th
 
 @pytest.mark.parametrize(("model", "effort", "thinking_enabled", "expected"), [
     ("gemini-4-argon", "high", None, {"thinkingLevel": "high"}),
+    ("gemini-4-carbon", "medium", None, {"thinkingLevel": "medium"}),
+    ("gemini-4-hydrogen", "xhigh", None, {"thinkingLevel": "xhigh"}),
     ("gemini-3.8-flash", "medium", None, {"thinkingLevel": "medium"}),
     ("gemini-3.5-flash-lite", "minimal", None, {"thinkingLevel": "minimal"}),
     ("gemini-4-argon", None, None, None),

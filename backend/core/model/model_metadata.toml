@@ -1,6 +1,6 @@
 # 模型能力元数据
-# GPT、Claude 和 Gemini 系列最近核对：2026-10-17。
-# Claude 4.6 及更新系列的输出上限核对：2026-10-24（anthropic_thinking）。
+# 当前 GPT、Claude、Gemini、Qwen、DeepSeek、GLM、Kimi、MiMo 型号核对：2026-11-15。
+# 历史型号保留各自能力，不从新版推断。
 #
 # 运行时直接读取此仓库内置文件，不再复制到 Server Home。
 # 数据来源优先级：官方模型/定价/迁移文档，其次为供应商官方集成示例。
@@ -16,11 +16,21 @@ anthropic_migration = "https://platform.claude.com/docs/en/models/opus-5-5/migra
 anthropic_effort = "https://platform.claude.com/docs/en/build-with-claude/effort"
 anthropic_thinking = "https://platform.claude.com/docs/en/build-with-claude/thinking"
 gemini = "https://ai.google.dev/gemini-api/docs/models"
-gemini_thinking = "https://ai.google.dev/gemini-api/docs/generate-content/thinking"
-qwen = "https://www.alibabacloud.com/help/en/model-studio/models"
+gemini_thinking = "https://aistudio.google.com/docs/thinking"
+gemini_carbon = "https://aistudio.google.com/docs/whats-new-gemini-4-carbon"
+gemini_hydrogen = "https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen"
+qwen = "https://www.alibabacloud.com/help/en/model-studio/text-generation-model"
+qwen_thinking = "https://www.alibabacloud.com/help/en/model-studio/deep-thinking"
 deepseek = "https://api-docs.deepseek.com/quick_start/pricing"
-zai_glm = "https://docs.z.ai/guides/llm/glm-5.2"
+deepseek_thinking = "https://api-docs.deepseek.com/guides/thinking_mode"
+deepseek_parameters = "https://api-docs.deepseek.com/api/create-chat-completion"
+zai_glm = "https://docs.z.ai/guides/llm/glm-5.3"
+zai_parameters = "https://docs.z.ai/api-reference/llm/chat-completion"
 zai_model_switch = "https://docs.z.ai/devpack/latest-model"
+kimi = "https://platform.kimi.ai/docs/api/models-overview"
+kimi_k31 = "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart"
+mimo = "https://mimo.mi.com/models/en-US/mimo-v2.6-pro"
+mimo_parameters = "https://mimo.mi.com/docs/en-US/api/chat/openai-api"
 
 [reasoning_profiles.openai_responses_native]
 carrier = "responses_items"
@@ -74,6 +84,12 @@ history_policy = "tool_assistant_messages"
 strict = true
 controls = { thinking_style = "mimo" }
 
+[reasoning_profiles.mimo_preserved_all]
+carrier = "chat_reasoning_content"
+history_policy = "all_assistant_messages"
+strict = true
+controls = { thinking_style = "mimo" }
+
 [reasoning_profiles.zai_preserved]
 carrier = "chat_reasoning_content"
 history_policy = "all_assistant_messages"
@@ -98,16 +114,18 @@ protocol = "openai_responses"
 endpoint = "/responses"
 reasoning_profile = "openai_responses_native"
 context_length = 1050000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["low", "medium", "high", "xhigh", "max"], default = "medium" }
 
 [[rules]]
-id = "openai-gpt-6-sol-luna"
-name_patterns = ["^gpt-6-(?:sol|luna)(?:-.+)?$"]
+id = "openai-gpt-6-sol-luna-terra"
+name_patterns = ["^gpt-6-(?:sol|luna)(?:-.+)?$", "^gpt-6\\.1-terra(?:-.+)?$"]
 protocol = "openai_responses"
 endpoint = "/responses"
 reasoning_profile = "openai_responses_native"
 context_length = 1050000
+max_output_tokens = 128000
 supports_vision = true
 reasoning_effort = { levels = ["none", "low", "medium", "high", "xhigh", "max"], default = "medium" }
 
@@ -202,7 +220,7 @@ supports_vision = true
 
 [[rules]]
 id = "claude-fable-mythos-5"
-name_patterns = ["^claude-(?:fable|mythos)-5(?:-1)?(?:-[0-9]{8})?$"]
+name_patterns = ["^claude-(?:fable|mythos)-5(?:-[12])?(?:-[0-9]{8})?$"]
 protocol = "anthropic_messages"
 endpoint = "/v1/messages"
 reasoning_profile = "anthropic_thinking"
@@ -309,13 +327,25 @@ thinking = { toggleable = true, default_enabled = false }
 
 [[rules]]
 id = "kimi-k3"
-name_patterns = ["^kimi-k3(?:-.+)?$", "^kimi-k2\\.7-code(?:-.+)?$", "^k3$"]
+name_patterns = ["^kimi-k3(?:-.+)?$", "^kimi-k3\\.1-pro(?:-.+)?$", "^k3$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "kimi_preserved_all"
+context_length = 1048576
+max_output_tokens = 1048576
+supports_vision = true
+reasoning_effort = { levels = ["low", "high", "max"], default = "max" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "kimi-k2.7-code"
+name_patterns = ["^kimi-k2\\.7-code(?:-.+)?$"]
 protocol = "openai_chat_completions"
 endpoint = "/chat/completions"
 reasoning_profile = "kimi_preserved_all"
 context_length = 262144
 supports_vision = true
-reasoning_effort = { levels = ["low", "high", "max"], default = "high" }
+thinking = { toggleable = false, default_enabled = true }
 
 [[rules]]
 id = "qwen-reasoning-aliases"
@@ -335,6 +365,17 @@ supports_vision = true
 thinking = { toggleable = true, default_enabled = true }
 
 [[rules]]
+id = "mimo-v2.6"
+name_patterns = ["^mimo-v2\\.6-(?:pro|flash)(?:-.+)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "mimo_preserved_all"
+context_length = 1000000
+max_output_tokens = 131072
+supports_vision = true
+thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
 id = "mimo-tool-reasoning"
 name_patterns = ["^mimo-(?:v2|7b|coder).*$"]
 protocol = "openai_chat_completions"
@@ -346,18 +387,32 @@ thinking = { toggleable = true, default_enabled = true }
 
 [[rules]]
 id = "deepseek-v4.1-flash"
-name_patterns = ["^deepseek-flash$", "^deepseek-v4\\.1-flash(?:-.+)?$"]
+# 官方旧 Flash 别名已指向 V4.1；带日期的旧版本仍按历史规则匹配。
+name_patterns = ["^deepseek-flash$", "^deepseek-v4-flash(?:-vision-exp)?$", "^deepseek-v4\\.1-flash(?:-.+)?$"]
 protocol = "openai_chat_completions"
 endpoint = "/chat/completions"
 reasoning_profile = "deepseek_preserved_all"
 context_length = 1000000
+max_output_tokens = 393216
 supports_vision = true
 reasoning_effort = { levels = ["low", "high", "max"], default = "high" }
 thinking = { toggleable = true, default_enabled = true }
 
 [[rules]]
+id = "deepseek-v4-pro"
+name_patterns = ["^deepseek-v4-pro(?:-.+)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "deepseek_preserved_all"
+context_length = 1000000
+max_output_tokens = 393216
+supports_vision = false
+reasoning_effort = { levels = ["low", "high", "max"], default = "high" }
+thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
 id = "deepseek-v4"
-name_patterns = ["^deepseek-v4-(?:pro|flash)(?:-.+)?$"]
+name_patterns = ["^deepseek-v4-flash(?:-.+)?$"]
 protocol = "openai_chat_completions"
 endpoint = "/chat/completions"
 reasoning_profile = "deepseek_tool_reasoning"
@@ -407,8 +462,19 @@ supports_vision = false
 thinking = { toggleable = true, default_enabled = true }
 
 [[rules]]
+id = "qwen4-max-preview"
+name_patterns = ["^qwen4-max-preview(?:-[0-9].*)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "qwen_chat_display_only"
+context_length = 1000000
+max_output_tokens = 393216
+supports_vision = true
+thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
 id = "qwen3-main"
-name_patterns = ["^qwen3(?:\\.[567])?-(?:max|plus|flash)(?:-.+)?$", "^qwen-(?:plus|flash)(?:-.+)?$"]
+name_patterns = ["^qwen3(?:\\.[567])?-(?:max|plus|flash)(?:-.+)?$", "^qwen3\\.8-(?:max|flash)(?:-.+)?$", "^qwen-(?:plus|flash)(?:-.+)?$"]
 protocol = "openai_chat_completions"
 endpoint = "/chat/completions"
 reasoning_profile = "qwen_chat_display_only"
@@ -425,6 +491,18 @@ reasoning_profile = "qwen_chat_display_only"
 context_length = 131072
 supports_vision = false
 thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
+id = "glm-5.3"
+name_patterns = ["^glm-5\\.3(?:\\[1m\\])?(?:-.+)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "zai_preserved"
+context_length = 1000000
+max_output_tokens = 131072
+supports_vision = false
+reasoning_effort = { levels = ["low", "high", "max"], default = "max" }
+thinking = { toggleable = false, default_enabled = true }
 
 [[rules]]
 id = "glm-5.2"
@@ -480,14 +558,28 @@ reasoning_effort = { levels = ["dynamic", "low", "medium", "high"] }
 thinking = { toggleable = true, default_enabled = false }
 
 [[rules]]
-id = "gemini-4-argon"
-name_patterns = ["^gemini-4-argon(?:-[0-9].*)?$"]
+id = "gemini-4-argon-carbon"
+name_patterns = ["^gemini-4-(?:argon|carbon)(?:-[0-9].*)?$"]
+protocol = "gemini_generate_content"
+endpoint = "/models/{model}:generateContent"
+reasoning_profile = "gemini_signed_thought_level"
+# 当前原生内容生成接口使用同步输出上限；百万级长输出需要独立的长解码流程。
+context_length = 1048576
+max_output_tokens = 65536
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "high"], default = "medium" }
+thinking = { toggleable = false, default_enabled = true }
+
+[[rules]]
+id = "gemini-4-hydrogen"
+name_patterns = ["^gemini-4-hydrogen(?:-[0-9].*)?$"]
 protocol = "gemini_generate_content"
 endpoint = "/models/{model}:generateContent"
 reasoning_profile = "gemini_signed_thought_level"
 context_length = 1048576
+max_output_tokens = 65536
 supports_vision = true
-reasoning_effort = { levels = ["low", "medium", "high"], default = "medium" }
+reasoning_effort = { levels = ["low", "medium", "high", "xhigh"], default = "high" }
 thinking = { toggleable = false, default_enabled = true }
 
 [[rules]]
