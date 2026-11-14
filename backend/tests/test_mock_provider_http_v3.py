@@ -2430,7 +2430,7 @@ def test_http_subagent_commands_stay_foreground(
     results = [record for record in records if record["record_type"] == "tool_result_committed"]
     assert len(results) == 1
     requests = [request for request in runtime.mock_state.snapshot()["requests"] if request["stream"]]
-    assert requests[0]["messages"][-1]["content"] == scenario
+    assert next(message["content"] for message in reversed(requests[0]["messages"]) if message["role"] == "user") == scenario
     assert "shell" in {tool["function"]["name"] for tool in requests[0]["tools"]}
     assert all(
         tool["function"]["name"] != "wait_command"
@@ -3413,3 +3413,35 @@ def test_mock_provider_file_diffs_persist_full_snapshots_and_arguments(
     assert records[-1]["record_type"] == "run_finished"
     assert not runtime.run_manager.journal.path_for(conversation["id"], run["run_id"]).exists()
     assert runtime.mock_state.errors == 0
+
+
+def test_request_time_refresh_keeps_chat_tool_loop_prefix(http_v3_runtime, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from backend.core.prompts import types as prompt_types
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall, VerifyToolResult
+
+    runtime = http_v3_runtime
+    now = datetime(2026, 11, 14, 23, 59, 59, tzinfo=timezone(timedelta(hours=8)))
+    def request_now():
+        nonlocal now
+        value = now
+        now += timedelta(seconds=1)
+        return SimpleNamespace(astimezone=lambda: value)
+    monkeypatch.setattr(prompt_types, "datetime", SimpleNamespace(now=request_now))
+    (runtime.home / "clock.txt").write_text("时间验证", encoding="utf-8")
+    scenario = "test_request_time_cache_prefix"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("read", '{"path":"clock.txt"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("时间验证"), Content("完成"), Finish("stop")],
+    })
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, scenario, scenario)
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 2
+    first, second = [request["messages"] for request in requests]
+    assert first[-1] == {"role": "system", "content": "本次请求发送时间：2026-11-14 23:59:59 UTC+8"}
+    assert second[-1] == {"role": "system", "content": "本次请求发送时间：2026-11-15 00:00:00 UTC+8"}
+    assert second[:len(first) - 1] == first[:-1]
+    assert second[-2]["role"] == "tool"
+    assert not any("本次请求发送时间" in json.dumps(record, ensure_ascii=False) for record in _records(runtime, run["run_id"]))

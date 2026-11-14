@@ -36,15 +36,10 @@ class RuntimePromptContext:
     def as_section(self, *, priority: int = 15) -> PromptSection:
         metadata = {"runtime_context": self.name}
         metadata.update(self.metadata)
-        now = datetime.now().astimezone()
-        offset = now.strftime("%z")
-        zone = f"UTC{offset[0]}{int(offset[1:3])}"
-        if offset[3:] != "00":
-            zone += f":{offset[3:]}"
         return PromptSection(
             name=f"runtime_context:{self.name}",
             role=self.role,
-            content=f"{self.content}\n本次请求发送时间：{now:%Y-%m-%d %H:%M:%S} {zone}",
+            content=self.content,
             priority=priority,
             metadata=metadata,
         )
@@ -64,3 +59,17 @@ class PromptBuildRequest:
     custom_system_prompt: Optional[str] = None
     custom_system_prompt_mode: str = "override"
     runtime_mode: str = "main"
+
+
+def request_time_message() -> dict[str, Any]:
+    """仅在发送时追加时间，避免重写可缓存的历史前缀。"""
+    now = datetime.now().astimezone()
+    offset = now.strftime("%z")
+    zone = f"UTC{offset[0]}{int(offset[1:3])}"
+    if offset[3:] != "00":
+        zone += f":{offset[3:]}"
+    return PromptSection(
+        name="request_time",
+        role="system",
+        content=f"本次请求发送时间：{now:%Y-%m-%d %H:%M:%S} {zone}",
+    ).as_message()

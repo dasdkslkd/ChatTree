@@ -111,7 +111,7 @@ from ..prompts.runtime_context import (
     runtime_prompt_context,
     selected_system_prompt,
 )
-from ..prompts.types import RuntimePromptContext
+from ..prompts.types import RuntimePromptContext, request_time_message
 from ..slash import (
     SlashCommandDispatcher,
     SlashDispatchKind,
@@ -798,7 +798,7 @@ class ChatManager:
             reasoning_parts: list[str] = []
             async for chunk in provider.generate_response_stream(
                 model=target_model,
-                messages=messages,
+                messages=[*messages, Message(request_time_message())],
                 stream_controller=controller,
                 tools=None,
                 tool_choice=None,
@@ -1660,7 +1660,7 @@ class ChatManager:
                 ):
                     async for chunk in controller.response_until_input(provider.generate_response_stream(
                         model=target_model,
-                        messages=messages,
+                        messages=[*messages, Message(request_time_message())],
                         stream_controller=controller,
                         tools=tools,
                         tool_choice="auto" if tools else None,

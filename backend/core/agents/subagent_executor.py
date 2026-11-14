@@ -26,7 +26,7 @@ from backend.core.projects import filter_capability_registry_for_workspace
 from backend.core.prompts import PromptBuilder, PromptBuildRequest
 from backend.core.prompts.runtime_context import build_dev_environment_section, build_memory_section
 from backend.core.prompts.catalog import load_prompt_template
-from backend.core.prompts.types import RuntimePromptContext
+from backend.core.prompts.types import RuntimePromptContext, request_time_message
 from backend.core.runs import (
     RunIdempotency,
     RunKind,
@@ -622,9 +622,6 @@ class SubagentExecutor:
         model_turn = 0
         context_usage = None
         context_estimate = 0
-        runtime_context = self._runtime_prompt_context(
-            agent, agent.name == "workflow-worker" or agent.metadata.get("runtime") == "workflow",
-        )
         while True:
             if model_turn >= max_turns:
                 raise RuntimeError(f"max_turns exceeded: {max_turns}")
@@ -647,14 +644,9 @@ class SubagentExecutor:
             round_output_items: list[dict[str, Any]] = []
             round_usage_info: dict[str, Any] | None = None
 
-            for index, message in enumerate(messages):
-                if (message.get("metadata") or {}).get("runtime_context") == runtime_context.name:
-                    messages[index] = Message(runtime_context.as_section().as_message())
-                    break
-
             async for chunk in provider.generate_response_stream(
                 model=target_model,
-                messages=messages,
+                messages=[*messages, Message(request_time_message())],
                 stream_controller=controller,
                 tools=tools or None,
                 tool_choice="auto" if tools else None,

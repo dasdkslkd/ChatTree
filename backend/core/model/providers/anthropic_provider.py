@@ -123,6 +123,9 @@ class AnthropicProvider(BaseProvider):
                 continue
             role = msg["role"] if isinstance(msg["role"], str) else msg["role"].value
             content = msg.get("content") or ""
+            # 时间是请求末尾的环境事实，不能汇入前置系统指令。
+            if (msg.get("metadata") or {}).get("prompt_section") == "request_time":
+                role = "user"
             if role == "system":
                 system_text += content + "\n"
             elif role == "assistant" and msg.get("tool_calls"):

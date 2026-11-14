@@ -133,6 +133,9 @@ class GeminiProvider(BaseProvider):
                 continue
             role = msg["role"].value if hasattr(msg["role"], "value") else str(msg["role"])
             content = msg.get("content") or ""
+            # 时间是请求末尾的环境事实，不能汇入前置系统指令。
+            if (msg.get("metadata") or {}).get("prompt_section") == "request_time":
+                role = "user"
             if role == "system":
                 system_prompt += content + "\n"
                 continue

@@ -371,6 +371,11 @@ def test_subagent_refreshes_request_time_after_tools(monkeypatch, runtime):
             if line.startswith("本次请求发送时间：")
         ]
         assert lines == [f"本次请求发送时间：{expected} UTC+8"]
+        assert call["messages"][-1]["content"] == lines[0]
+    first, second = [call["messages"] for call in provider.calls]
+    assert second[:len(first) - 1] == first[:-1]
+    assert second[-2]["tool_call_id"] == "read-1"
+
 
 
 def test_subagent_observations_persist_across_rounds_but_not_runs(tmp_path):

@@ -731,7 +731,7 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("task -> completed", runtime.content)
         self.assertIn("sibling branches", runtime.content)
         self.assertEqual(len(runtime_messages), 1)
-        self.assertEqual(runtime_messages[0]["content"].rsplit("\n", 1)[0], runtime.content)
+        self.assertEqual(runtime_messages[0]["content"], runtime.content)
         self.assertEqual(
             manager._input_token_breakdown(runtime_messages)["dynamic_prompt"],
             manager._rough_token_count_for_messages(runtime_messages),
@@ -1632,7 +1632,8 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(provider.messages)
         self.assertIn("# ChatTree Core Prompt", provider.messages[0]["content"])
         self.assertIn("Runtime mode: side question (/btw)", _system_text(provider.messages))
-        self.assertEqual(provider.messages[-1]["content"], "summarize this")
+        self.assertEqual(provider.messages[-2]["content"], "summarize this")
+        self.assertEqual(provider.messages[-1]["metadata"]["prompt_section"], "request_time")
 
 
 class SlashPromptPolicyTests(unittest.TestCase):
