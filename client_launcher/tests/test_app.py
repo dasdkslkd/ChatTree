@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import signal
 import time
 from dataclasses import replace
@@ -113,8 +114,9 @@ def _app(
     *,
     proxy_client: httpx.AsyncClient | None = None,
     max_request_body_bytes: int | None = None,
+    frontend_dist: Path | None = None,
 ):
-    settings = _settings(tmp_path)
+    settings = replace(_settings(tmp_path), frontend_dist=frontend_dist)
     if max_request_body_bytes is not None:
         settings = replace(
             settings,
@@ -1295,3 +1297,33 @@ def test_shutdown_endpoint_returns_accepted_and_raises_sigint(
     # Lifespan finally block (sessions.close) ran during shutdown or
     # TestClient context exit; connector.close() must have been called.
     assert connector.closed is True
+
+
+@pytest.mark.parametrize("system_module_type", ["text/plain", "text/javascript"])
+def test_frontend_assets_have_browser_media_types(tmp_path: Path, monkeypatch, system_module_type):
+    # Windows 注册表可能把模块脚本关联为纯文本；不应改变应用资源的响应类型。
+    mimetypes.init()
+    monkeypatch.setitem(mimetypes.types_map, ".mjs", system_module_type)
+    dist = tmp_path / "frontend"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (dist / "index.html").write_text("<main>ChatTree</main>", encoding="utf-8")
+    resources = {
+        "module.mjs": (b"export const ready = true;", {"text/javascript"}),
+        "worker.min.mjs": (b"self.postMessage('ready');", {"text/javascript"}),
+        "app.js": (b"console.log('ready');", {"text/javascript", "application/javascript"}),
+        "app.css": (b"body { margin: 0; }", {"text/css"}),
+        "decoder.wasm": (b"\x00asm\x01\x00\x00\x00", {"application/wasm"}),
+    }
+    for name, (content, _) in resources.items():
+        (assets / name).write_bytes(content)
+    app, _, _ = _app(tmp_path, frontend_dist=dist)
+    with TestClient(app) as client:
+        entry = client.get("/s/local")
+        assert entry.status_code == 200
+        assert entry.headers["cache-control"] == "no-store"
+        for name, (content, media_types) in resources.items():
+            response = client.get(f"/assets/{name}")
+            assert response.status_code == 200
+            assert response.content == content
+            assert response.headers["content-type"].split(";")[0] in media_types

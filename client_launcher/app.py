@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import mimetypes
 import os
 import secrets
 import signal
@@ -430,6 +431,8 @@ def _mount_frontend(app: FastAPI, settings: LauncherSettings) -> None:
 
     assets_dir = dist / "assets"
     if assets_dir.is_dir():
+        # 模块脚本必须使用脚本媒体类型，不能受 Windows 注册表中的文件关联影响。
+        mimetypes.add_type("text/javascript", ".mjs")
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend_assets")
 
     @app.get("/s/{path:path}")
