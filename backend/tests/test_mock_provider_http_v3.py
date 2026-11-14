@@ -3445,3 +3445,16 @@ def test_request_time_refresh_keeps_chat_tool_loop_prefix(http_v3_runtime, monke
     assert second[:len(first) - 1] == first[:-1]
     assert second[-2]["role"] == "tool"
     assert not any("本次请求发送时间" in json.dumps(record, ensure_ascii=False) for record in _records(runtime, run["run_id"]))
+
+    followup = _start_run(
+        runtime, conversation, "echo:继续核对", scenario + "-followup",
+        parent_node_id=run["target_node_id"],
+    )
+    assert _wait_finished(runtime, followup["run_id"])["status"] == "completed"
+    assert followup["target_node_id"] != run["target_node_id"]
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 3
+    third = requests[2]["messages"]
+    assert third[-1] == {"role": "system", "content": "本次请求发送时间：2026-11-15 00:00:01 UTC+8"}
+    assert third[:len(first) - 1] == first[:-1]
+    assert requests[2]["tools"] == requests[1]["tools"]

@@ -48,7 +48,6 @@ def runtime_context_details(
     mode = normalize_selected_system_prompt_mode(str(prompt.get("mode") or "override")) if prompt else "none"
     return [
         f"- Conversation id: {metadata.get('id') or ''}",
-        f"- Current node id: {conversation.current_node_id or ''}",
         f"- Current tool permission mode: {permission_mode}",
         f"- Current task context mode: {task_context_mode}",
         f"- Provider/model: {(metadata.get('provider_id') or conversation.current_provider or '')}/{(metadata.get('model_id') or conversation.current_model or '')}",
