@@ -4,10 +4,12 @@ import json
 import threading
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from backend.core.tools.code import ReadFileTool
 from backend.core.tools.exposure import ToolExposureContext
+from backend.core.tools.web_search import FetchUrlTool, WebSearchTool, WebTool
 from backend.core.tools.sidebar_tools import ReadMainConversationTool, serialize_history
 from backend.core.persistence.repository import ChatRepository
 from backend.core.persistence.run_repository import SQLiteRunRepository
@@ -123,7 +125,7 @@ def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3
     requests = runtime.mock_state.snapshot()["requests"]
     sidebar_requests = [request for request in requests if any("独立侧边助手" in str(message.get("content")) for message in request["messages"])]
     assert sidebar_requests
-    assert all({tool["function"]["name"] for tool in request["tools"]} == {"read_main_conversation", "notify_main_conversation"} for request in sidebar_requests)
+    assert all({tool["function"]["name"] for tool in request["tools"]} == {"read_main_conversation", "notify_main_conversation", "read"} for request in sidebar_requests)
     assert not {"read_main_conversation", "notify_main_conversation"} & set(runtime.tool_manager.list_tools(exposure_context=ToolExposureContext(profile="full")))
     main_records = _records(runtime, main["run_id"])
     delegation = [record for record in main_records if record.get("subtype") == "delegation"]
@@ -143,6 +145,56 @@ def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3
         included = json.loads(asyncio.run(tool.execute(includeOutputs=True, _runtime_context=runtime_context)))
         assert any(item["type"] == "toolCall" and "原始记录核对完成" in item["output"]["text"] for item in included["turns"][0]["items"])
     assert runtime.mock_state.errors == 0
+
+
+def test_sidebar_reads_workspace_and_web_through_existing_tools(http_v3_runtime, monkeypatch):
+    runtime = http_v3_runtime
+    parent = _create_conversation(runtime)
+    sidebar = runtime.client.post(f"/api/v1/conversations/{parent['id']}/sidebar").json()
+    (runtime.home / "reference.txt").write_text("本地核对依据", encoding="utf-8")
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path == "/search":
+            assert request.url.params["q"] == "核对资料"
+            return httpx.Response(200, json={"results": [{
+                "title": "网页核对依据", "url": "https://example.test/reference", "content": "资料摘要",
+            }]})
+        assert str(request.url) == "https://example.test/reference"
+        return httpx.Response(200, text="<html><body>网页原文核对完成</body></html>", headers={"content-type": "text/html"})
+
+    search, fetch = WebSearchTool({}), FetchUrlTool({})
+    search._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    fetch._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    runtime.tool_manager.register(WebTool(search, fetch))
+    scenario = "test_sidebar_read_web"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("read", '{"path":"reference.txt"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("本地核对依据"),
+            ToolCall("web", '{"action":"search","query":"核对资料"}'), Finish("tool_calls")],
+        2: [VerifyToolResult("网页核对依据"),
+            ToolCall("web", '{"action":"fetch","url":"https://example.test/reference"}'), Finish("tool_calls")],
+        3: [VerifyToolResult("网页原文核对完成"), Content("文件和网页核对完成。"), Finish("stop")],
+    })
+    try:
+        run = _start_run(runtime, sidebar, scenario, scenario)
+        assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+        model_requests = runtime.mock_state.snapshot()["requests"]
+        assert len(model_requests) == 4
+        assert all({tool["function"]["name"] for tool in request["tools"]} == {
+            "read_main_conversation", "notify_main_conversation", "read", "web",
+        } for request in model_requests)
+        results = [record for record in _records(runtime, run["run_id"]) if record["record_type"] == "tool_result_committed"]
+        assert len(results) == 3
+        assert all(record["status"] == "completed" for record in results)
+        assert len(requests) == 2
+        assert {"read", "web"} <= set(runtime.tool_manager.list_tools())
+        assert runtime.chat_manager.chat_repository.get_conversation(parent["id"])["current_node_id"] == parent["current_node_id"]
+        assert runtime.mock_state.errors == 0
+    finally:
+        runtime.client.portal.call(search.close)
+        runtime.client.portal.call(fetch.close)
 
 
 def test_sidebar_notification_rejects_finished_main(http_v3_runtime, monkeypatch):

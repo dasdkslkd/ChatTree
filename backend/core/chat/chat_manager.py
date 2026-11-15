@@ -1422,7 +1422,7 @@ class ChatManager:
             exposure_context = ToolExposureContext(
                 run_kind="sidebar",
                 permission_mode=new_node.get("tool_permission_mode") or "default",
-                allowed_tools=SIDEBAR_TOOLS,
+                allowed_tools=(*SIDEBAR_TOOLS, "read", "web"),
             )
         available_tools = self._get_openai_tools_for_workspace(workspace_context, exposure_context)
         tools = None
