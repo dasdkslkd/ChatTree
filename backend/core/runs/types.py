@@ -39,6 +39,13 @@ FINISHED_RUN_STATUSES = {
 }
 
 
+RETRYABLE_RUN_STATUSES = frozenset({
+    RunStatus.FAILED,
+    RunStatus.CANCELLED,
+    RunStatus.INTERRUPTED,
+})
+
+
 class TerminalRunResult(TypedDict):
     status: str
     content: NotRequired[str]

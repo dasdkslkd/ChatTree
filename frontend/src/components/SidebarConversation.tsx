@@ -4,6 +4,8 @@ import { Button } from '@/components/ui/button';
 import { TextTooltip } from '@/components/ui/text-tooltip';
 import { conversationApi } from '../api/conversation';
 import { messageApi } from '../api/message';
+import { executionApi, type QueuedSubmission } from '../api/execution';
+import { sendToSupervisor } from '../services/supervision';
 import { getApiErrorMessage } from '../api/errors';
 import { useRunManager } from '../hooks/useRunManager';
 import { streamManager } from '../services/streamManager';
@@ -15,7 +17,7 @@ import { applyTranscriptPatch, mergeTranscriptPage, type TranscriptState } from 
 import { TranscriptList } from './transcript/TranscriptList';
 import { ChatInput } from './ChatInput';
 
-export function SidebarConversation({ parentConversationId }: { parentConversationId: string }) {
+export function SidebarConversation({ parentConversationId, supervised = false }: { parentConversationId: string; supervised?: boolean }) {
   const [sidebar, setSidebar] = useState<Conversation | null>(null);
   const sidebarRef = useRef<Conversation | null>(null);
   const subscriptionRef = useRef<AbortController | null>(null);
@@ -23,6 +25,8 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
   const [sending, setSending] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [queued, setQueued] = useState<QueuedSubmission[]>([]);
+  const refreshRef = useRef<() => Promise<void>>(async () => {});
   const [scrollParent, setScrollParent] = useState<HTMLDivElement | null>(null);
   const [transcript, setTranscript] = useState<TranscriptState>({
     conversationId: null, nodeId: null, revision: 0, runRevisions: {}, items: [],
@@ -47,12 +51,20 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
 
   useEffect(() => {
     let mounted = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let syncing = false;
     const subscription = new AbortController();
     subscriptionRef.current = subscription;
     let flushFrame: number | null = null;
     const unsubscribePatch = streamManager.onTranscriptPatch((patch) => {
       const current = sidebarRef.current;
       if (patch.conversation_id !== current?.id) return;
+      if (supervised && patch.node_id && current.current_node_id !== patch.node_id) {
+        sidebarRef.current = { ...current, current_node_id: patch.node_id };
+        setSidebar(sidebarRef.current);
+        void coordinator.request({ conversationId: current.id, tipNodeId: patch.node_id });
+        return;
+      }
       // 分页窗口按根到叶排列，节点增量合并需要叶到根。
       const result = applyTranscriptPatch(
         transcriptRef.current, patch,
@@ -71,8 +83,36 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
     const unsubscribeFinish = streamManager.onFinish(({ conversationId }) => {
       const current = sidebarRef.current;
       if (conversationId !== current?.id) return;
-      void coordinator.request({ conversationId, tipNodeId: current.current_node_id });
+      if (supervised) void refreshRef.current();
+      else void coordinator.request({ conversationId, tipNodeId: current.current_node_id });
     });
+    const sync = async (force = false) => {
+      const previous = sidebarRef.current;
+      if (!previous || syncing || !mounted) return;
+      syncing = true;
+      if (timer) clearTimeout(timer);
+      try {
+        const [current, active, execution] = await Promise.all([
+          conversationApi.get(previous.id), messageApi.getActiveStreams(previous.id), executionApi.get(previous.id),
+        ]);
+        if (!mounted) return;
+        sidebarRef.current = current;
+        setSidebar(current);
+        setQueued(execution.queued_messages);
+        await streamManager.reconcileRuns(current.id, active);
+        if (!mounted) return;
+        if (force || current.current_node_id !== transcriptRef.current.nodeId) {
+          await coordinator.request({ conversationId: current.id, tipNodeId: current.current_node_id });
+        }
+        for (const run of active) void streamManager.resumeStream(run.run_id, subscription.signal).catch(() => {});
+      } catch (value) {
+        if (mounted) setError(getApiErrorMessage(value, '更新监督进度失败'));
+      } finally {
+        syncing = false;
+        if (mounted && supervised) timer = setTimeout(() => void sync(), 2000);
+      }
+    };
+    refreshRef.current = () => sync(true);
     void (async () => {
       try {
         const current = await conversationApi.openSidebar(parentConversationId);
@@ -85,7 +125,8 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
         setSidebar(current);
         await coordinator.request({ conversationId: current.id, tipNodeId: current.current_node_id });
         if (!mounted) return;
-        await Promise.all(active.map((run) => streamManager.resumeStream(run.run_id, subscription.signal)));
+        for (const run of active) void streamManager.resumeStream(run.run_id, subscription.signal).catch(() => {});
+        if (supervised) await sync();
       } catch (value) {
         if (!mounted) return;
         setError(getApiErrorMessage(value, '打开侧边对话失败'));
@@ -94,13 +135,14 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
     })();
     return () => {
       mounted = false;
+      if (timer) clearTimeout(timer);
       subscription.abort();
       if (flushFrame !== null) cancelAnimationFrame(flushFrame);
       unsubscribePatch();
       unsubscribeFinish();
       coordinator.cancelActive();
     };
-  }, [coordinator, parentConversationId, refreshCount]);
+  }, [coordinator, parentConversationId, refreshCount, supervised]);
 
   const updateText = useCallback((value: string) => {
     if (sidebarRef.current) setComposerDraft(sidebarRef.current.id, { text: value, editing: null });
@@ -108,10 +150,17 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
 
   const send = async (content: string, modelId?: string, providerId?: string) => {
     const current = sidebarRef.current;
-    if (!current || !content || sending || activeRun) return;
+    if (!current || !content || sending || (activeRun && !supervised)) return;
     setSending(true);
     setError(null);
     try {
+      if (supervised) {
+        const state = await sendToSupervisor(current, { content });
+        setQueued(state.queued_messages);
+        setComposerDraft(current.id, { text: '', editing: null });
+        await refreshRef.current();
+        return;
+      }
       // 输入组件在消息获接收后清空；后台订阅继续跟随整个回答。
       await new Promise<void>((resolve, reject) => {
         void streamManager.startStream(current.id, {
@@ -165,12 +214,12 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
   };
 
   return (
-    <section className="sidebar-conversation flex min-h-0 flex-1 flex-col" aria-label="侧边对话">
-      <TextTooltip content="刷新对话" side="bottom" align="start">
+    <section className="sidebar-conversation flex min-h-0 flex-1 flex-col" aria-label={supervised ? '监督者对话' : '侧边对话'}>
+      {supervised ? <div className="px-3 py-2 text-xs" style={{ color: 'var(--fg-tertiary)' }}>监督者规划与验收 · 主对话自动执行</div> : <TextTooltip content="刷新对话" side="bottom" align="start">
         <Button variant="ghost" size="icon-sm" className="sidebar-conversation-refresh hover:bg-transparent" disabled={!sidebar || sending || loading} onClick={() => void refresh()} aria-label="刷新侧边对话">
           <RefreshCw className="size-3.5" />
         </Button>
-      </TextTooltip>
+      </TextTooltip>}
       <div ref={setScrollParent} className="sidebar-conversation-history min-h-0 flex-1 overflow-y-auto custom-scrollbar">
         {transcript.window?.nextCursor && sidebar && (
           <Button variant="ghost" size="sm" className="mb-2 w-full" disabled={loading} onClick={() => {
@@ -205,6 +254,13 @@ export function SidebarConversation({ parentConversationId }: { parentConversati
           }}
           disabled={sending}
           isStreaming={Boolean(activeRun)}
+          queuedMessages={queued.map(message => ({ id: message.id, content: message.request.content, error: message.error, canSteer: false }))}
+          onUpdateQueuedMessage={async (id, content) => {
+            setQueued((await executionApi.editQueued(sidebar.id, id, content)).queued_messages);
+          }}
+          onDeleteQueuedMessage={(id) => void executionApi.deleteQueued(sidebar.id, id)
+            .then(state => setQueued(state.queued_messages))
+            .catch(value => setError(getApiErrorMessage(value, '删除排队消息失败')))}
           onSend={send}
           onStop={activeRun ? () => void streamManager.stopRun(activeRun.runId) : undefined}
           onValueChange={updateText}

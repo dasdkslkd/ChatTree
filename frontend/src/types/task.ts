@@ -9,6 +9,7 @@ export interface ActiveTaskStep {
   detail: string;
   status: TaskStepStatus;
   evidence_summary: string;
+  stage?: string;
 }
 
 export interface ActiveTaskRecord {
@@ -18,5 +19,6 @@ export interface ActiveTaskRecord {
   execution_state: TaskExecutionState;
   active_run_id?: string | null;
   active_step?: number | null;
+  current_step?: number | null;
   steps: ActiveTaskStep[];
 }

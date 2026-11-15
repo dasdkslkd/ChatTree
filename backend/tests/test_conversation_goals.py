@@ -35,7 +35,7 @@ def test_goal_completion_is_persisted_and_usage_is_not_counted_twice(http_v3_run
     runtime = http_v3_runtime
     conversation = _create_conversation(runtime)
     monkeypatch.setitem(SCENARIOS, "test_goal_complete", {
-        0: [VerifyContext("system", "当前对话目标"), ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
+        0: [VerifyContext("system", "Current conversation goal"), ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
         1: [Content("目标已核验完成"), Finish()],
     })
     _set_goal(runtime, conversation, "test_goal_complete")

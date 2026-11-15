@@ -31,6 +31,7 @@ class ActiveTaskStep:
     status: TaskStepStatus = TaskStepStatus.PENDING
     evidence_run_id: Optional[str] = None
     evidence_summary: str = ""
+    stage: str = ""
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -39,6 +40,7 @@ class ActiveTaskStep:
             "detail": self.detail,
             "status": self.status.value,
             "evidence_summary": self.evidence_summary,
+            **({"stage": self.stage} if self.stage else {}),
         }
 
 
@@ -64,6 +66,10 @@ class ActiveTask:
             return TaskStepStatus.BLOCKED.value
         return TaskStepStatus.PENDING.value
 
+    @property
+    def current_step(self) -> Optional[int]:
+        return next((step.position for step in self.steps if step.status != TaskStepStatus.COMPLETED), None)
+
     def public_dict(self) -> dict[str, Any]:
         return {
             "title": self.title,
@@ -72,6 +78,7 @@ class ActiveTask:
             "execution_state": self.execution_state,
             "active_run_id": self.active_run_id,
             "active_step": self.active_step,
+            "current_step": self.current_step,
             "steps": [step.public_dict() for step in self.steps],
         }
 
@@ -81,6 +88,7 @@ class TaskStateStep:
     position: int
     title: str
     status: TaskStepStatus
+    stage: str = ""
 
     @classmethod
     def from_dict(cls, value: Any) -> Optional["TaskStateStep"]:
@@ -95,6 +103,7 @@ class TaskStateStep:
             position=position,
             title=str(value.get("title") or ""),
             status=status,
+            stage=str(value.get("stage") or ""),
         )
 
     def public_dict(self) -> dict[str, Any]:
@@ -102,6 +111,7 @@ class TaskStateStep:
             "position": self.position,
             "title": self.title,
             "status": self.status.value,
+            **({"stage": self.stage} if self.stage else {}),
         }
 
 
@@ -115,7 +125,8 @@ class TaskStateSnapshot:
         return cls(
             title=task.title,
             steps=tuple(
-                TaskStateStep(position=step.position, title=step.title, status=step.status)
+                TaskStateStep(position=step.position, title=step.title, status=step.status,
+                              stage=step.stage)
                 for step in task.steps
             ),
         )

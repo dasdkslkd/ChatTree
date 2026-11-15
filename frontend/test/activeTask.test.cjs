@@ -71,4 +71,16 @@ const blocked = createTaskPanelItem(task({
 assert.equal(blocked.statusLabel, '已阻塞');
 assert.equal(blocked.steps[0].statusLabel, '已阻塞');
 
+const staged = createTaskPanelItem(task({
+  current_step: 2,
+  steps: [
+    { position: 1, title: '复现', status: 'completed', stage: '定位' },
+    { position: 2, title: '修复接口', status: 'pending', stage: '实施' },
+    { position: 3, title: '检查调用方', status: 'pending', stage: '实施' },
+    { position: 4, title: '运行测试', status: 'pending', stage: '验收' },
+  ],
+}));
+assert.equal(staged.progressText, '1/4 步 · 当前：第 2 步');
+assert.deepEqual(staged.steps.map(({ stageHeading }) => stageHeading), ['定位', '实施', '', '验收']);
+
 console.log('activeTask tests passed');

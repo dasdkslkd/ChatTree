@@ -14,6 +14,7 @@ from backend.core.runs.idempotency import (
     RunReferenceNotFoundError,
 )
 from backend.core.runs.journal import RunJournal
+from backend.core.runs.types import RETRYABLE_RUN_STATUSES
 from backend.core.runs.projector import (
     collect_blob_references,
     project_run,
@@ -86,6 +87,11 @@ class SQLiteRunRepository:
                     ),
                 )
                 target_node_id = opened.get("target_node_id")
+                settings = json.loads(conn.execute("SELECT settings_json FROM conversations WHERE id = ?", (conversation_id,)).fetchone()[0] or "{}")
+                if settings.get("supervised") and opened["kind"] == "chat":
+                    for locked_id in (conversation_id, settings.get("sidebar_parent_id")):
+                        if locked_id:
+                            conn.execute("UPDATE conversations SET settings_json = json_set(COALESCE(settings_json, '{}'), '$.supervision_locked', json('true')) WHERE id = ?", (locked_id,))
                 if create_target_node:
                     if target_node_id is None:
                         raise ValueError("create_target_node requires target_node_id")
@@ -337,8 +343,8 @@ class SQLiteRunRepository:
                 "SELECT payload_json FROM run_records WHERE run_id = ? ORDER BY record_index DESC LIMIT 1",
                 (run_id,),
             ).fetchone()
-            if row is None or row["committed_at"] is None or terminal is None or json.loads(terminal["payload_json"])["status"] not in {"failed", "cancelled"}:
-                raise ValueError("only a failed or cancelled run can be retried")
+            if row is None or row["committed_at"] is None or terminal is None or json.loads(terminal["payload_json"])["status"] not in RETRYABLE_RUN_STATUSES:
+                raise ValueError("只能重试失败、已取消或已中断的运行")
             conn.execute("UPDATE runs SET committed_at = NULL WHERE id = ?", (run_id,))
 
     def get_tool_result_slice(
@@ -347,7 +353,7 @@ class SQLiteRunRepository:
         result_id: str,
         *,
         offset: int,
-        limit: int,
+        limit: int | None,
     ) -> dict[str, Any] | None:
         with self.persistence.connect() as conn:
             rows = conn.execute(
@@ -357,9 +363,11 @@ class SQLiteRunRepository:
                 JOIN runs AS r ON r.id = rr.run_id
                 WHERE r.conversation_id = ?
                   AND rr.record_type = 'tool_result_committed'
+                  AND json_extract(rr.payload_json, '$.result_id') = ?
                 ORDER BY r.created_at, rr.record_index
+                LIMIT 1
                 """,
-                (conversation_id,),
+                (conversation_id, result_id),
             ).fetchall()
         record = None
         for row in rows:
@@ -402,7 +410,7 @@ class SQLiteRunRepository:
             else str(record.get("output") or "")
         )
         start = max(0, int(offset))
-        end = min(len(content), start + max(1, int(limit)))
+        end = len(content) if limit is None else min(len(content), start + max(1, int(limit)))
         result: dict[str, Any] = {
             "tool_result_id": result_id,
             "offset": start,

@@ -36,7 +36,8 @@ TASK_STEP_BINDING_DESCRIPTION = (
 
 SET_TASK_STEP_DESCRIPTION = (
     "Record a directly completed or blocked active-task step only when no command, "
-    "agent, or workflow run owns that work."
+    "agent, or workflow run owns that work. In supervised mode, only the supervisor "
+    "may record the executor's step results after independently reviewing its evidence."
 )
 
 

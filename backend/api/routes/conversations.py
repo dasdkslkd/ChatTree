@@ -38,6 +38,7 @@ class ConversationCreateRequest(BaseModel):
     prompt_mode: str = "override"
     workspace: Optional[Dict[str, Any]] = None
     multi_agent_mode: Optional[str] = None
+    supervised: bool = False
 
 class ProjectFolderRequest(BaseModel):
     path: str
@@ -106,6 +107,8 @@ def _conversation_response(conversation) -> Dict[str, Any]:
         "multi_agent_mode": conversation.metadata.get("multi_agent_mode", "explicit_request_only"),
         "current_node_id": conversation.current_node_id,
         "sidebar_parent_id": conversation.metadata.get("sidebar_parent_id"),
+        "supervised": bool(conversation.metadata.get("supervised")),
+        "supervision_locked": bool(conversation.metadata.get("supervision_locked")),
         "workspace": conversation.metadata.get("workspace"),
         "total_tokens": conversation.metadata.get("total_tokens", {}),
     }
@@ -411,6 +414,7 @@ async def create_conversation(
             prompt_mode=request.prompt_mode,
             workspace=workspace,
             multi_agent_mode=request.multi_agent_mode,
+            supervised=request.supervised,
         )
         logger.info(f"对话创建成功并已保存: {conversation.metadata['id']}")
         return _conversation_response(conversation)
@@ -436,16 +440,19 @@ async def open_sidebar_conversation(
             return _conversation_response(chat_manager.get_conversation(existing[0]["id"]))
         manager = chat_manager.run_manager
         sidebar = chat_manager.create_conversation(
-            title="侧边对话",
+            title="监督者" if json.loads(parent["settings_json"] or "{}").get("supervised") else "侧边对话",
             workspace=json.loads(parent["workspace_json"] or "null"),
             multi_agent_mode="none",
             sidebar_parent_id=conversation_id,
+            supervised=bool(json.loads(parent["settings_json"] or "{}").get("supervised")),
             focus=False,
         )
         for key in ("provider_id", "model_id", "reasoning_effort"):
             sidebar.metadata[key] = parent[key]
         sidebar.metadata["thinking_enabled"] = None if parent["thinking_enabled"] is None else bool(parent["thinking_enabled"])
         chat_manager.chat_repository.save(sidebar)
+        if sidebar.metadata.get("supervised"):
+            return _conversation_response(sidebar)
         history = await ReadMainConversationTool().execute(_runtime_context={
             "chat_manager": chat_manager, "conversation_id": sidebar.metadata["id"],
         })
@@ -483,6 +490,14 @@ async def list_conversations(chat_manager: ChatManager = Depends(get_chat_manage
         logger.error(f"获取对话列表失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"获取对话列表失败: {str(e)}")
 
+@router.get("/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str, chat_manager: ChatManager = Depends(get_chat_manager)):
+    conversation = chat_manager.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(404, "对话不存在")
+    return _conversation_response(conversation)
+
+
 @router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
@@ -500,6 +515,8 @@ async def delete_conversation(
         chat_manager.delete_conversation(conversation_id)
         schedule_conversation_cleanup(http_request.app)
         return {"message": "对话已删除"}
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -538,6 +555,9 @@ async def switch_node(
 ):
     """切换到指定节点"""
     try:
+        conversation = chat_manager.get_conversation(conversation_id)
+        if conversation and conversation.metadata.get("supervised") and any(node["parent_id"] == node_id for node in conversation.nodes.values()):
+            raise HTTPException(409, "实验模式固定在线性末端，不能切换历史节点创建分支")
         result = await chat_manager.switch_node(conversation_id, node_id)
         if result is None:
             # 区分对话不存在与节点无效
@@ -636,6 +656,9 @@ async def compact_conversation(
 ):
     """手动压缩当前分支上下文。"""
     try:
+        conversation = chat_manager.get_conversation(conversation_id)
+        if conversation and conversation.metadata.get("supervised"):
+            raise HTTPException(409, "实验模式使用自动原位压缩，不插入手动压缩分支")
         return await chat_manager.compact_conversation(
             conversation_id,
             custom_instructions=request.custom_instructions,
@@ -698,6 +721,8 @@ async def delete_node(
         conv = chat_manager.get_conversation(conversation_id)
         if not conv:
             raise HTTPException(status_code=404, detail="对话不存在")
+        if conv.metadata.get("supervised"):
+            raise HTTPException(409, "实验模式不能删除或重写历史节点；可以删除整个主对话")
         subtree_node_ids = [str(node) for node in conv.get_descendant_node_ids(node_id)]
         active_runs = run_manager.active_runs_for_targets(
             conversation_id=conversation_id,

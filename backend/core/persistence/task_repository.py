@@ -25,6 +25,9 @@ class SQLiteTaskRepository:
         steps: Iterable[dict[str, Any]],
         created_by_run_id: str | None = None,
         created_by_tool_call_id: str | None = None,
+        replace_existing: bool = False,
+        expected_generation: str | None = None,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         generation_id = f"taskgen_{uuid.uuid4().hex}"
         task_detail = store_text_content(self.persistence, detail)
@@ -38,41 +41,52 @@ class SQLiteTaskRepository:
         with self.persistence.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = self._get_active_task_in_connection(conn, conversation_id)
-            if existing is not None:
+            if replace_existing:
+                existing = self._require_version(conn, conversation_id, expected_generation, expected_revision)
+                self._ensure_no_active_binding(conn, conversation_id)
+                generation_id = existing["generation_id"]
+                conn.execute(
+                    "UPDATE active_tasks SET title = ?, detail_inline = ?, detail_blob_id = ?, "
+                    "revision = revision + 1, updated_at = ? WHERE conversation_id = ?",
+                    (title, task_detail.inline, task_detail.blob_id, now, conversation_id),
+                )
+                conn.execute("DELETE FROM active_task_steps WHERE conversation_id = ?", (conversation_id,))
+            elif existing is not None:
                 if (
                     created_by_tool_call_id
                     and existing.get("created_by_tool_call_id") == created_by_tool_call_id
                 ):
                     return existing
                 raise RuntimeError("conversation already has an active task")
-            conn.execute(
-                """
-                INSERT INTO active_tasks (
-                  conversation_id,
-                  generation_id,
-                  revision,
-                  title,
-                  detail_inline,
-                  detail_blob_id,
-                  created_by_run_id,
-                  created_by_tool_call_id,
-                  created_at,
-                  updated_at
+            if not replace_existing:
+                conn.execute(
+                    """
+                    INSERT INTO active_tasks (
+                      conversation_id,
+                      generation_id,
+                      revision,
+                      title,
+                      detail_inline,
+                      detail_blob_id,
+                      created_by_run_id,
+                      created_by_tool_call_id,
+                      created_at,
+                      updated_at
+                    )
+                    VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        conversation_id,
+                        generation_id,
+                        title,
+                        task_detail.inline,
+                        task_detail.blob_id,
+                        created_by_run_id,
+                        created_by_tool_call_id,
+                        now,
+                        now,
+                    ),
                 )
-                VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    conversation_id,
-                    generation_id,
-                    title,
-                    task_detail.inline,
-                    task_detail.blob_id,
-                    created_by_run_id,
-                    created_by_tool_call_id,
-                    now,
-                    now,
-                ),
-            )
             for position, item, step_detail in prepared_steps:
                 conn.execute(
                     """
@@ -86,7 +100,7 @@ class SQLiteTaskRepository:
                       evidence_summary,
                       updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, 'pending', '', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         conversation_id,
@@ -94,9 +108,16 @@ class SQLiteTaskRepository:
                         str(item.get("title") or ""),
                         step_detail.inline,
                         step_detail.blob_id,
+                        item.get("status", "pending"),
+                        item.get("evidence_summary", ""),
                         now,
                     ),
                 )
+                if item.get("stage"):
+                    conn.execute(
+                        "INSERT INTO active_task_step_stages (conversation_id, position, stage) VALUES (?, ?, ?)",
+                        (conversation_id, position, item["stage"]),
+                    )
             created = self._get_active_task_in_connection(conn, conversation_id)
             if created is None:
                 raise RuntimeError("active task insert did not produce a row")
@@ -218,6 +239,12 @@ class SQLiteTaskRepository:
         binding: dict[str, Any],
     ) -> dict[str, Any]:
         conversation_id = str(binding.get("conversation_id") or "")
+        supervised = conn.execute(
+            "SELECT json_extract(settings_json, '$.supervised') FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if supervised and supervised[0]:
+            raise RuntimeError("任务状态只能由监督者更新，监督执行模式不能绑定运行自动更新步骤")
         expected_generation = str(binding.get("task_generation_id") or "")
         step = int(binding.get("step_position") or 0)
         task = self._require_version(
@@ -295,13 +322,18 @@ class SQLiteTaskRepository:
     ) -> dict[str, Any] | None:
         binding = conn.execute(
             """
-            SELECT *
-            FROM task_run_bindings
-            WHERE run_id = ?
+            SELECT binding.*, json_extract(conversation.settings_json, '$.supervised') AS supervised
+            FROM task_run_bindings AS binding
+            JOIN conversations AS conversation ON conversation.id = binding.conversation_id
+            WHERE binding.run_id = ?
             """,
             (run_id,),
         ).fetchone()
         if binding is None:
+            return None
+        if binding["supervised"]:
+            # 旧运行的绑定只释放，不以命令终态替代监督者验收或改写任务进度。
+            conn.execute("DELETE FROM task_run_bindings WHERE run_id = ?", (run_id,))
             return None
         now = time()
         task = conn.execute(
@@ -412,10 +444,12 @@ class SQLiteTaskRepository:
         )
         step_rows = conn.execute(
             """
-            SELECT *
-            FROM active_task_steps
-            WHERE conversation_id = ?
-            ORDER BY position
+            SELECT steps.*, COALESCE(stages.stage, '') AS stage
+            FROM active_task_steps AS steps
+            LEFT JOIN active_task_step_stages AS stages
+              ON stages.conversation_id = steps.conversation_id AND stages.position = steps.position
+            WHERE steps.conversation_id = ?
+            ORDER BY steps.position
             """,
             (conversation_id,),
         ).fetchall()
@@ -453,6 +487,7 @@ class SQLiteTaskRepository:
                     "position": int(step["position"]),
                     "title": str(step.get("title") or ""),
                     "status": str(step.get("status") or "pending"),
+                    **({"stage": step["stage"]} if step.get("stage") else {}),
                 }
                 for step in task.get("steps") or []
             ],

@@ -122,7 +122,7 @@ function harness(runs, tip = 'leaf') {
     render(value = '', index = 1, defaultFollowUpMode = 'queue') {
       const modeDeclaration = inputDeclarations.find((node) => node.name.getText(inputSource) === 'followUpMode');
       const element = execute(`const ${modeDeclaration.getText(inputSource)};\nconst ${sendLabelDeclaration.getText(inputSource)};\n${inputSource.text.slice(inputStart, inputEnd)}\nreturn <>${textarea.getText(inputSource)}{${buttonExpression[0].getText(inputSource)}}</>;`, {
-        ...controls[index], value, isSending: false, variant: 'dock', textareaRef: { current: null },
+        ...controls[index], value, isSending: false, variant: 'dock', supervised: false, textareaRef: { current: null },
         defaultFollowUpMode, followUpOverride: null, slashRegistry: { match: (text) => text.startsWith('/') ? {} : null },
         cn: (...classes) => classes.filter(Boolean).join(' '), Square, ArrowUp, Loader2, TextTooltip,
         handleSend: () => sent.push(value),

@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 
 REPO_ROOT = Path(os.environ.get("CHATTREE_REPO_ROOT", SPECPATH)).resolve()
@@ -46,6 +46,9 @@ hiddenimports += [
 ]
 
 binaries = [(str(RIPGREP_BINARY), "tools/ripgrep")]
+if sys.platform == "win32":
+    binaries += collect_dynamic_libs("winpty")
+    datas += collect_data_files("winpty", includes=["OpenConsole.exe"])
 if SEARXNG_BINARY:
     binaries.append((str(Path(SEARXNG_BINARY).resolve()), "tools/searxng"))
 block_cipher = None

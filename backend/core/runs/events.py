@@ -774,7 +774,7 @@ def _validate_context(kind: str, context: Mapping[str, Any]) -> None:
     if "permission_mode" in context:
         _enum(context["permission_mode"], set(PERMISSION_MODES), "permission_mode")
     if "trigger" in context:
-        _enum(context["trigger"], {"goal"}, "trigger")
+        _enum(context["trigger"], {"goal", "supervision"}, "trigger")
     if "task_context_mode" in context:
         _enum(context["task_context_mode"], {"attached", "detached"}, "task_context_mode")
     if "context_mode" in context:

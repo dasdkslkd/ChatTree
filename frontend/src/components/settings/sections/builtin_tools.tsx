@@ -46,6 +46,7 @@ export function BuiltinToolsSection() {
   };
 
   const setDefaultPermissionMode = (mode: ToolPermissionMode) => {
+    if (mode === 'supervised') return;
     updateTools(current => ({ ...current, default_permission_mode: mode }));
   };
 
@@ -241,7 +242,7 @@ export function BuiltinToolsSection() {
               >
                 <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  {TOOL_PERMISSION_MODE_OPTIONS.map(option => (
+                  {TOOL_PERMISSION_MODE_OPTIONS.filter(option => option.value !== 'supervised').map(option => (
                     <SelectItem key={option.value} value={option.value} textValue={option.label}>
                       <div className="flex flex-col">
                         <span>{option.label}</span>

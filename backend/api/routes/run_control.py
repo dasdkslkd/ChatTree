@@ -120,6 +120,13 @@ async def stop_run_tree(
             cancellation_parent_run_id=run_id,
             conversation_id=str(run.get("conversation_id") or ""),
         )
+        supervision = getattr(execution, "supervision", None)
+        if kind == RunKind.CHAT.value and supervision and supervision.role(str(run["conversation_id"])) == "executor":
+            children = list({child["run_id"]: child for child in [
+                *children,
+                *(item for item in run_manager.list_active(str(run["conversation_id"]))
+                  if item["kind"] == RunKind.COMMAND.value),
+            ]}.values())
     except BaseException as exc:
         failures.append(exc)
         children = run_manager.list_cached_active_cancellation_children(

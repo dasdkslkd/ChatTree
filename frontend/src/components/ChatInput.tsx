@@ -262,7 +262,7 @@ export function ChatInput({
 
   const handleSend = async () => {
     if (isSending || !value.trim() || (disabled && !isStreaming)) return;
-    if (variant === 'compact' && isStreaming) return;
+    if (variant === 'compact' && isStreaming && !conversation?.supervised) return;
     const draftAtSend = getToolPermissionDraft?.();
     const pendingToolPermissionMode = draftAtSend ? getPendingToolPermissionMode(draftAtSend) : undefined;
     const message = value;
@@ -422,13 +422,14 @@ export function ChatInput({
     ...slashCandidates.map((command) => ({ kind: 'slash' as const, key: `slash:${command.name}`, command })),
     ...referNodeCandidates.map((node) => ({ kind: 'node' as const, key: `node:${node.id}`, node })),
   ];
-  const suggestionOpen = variant !== 'compact' && suggestionItems.length > 0 && slashDismissedForValue !== value;
+  const supervised = Boolean((conversation ?? currentConversation)?.supervised || toolPermissionDraft?.mode === 'supervised');
+  const suggestionOpen = !supervised && variant !== 'compact' && suggestionItems.length > 0 && slashDismissedForValue !== value;
   const highlightedSuggestion = suggestionOpen
     ? suggestionItems[Math.min(slashHighlightIndex, suggestionItems.length - 1)]
     : null;
-  const currentPermissionLabel = TOOL_PERMISSION_MODE_OPTIONS
+  const currentPermissionLabel = supervised ? '监督执行（实验）' : TOOL_PERMISSION_MODE_OPTIONS
     .find((option) => option.value === toolPermissionDraft?.mode)?.label ?? toolPermissionDraft?.mode;
-  const sendLabel = variant === 'compact'
+  const sendLabel = supervised ? '发送给监督者' : variant === 'compact'
     ? '发送侧边问题'
     : isStreaming
       ? followUpMode === 'steer' && !slashRegistry.match(value) ? '引导当前任务' : '加入发送队列'
@@ -804,7 +805,7 @@ export function ChatInput({
             }
           }}
           autoFocus={variant !== 'compact'}
-          aria-label={variant === 'compact' ? '向侧边助手提问' : '消息输入框'}
+          aria-label={variant === 'compact' ? supervised ? '向监督者发送消息' : '向侧边助手提问' : '消息输入框'}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && e.nativeEvent.isComposing) return;
             if (suggestionOpen) {
@@ -852,7 +853,7 @@ export function ChatInput({
             }
           }}
           disabled={inputDisabled}
-          placeholder={variant === 'compact' ? '向侧边助手提问…' : variant === 'composer' ? '随心输入' : '按 Enter 发送，Ctrl+Enter 换行'}
+          placeholder={supervised ? '向监督者提出任务、补充要求或调整方向…' : variant === 'compact' ? '向侧边助手提问…' : variant === 'composer' ? '随心输入' : '按 Enter 发送，Ctrl+Enter 换行'}
           rows={2}
         />
         <div className="chat-input-toolbar">
@@ -882,19 +883,21 @@ export function ChatInput({
                   type="button"
                   className="composer-chip composer-permission flex h-8 items-center gap-1.5 rounded-full px-2 text-xs cursor-pointer"
                   aria-label={`工具权限：${currentPermissionLabel}`}
-                  disabled={permissionUpdating}
+                  disabled={permissionUpdating || Boolean(currentConversation?.supervised)}
                   aria-busy={permissionUpdating}
                 >
                   {currentPermissionLabel}
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-48">
+              <DropdownMenuContent align="start" className="w-64">
                 <DropdownMenuRadioGroup
                   value={toolPermissionDraft!.mode}
                   onValueChange={(value) => { void handlePermissionSelect(value as ToolPermissionMode); }}
                 >
-                  {TOOL_PERMISSION_MODE_OPTIONS.map((option) => (
-                    <DropdownMenuRadioItem key={option.value} value={option.value}>{option.label}</DropdownMenuRadioItem>
+                  {TOOL_PERMISSION_MODE_OPTIONS.filter(option => option.value !== 'supervised' || !conversationId).map((option) => (
+                    <DropdownMenuRadioItem key={option.value} value={option.value}>
+                      <span>{option.label}{option.value === 'supervised' && <span className="mt-0.5 block text-xs" style={{ color: 'var(--fg-tertiary)' }}>首次发送后锁定模式，禁用分支</span>}</span>
+                    </DropdownMenuRadioItem>
                   ))}
                 </DropdownMenuRadioGroup>
               </DropdownMenuContent>
@@ -935,7 +938,7 @@ export function ChatInput({
                 提示词
               </button>
             )}
-            {onOpenGoal && <button type="button"
+            {onOpenGoal && !supervised && <button type="button"
               className="composer-chip flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2 text-xs font-normal cursor-pointer"
               onClick={onOpenGoal} aria-label="设置目标">
               <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -954,7 +957,7 @@ export function ChatInput({
               className="composer-chip composer-model flex h-8 min-w-0 items-center gap-1.5 rounded-full px-2 text-xs cursor-pointer"
               onClick={handleOpenModelDialog}
               disabled={disabled && !isStreaming}
-              aria-label={variant === 'compact' ? '选择侧边对话模型' : '选择模型'}
+              aria-label={variant === 'compact' ? supervised ? '选择监督者模型' : '选择侧边对话模型' : supervised ? '选择执行者模型' : '选择模型'}
             >
               {isCurrentProxy && <Share2 className="h-4 w-4 shrink-0" />}
               <span className="truncate">{currentModel || '选择模型'}</span>
@@ -979,7 +982,7 @@ export function ChatInput({
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
-            {onStop && (variant === 'compact' || !value.trim()) ? (
+            {onStop && ((variant === 'compact' && !supervised) || !value.trim()) ? (
               <TextTooltip content="终止生成">
                 <button
                   type="button"

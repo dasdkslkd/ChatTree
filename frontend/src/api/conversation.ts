@@ -39,6 +39,8 @@ export const conversationApi = {
     return response.data;
   },
 
+  get: async (id: string): Promise<Conversation> => (await apiClient.get(`/conversations/${encodeURIComponent(id)}`)).data,
+
   // 创建对话
   create: async (data: ConversationCreateRequest = {}): Promise<Conversation> => {
     const response = await apiClient.post('/conversations', data);

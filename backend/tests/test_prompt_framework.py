@@ -1380,6 +1380,15 @@ class ChatManagerRuntimeContextTests(unittest.IsolatedAsyncioTestCase):
             "step",
             with_task[-1]["function"]["parameters"]["properties"],
         )
+        read_only = manager._filter_tools_for_runtime(
+            tools,
+            multi_agent_mode="proactive",
+            permission_mode="default",
+            task_turn_context=manager._start_task_turn_context(conversation),
+            task_read_only=True,
+        )
+        self.assertEqual([tool["function"]["name"] for tool in read_only], ["shell"])
+        self.assertNotIn("step", read_only[-1]["function"]["parameters"]["properties"])
 
     async def test_detached_runtime_context_omits_task_and_task_capabilities(self):
         task_service = ActiveTaskService()
@@ -1723,6 +1732,9 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.anchor_kwargs = None
 
+            def get_conversation(self, conversation_id):
+                return SimpleNamespace(metadata={})
+
             async def create_visible_user_anchor_node(self, **kwargs):
                 self.anchor_kwargs = kwargs
                 return "slash-node-1"
@@ -1777,6 +1789,9 @@ class SlashRuntimeDispatchTests(unittest.IsolatedAsyncioTestCase):
         class FakeChatManager:
             def __init__(self):
                 self.anchor_kwargs = None
+
+            def get_conversation(self, conversation_id):
+                return SimpleNamespace(metadata={})
 
             async def create_visible_user_anchor_node(self, **kwargs):
                 self.anchor_kwargs = kwargs

@@ -2,10 +2,29 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from ..config.config import cfg
 from ..config.types import Message
+
+
+EMBEDDED_BINARY_RE = re.compile(
+    r"data:(?P<mime>[\w.+-]+/[\w.+-]+)?(?:;[\w.+-]+=[^;,\s\"'<>\\]+)*"
+    r";base64,[A-Za-z0-9+/]+={0,2}",
+    re.IGNORECASE,
+)
+
+
+def reference_embedded_binary(raw_result: str, tool_result_id: str) -> str:
+    """只替换展示内容；位置始终指向已保存的完整工具结果，不修改源文件。"""
+    return EMBEDDED_BINARY_RE.sub(
+        lambda match: (
+            f"[内嵌二进制引用 mime_type={match['mime'] or 'application/octet-stream'} "
+            f"tool_result_id={tool_result_id} offset={match.start()} length={len(match[0])}]"
+        ),
+        raw_result,
+    )
 
 
 def tool_result_preview_chars() -> int:
@@ -98,17 +117,28 @@ def format_persisted_tool_result(
     raw_result: str,
     tool_result_id: str,
     preserve_full_result: bool = False,
+    reference_binary: bool = True,
 ) -> str:
     preview_chars = tool_result_preview_chars()
-    if preserve_full_result or len(raw_result) <= preview_chars:
-        return raw_result
-    preview = raw_result[:preview_chars]
+    visible = reference_embedded_binary(raw_result, tool_result_id) if reference_binary else raw_result
+    if preserve_full_result or min(len(raw_result), len(visible)) <= preview_chars:
+        return visible
+    offset = preview_chars
+    if reference_binary:
+        # 预览不能截在编码内部；续读从完整资源之后的原文位置开始。
+        for match in EMBEDDED_BINARY_RE.finditer(raw_result):
+            if match.start() < offset < match.end():
+                offset = match.end()
+                break
+    preview = raw_result[:offset]
+    if reference_binary:
+        preview = reference_embedded_binary(preview, tool_result_id)
     payload: Dict[str, Any] = {
         "tool_result_id": tool_result_id,
         "total_chars": len(raw_result),
         "truncated": True,
         "preview": preview,
-        "read_more": read_tool_result_hint(tool_result_id, len(preview)),
+        "read_more": read_tool_result_hint(tool_result_id, offset),
     }
     return json.dumps(payload, ensure_ascii=False)
 

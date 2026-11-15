@@ -38,6 +38,7 @@ from .start_service import (
 )
 from .types import (
     FINISHED_RUN_STATUSES,
+    RETRYABLE_RUN_STATUSES,
     RunStreamEvent,
     RunKind,
     RunRecord,
@@ -76,6 +77,7 @@ __all__ = [
     "RunWriterConflictError",
     "SubagentConcurrencyLimitError",
     "FINISHED_RUN_STATUSES",
+    "RETRYABLE_RUN_STATUSES",
     "fingerprint_run_request",
     "canonical_run_event",
     "canonical_journal_context",

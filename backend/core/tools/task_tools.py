@@ -29,19 +29,21 @@ def filter_task_tools_for_context(
     mode: TaskContextMode | str,
     *,
     has_active_task: bool,
+    allow_task_replacement: bool = False,
+    read_only: bool = False,
 ) -> list[Dict[str, Any]]:
     attached = normalize_context_mode(mode) == TaskContextMode.ATTACHED
     filtered: list[Dict[str, Any]] = []
     for tool in tools:
         name = str((tool.get("function") or {}).get("name") or "")
         if name in TASK_TOOL_NAMES:
-            if not attached:
+            if not attached or read_only:
                 continue
-            if has_active_task and name == "create_task":
+            if has_active_task and name == "create_task" and not allow_task_replacement:
                 continue
             if not has_active_task and name != "create_task":
                 continue
-        if name not in TASK_BOUND_RUN_TOOL_NAMES or (attached and has_active_task):
+        if name not in TASK_BOUND_RUN_TOOL_NAMES or (attached and has_active_task and not read_only):
             filtered.append(tool)
             continue
         filtered_tool = deepcopy(tool)
@@ -78,7 +80,11 @@ class ActiveTaskTool(BaseTool):
         self._task_service = task_service
 
     def _context(self, kwargs: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        return _runtime_context(kwargs)
+        context = _runtime_context(kwargs)
+        if context and context.get("task_conversation_id") and context["task_conversation_id"] != context["conversation_id"]:
+            # 监督者维护绑定执行对话的任务；运行编号仍属于侧栏，不能作为主对话的外键证据。
+            return {**context, "conversation_id": context["task_conversation_id"], "run_id": None}
+        return context
 
     def _validate_context(self, context: Optional[Dict[str, Any]]) -> Optional[str]:
         if context is None:
@@ -111,7 +117,14 @@ class CreateTaskTool(ActiveTaskTool):
 
     @property
     def description(self) -> str:
-        return "Create the conversation's single active task with ordered steps."
+        return (
+            "Create the conversation's single active task with concrete ordered steps. "
+            "The hierarchy has only two levels: stage -> concrete step. Group steps by their stage label; do not add intermediate groups or nest steps. "
+            "In supervised mode this is the bound executor's plan. Set replace=true to atomically revise an existing plan, "
+            "including its completed prefix and resume position. Supply evidence for retained completed or blocked steps; "
+            "the first unfinished step is the current position. Read the latest plan first. "
+            "Pause any running bound step before replanning. This changes the plan, not the persistent goal or its budget."
+        )
 
     def parameters_schema(self) -> Dict[str, Any]:
         return {
@@ -120,6 +133,7 @@ class CreateTaskTool(ActiveTaskTool):
             "properties": {
                 "title": {"type": "string", "description": "Short task title."},
                 "detail": {"type": "string", "description": "Optional task detail."},
+                "replace": {"type": "boolean", "description": "Explicitly revise the active plan using the task version from this model context; otherwise creation rejects an existing task."},
                 "steps": {
                     "type": "array",
                     "minItems": 1,
@@ -131,6 +145,9 @@ class CreateTaskTool(ActiveTaskTool):
                         "properties": {
                             "title": {"type": "string"},
                             "detail": {"type": "string"},
+                            "stage": {"type": "string", "description": "Major phase containing this concrete step."},
+                            "status": {"type": "string", "enum": ["pending", "blocked", "completed"], "description": "For replanning: preserve verified completed work or reopen it as pending. New plans start pending."},
+                            "evidence": {"type": "string", "description": "Required for completed or blocked steps when replanning; retain valid prior evidence and explain rework in detail."},
                         },
                         "required": ["title"],
                     },
@@ -145,6 +162,11 @@ class CreateTaskTool(ActiveTaskTool):
         if invalid:
             return invalid
         assert context is not None
+        replacing = bool(kwargs.get("replace", False))
+        if replacing:
+            stale = self._validate_task_version(context)
+            if stale:
+                return stale
         try:
             task = await self._task_service.create_task(
                 conversation_id=str(context["conversation_id"]),
@@ -153,16 +175,21 @@ class CreateTaskTool(ActiveTaskTool):
                 steps=kwargs.get("steps") if isinstance(kwargs.get("steps"), list) else [],
                 created_by_run_id=str(context.get("run_id") or "") or None,
                 tool_call_id=str(context.get("tool_call_id") or "") or None,
+                replace_existing=replacing,
+                expected_generation=context.get("task_generation_id"),
+                expected_revision=context.get("task_revision"),
             )
         except ValueError as exc:
             return _error("invalid_arguments", str(exc))
+        except ActiveTaskNotFoundError as exc:
+            return _error("active_task_not_found", str(exc))
         except ActiveTaskConflictError as exc:
-            return _error("active_task_exists", str(exc))
+            return _error("task_context_stale" if replacing else "active_task_exists", str(exc))
         return _json({
             "status": "active",
             "task": task.public_dict(),
             "task_outcome": _task_outcome_dict(TaskOutcome(
-                kind="task_created",
+                kind="task_replanned" if replacing else "task_created",
                 task_status=TaskLifecycleStatus.ACTIVE,
                 task_snapshot=TaskStateSnapshot.from_task(task),
             )),

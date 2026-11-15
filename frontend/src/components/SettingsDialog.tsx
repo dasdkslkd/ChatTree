@@ -7,7 +7,7 @@ import {
 } from '@/components/ui/dialog';
 import {
   Settings, StickyNote, Server, Wrench, Link2,
-  Sparkles, Bot, Package, MessageSquare, FolderOpen, Terminal, HardDrive, Coins, Brain, Palette,
+  Sparkles, Bot, Package, MessageSquare, FolderOpen, Terminal, HardDrive, Coins, Brain, Palette, FlaskConical,
 } from 'lucide-react';
 import { useNavigationStore, type SettingsSection } from '../store/navigationStore';
 import { AppearanceSection } from './settings/sections/appearance';
@@ -22,6 +22,7 @@ import { PromptsSection } from './settings/sections/prompts';
 import { StorageSection } from './settings/sections/storage';
 import { UsageStatsSection } from './settings/sections/usage_stats';
 import { MemorySection } from './settings/sections/memory';
+import { ExperimentalSection } from './settings/sections/experimental';
 
 const SETTINGS_NAV: { key: SettingsSection; label: string; icon: typeof Settings; group: string }[] = [
   { key: 'appearance', label: '外观', icon: Palette, group: '应用' },
@@ -38,6 +39,7 @@ const SETTINGS_NAV: { key: SettingsSection; label: string; icon: typeof Settings
   { key: 'prompts', label: '提示词', icon: StickyNote, group: '应用' },
   { key: 'storage', label: '存储', icon: HardDrive, group: '应用' },
   { key: 'usage_stats', label: '用量统计', icon: Coins, group: '应用' },
+  { key: 'experimental', label: '实验性功能', icon: FlaskConical, group: '应用' },
 ];
 
 interface SettingsDialogProps {
@@ -134,6 +136,7 @@ export function SettingsPageView({ defaultSection = 'providers' }: { defaultSect
         {section === 'prompts' && <PromptsSection />}
         {section === 'storage' && <StorageSection />}
         {section === 'usage_stats' && <UsageStatsSection />}
+        {section === 'experimental' && <ExperimentalSection />}
       </div>
     </div>
   );

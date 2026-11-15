@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..config.types import Message, Role
 from ..persistence.blob_store import BlobStore
 from ..runs.projector import is_prune_summary_run, load_node_run_records, resolve_text
+from .tool_result_format import reference_embedded_binary
 
 
 BLOCKING_PLAN_TOOLS = {"ask_user_question", "exit_plan_mode"}
@@ -291,6 +292,13 @@ def tool_history_by_node(
                 call_id = str(call["tool_call_id"])
                 name = str(call["name"])
                 output = str(result["output"])
+                arguments = resolve_text(call["arguments"], blobs)
+                # 未生成过预览的历史结果，其原文就是 output；已有预览不改写原文偏移。
+                visible = output
+                if not result.get("raw_ref") and not (
+                    name == "read" and _tool_result_payload(arguments).get("tool_result_id")
+                ):
+                    visible = reference_embedded_binary(output, str(result["result_id"]))
                 pairs.append((
                     Message({
                         "id": assistant_id,
@@ -306,7 +314,7 @@ def tool_history_by_node(
                             "type": "function",
                             "function": {
                                 "name": name,
-                                "arguments": resolve_text(call["arguments"], blobs),
+                                "arguments": arguments,
                             },
                         }],
                     }),
@@ -314,7 +322,7 @@ def tool_history_by_node(
                         "id": str(result["result_id"]),
                         "role": Role.TOOL,
                         "content": output,
-                        "model_visible_content": output,
+                        "model_visible_content": visible,
                         "name": name,
                         "tool_call_id": call_id,
                         "tool_result_id": str(result["result_id"]),

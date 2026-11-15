@@ -7,6 +7,7 @@ export const TOOL_PERMISSION_MODE_OPTIONS: { value: ToolPermissionMode; label: s
   { value: 'modify_only', label: '修改前询问', description: '读取自动执行，修改需确认' },
   { value: 'ask_always', label: '总是询问', description: '每次工具调用都需确认' },
   { value: 'plan', label: '计划模式', description: '仅允许只读规划工具' },
+  { value: 'supervised', label: '监督执行（实验）', description: '侧栏监督规划，主对话持续执行；发送后锁定模式并禁用分支' },
 ];
 
 export type ToolPermissionDraft = {
@@ -17,6 +18,7 @@ export type ToolPermissionDraft = {
 export const DEFAULT_TOOL_PERMISSION_MODE: ToolPermissionMode = 'auto_approve';
 
 export function normalizeToolPermissionMode(value: unknown): ToolPermissionMode | undefined {
+  if (value === 'supervised') return 'supervised';
   if (value === 'full_allow') return 'full_allow';
   if (value === 'auto_approve' || value === 'auto' || value === 'bypass_permissions') return 'auto_approve';
   if (value === 'modify_only' || value === 'ask_on_modify' || value === 'modify') return 'modify_only';

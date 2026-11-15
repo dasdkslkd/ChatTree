@@ -21,6 +21,13 @@ DEFAULT_MODEL_TRANSPORT = {
     'retry_jitter_fraction': 0.2,
 }
 
+DEFAULT_SUPERVISION_CONFIG = {
+    'turn_finished': True,
+    'goal_stopped': True,
+    'timed_review': True,
+    'review_interval_seconds': 300,
+}
+
 
 def normalize_model_transport(value: Dict[str, Any]) -> Dict[str, float | int]:
     if set(value) != set(DEFAULT_MODEL_TRANSPORT):
@@ -92,6 +99,8 @@ class Config:
                 data = self._fresh_config()
                 self._save_data(data)
             data['model_transport'] = normalize_model_transport(data['model_transport'])
+            experimental = data.setdefault('experimental', {})
+            experimental['supervision'] = {**DEFAULT_SUPERVISION_CONFIG, **experimental.get('supervision', {})}
             normalized_projects = normalize_projects_config(data.get('projects'))
             memory = data.get('memory') if isinstance(data.get('memory'), dict) else {}
             normalized_memory = {'enabled': memory.get('enabled', True) is not False}
@@ -118,6 +127,7 @@ class Config:
             'default_thinking_enabled': None,
             'context_window': None,
             'subagent': {'provider_id': None, 'model_id': None, 'compact_threshold': None},
+            'experimental': {'supervision': dict(DEFAULT_SUPERVISION_CONFIG)},
             'model_transport': dict(DEFAULT_MODEL_TRANSPORT),
             'dev_environment': {},
             'projects': {},

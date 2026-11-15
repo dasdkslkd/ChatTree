@@ -111,7 +111,8 @@ from ..prompts.runtime_context import (
     runtime_prompt_context,
     selected_system_prompt,
 )
-from ..prompts.types import RuntimePromptContext, request_time_message
+from ..prompts.types import PromptSection, RuntimePromptContext, request_time_message
+from ..prompts.catalog import load_prompt_template
 from ..slash import (
     SlashCommandDispatcher,
     SlashDispatchKind,
@@ -303,6 +304,8 @@ class ChatManager:
                 "multi_agent_mode": row.get("multi_agent_mode") or "explicit_request_only",
                 "workspace": workspace,
                 "sidebar_parent_id": _tool_result_payload(row.get("settings_json")).get("sidebar_parent_id"),
+                "supervised": bool(_tool_result_payload(row.get("settings_json")).get("supervised")),
+                "supervision_locked": bool(_tool_result_payload(row.get("settings_json")).get("supervision_locked")),
             },
             "nodes": nodes,
             "root_node_id": row.get("root_node_id"),
@@ -378,6 +381,7 @@ class ChatManager:
         workspace: Optional[Dict[str, Any]] = None,
         multi_agent_mode: Optional[str] = None,
         sidebar_parent_id: Optional[str] = None,
+        supervised: bool = False,
         focus: bool = True,
     ) -> Conversation:
         """
@@ -389,6 +393,7 @@ class ChatManager:
             build_default_workspace(cfg.data if isinstance(cfg.data, dict) else None),
         )
         conversation = Conversation(title=title, workspace=workspace_context)
+        conversation.metadata["supervised"] = supervised
         if sidebar_parent_id is not None:
             conversation.metadata["sidebar_parent_id"] = sidebar_parent_id
         conversation.metadata["multi_agent_mode"] = self._normalize_multi_agent_mode(
@@ -703,13 +708,14 @@ class ChatManager:
         )
         custom_prompt, custom_mode = selected_system_prompt(conversation)
         is_sidebar = bool(conversation.metadata.get("sidebar_parent_id"))
+        is_supervisor = is_sidebar and bool(conversation.metadata.get("supervised"))
         latest_user_content = self._latest_user_content(conversation)
         built_messages = PromptBuilder(self._scoped_capability_registry(conversation)).build(
             PromptBuildRequest(
                 base_messages=base_messages,
-                active_skill_names=[] if is_sidebar else skill_names,
+                active_skill_names=[] if is_sidebar and not is_supervisor else skill_names,
                 include_core_prompt=not is_sidebar,
-                include_available_capabilities=not is_sidebar,
+                include_available_capabilities=not is_sidebar and not conversation.metadata.get("supervised"),
                 runtime_context=runtime_prompt_context(
                     "main",
                     conversation,
@@ -724,8 +730,12 @@ class ChatManager:
                     plan_ledger=getattr(self, "plan_ledger", None),
                     plan_session=plan_session,
                 ),
-                extra_sections=[] if is_sidebar else workspace_prompt_sections(conversation, self.memory_store),
-                custom_system_prompt=custom_prompt,
+                extra_sections=(
+                    [PromptSection(name="supervisor", role="system", content=load_prompt_template("supervisor"), priority=10),
+                     *workspace_prompt_sections(conversation, self.memory_store)] if is_supervisor
+                    else [] if is_sidebar else workspace_prompt_sections(conversation, self.memory_store)
+                ),
+                custom_system_prompt=None if is_supervisor else custom_prompt,
                 custom_system_prompt_mode=custom_mode,
             )
         )
@@ -1002,7 +1012,8 @@ class ChatManager:
                 meta = {}
             context_window = self._effective_context_window(meta.get("context_length"))
 
-        if not append_to_existing_node and slash_result.kind != SlashDispatchKind.SIDE_QUESTION:
+        # 固定双代理会话始终保持线性；自动压缩使用下方模型轮内的原位压缩。
+        if not preview.metadata.get("supervised") and not append_to_existing_node and slash_result.kind != SlashDispatchKind.SIDE_QUESTION:
             with profiler.span(
                 "chat.auto_compact_check",
                 conversation_id=conversation_id,
@@ -1070,6 +1081,8 @@ class ChatManager:
         requested_tool_permission_mode: Optional[str],
         active_plan_permission_mode: Optional[str],
     ) -> PermissionMode:
+        if conversation.metadata.get("supervised"):
+            return "full_allow" if conversation.metadata.get("sidebar_parent_id") else "auto_approve"
         parent_tool_permission_mode = conversation.nodes[parent_node_id].get(
             "tool_permission_mode"
         )
@@ -1209,23 +1222,25 @@ class ChatManager:
             usage_info = estimated_usage(tokens_used)
         tokens_used = usage_total(usage_info, tokens_used)
         completion_timestamp = int(time())
-        async with self._lock_for(conversation_id):
-            latest = self.get_conversation(conversation_id)
-            if latest is not None and new_node["id"] in latest.nodes:
-                latest_node = latest.nodes[new_node["id"]]
-                latest_node["tool_permission_mode"] = new_node.get("tool_permission_mode")
-                self._set_conversation_model_metadata(
-                    latest,
-                    provider_id=target_provider,
-                    model_id=target_model,
-                )
-                self._update_token_stats_for_conversation(latest, target_provider, tokens_used)
-                latest.metadata["updated_at"] = max(
-                    int(latest.metadata.get("updated_at") or 0),
-                    completion_timestamp,
-                )
-                self.chat_repository.save(latest)
-        self._active_controllers.pop(new_node["id"], None)
+        try:
+            async with self._lock_for(conversation_id):
+                latest = self.get_conversation(conversation_id)
+                if latest is not None and new_node["id"] in latest.nodes:
+                    latest_node = latest.nodes[new_node["id"]]
+                    latest_node["tool_permission_mode"] = new_node.get("tool_permission_mode")
+                    self._set_conversation_model_metadata(
+                        latest,
+                        provider_id=target_provider,
+                        model_id=target_model,
+                    )
+                    self._update_token_stats_for_conversation(latest, target_provider, tokens_used)
+                    latest.metadata["updated_at"] = max(
+                        int(latest.metadata.get("updated_at") or 0),
+                        completion_timestamp,
+                    )
+                    self.chat_repository.save(latest)
+        finally:
+            self._active_controllers.pop(new_node["id"], None)
 
     async def send_message_stream(
         self,
@@ -1419,11 +1434,16 @@ class ChatManager:
             permission_mode=new_node.get("tool_permission_mode") or "default",
         )
         if preview.metadata.get("sidebar_parent_id"):
+            from .supervision import SUPERVISOR_TOOLS
             exposure_context = ToolExposureContext(
                 run_kind="sidebar",
                 permission_mode=new_node.get("tool_permission_mode") or "default",
-                allowed_tools=(*SIDEBAR_TOOLS, "read", "web"),
+                allowed_tools=SUPERVISOR_TOOLS if preview.metadata.get("supervised") else (*SIDEBAR_TOOLS, "read", "web"),
+                task_tools=tuple(TASK_TOOL_NAMES) if preview.metadata.get("supervised") else (),
             )
+        elif preview.metadata.get("supervised"):
+            from .supervision import EXECUTOR_FORBIDDEN_TOOLS
+            exposure_context = replace(exposure_context, disallowed_tools=(*exposure_context.disallowed_tools, *EXECUTOR_FORBIDDEN_TOOLS))
         available_tools = self._get_openai_tools_for_workspace(workspace_context, exposure_context)
         tools = None
         max_tool_rounds = 9999
@@ -1435,7 +1455,8 @@ class ChatManager:
             "anchor_node_id": new_node["id"],
             "node_id": new_node["id"],
             "task_summary": model_content[:160],
-            "task_context_mode": new_node.get("task_context_mode") or TaskContextMode.ATTACHED.value,
+            "task_context_mode": task_turn_context.mode.value,
+            "task_conversation_id": preview.metadata.get("sidebar_parent_id") if preview.metadata.get("supervised") and preview.metadata.get("sidebar_parent_id") else conversation_id,
             "permission_mode": new_node.get("tool_permission_mode") or "default",
             "task_generation_id": task_turn_context.generation_id,
             "task_revision": task_turn_context.revision,
@@ -1540,6 +1561,10 @@ class ChatManager:
                     assistant_message_id = str(uuid.uuid4())
                     pending_terminal_chunks.clear()
                     loop_finished = False
+                # 每次模型调用都从同一任务源刷新，包括监督者在执行途中重排的阶段和进展。
+                self._refresh_task_turn_context(
+                    run_context=tool_run_context, turn_context=task_turn_context, conversation_id=conversation_id,
+                )
                 if run_id and self.run_manager:
                     mode = self.run_manager.get_run(run_id)["metadata"]["permission_mode"]
                     new_node["tool_permission_mode"] = mode
@@ -1554,6 +1579,8 @@ class ChatManager:
                         multi_agent_mode=multi_agent_mode,
                         permission_mode=new_node.get("tool_permission_mode") or "default",
                         task_turn_context=task_turn_context,
+                        allow_task_replacement=bool(preview.metadata.get("supervised") and preview.metadata.get("sidebar_parent_id")),
+                        task_read_only=bool(preview.metadata.get("supervised") and not preview.metadata.get("sidebar_parent_id")),
                     ) or None
 
                 round_content_buffer = text_buffers.enter_context(SpooledTemporaryFile(
@@ -1630,6 +1657,16 @@ class ChatManager:
                         if context_estimate is None
                         else usage_total(context_usage) + max(live_context_input_tokens - context_estimate, 0)
                     )
+                fresh_supervised_turn = not model_round_index and not append_to_existing_node and preview.metadata.get("supervised")
+                current_inputs = []
+                if fresh_supervised_turn:
+                    if not images_replaced:
+                        live_context_input_tokens = max(live_context_input_tokens, self._current_context_tokens(prompt_conversation))
+                    prior_messages = _canonical_messages_by_node(self.chat_repository, conversation_id, [current_node_id]).get(current_node_id, [])
+                    if prior_messages:
+                        # 原位压缩旧历史，本轮新要求仍原样排在摘要之后。
+                        current_inputs = [message for message in messages if (message.get("metadata") or {}).get("input_source") == "user_input"]
+                        last_pre_compact_message_id = prior_messages[-1]["id"]
                 # 每次普通模型请求前都检查，包括首次发送和失败后的恢复。
                 auto_result = await self._auto_compact_if_needed(
                     conversation_id,
@@ -1640,13 +1677,14 @@ class ChatManager:
                     created_by_run_id=run_id,
                     context_tokens=live_context_input_tokens,
                     stream_controller=controller,
-                    context_messages=messages,
+                    context_messages=[message for message in messages if message not in current_inputs] if fresh_supervised_turn else messages,
                     tools=tools,
                     last_pre_compact_message_id=last_pre_compact_message_id,
                 )
                 if auto_result["was_compacted"]:
                     compact_result = auto_result["result"]
                     messages = compact_result["messages"]
+                    messages.extend(current_inputs)
                     usage_info = add_usage(usage_info, {"total_tokens": compact_result["tokens_used"]})
                     tokens_used = usage_total(usage_info)
                     context_usage = None
@@ -2280,8 +2318,11 @@ class ChatManager:
                     tuple[Dict[str, Any], asyncio.Future[None] | None]
                 ] = asyncio.Queue()
                 round_run_context = dict(tool_run_context)
+                tool_events_open = True
 
                 async def emit_tool_event(event: Dict[str, Any]):
+                    if not tool_events_open:
+                        return
                     ack = (
                         asyncio.get_running_loop().create_future()
                         if event.get("event_type") in {
@@ -2433,6 +2474,8 @@ class ChatManager:
                             tool_messages = await execute_task
                             break
                 finally:
+                    # 消费者退出后不再等待事件确认，未封存调用由运行结束流程统一处理。
+                    tool_events_open = False
                     if not event_get_task.done():
                         event_get_task.cancel()
                         with suppress(asyncio.CancelledError):
@@ -2520,6 +2563,8 @@ class ChatManager:
             if conversation is None:
                 raise ValueError("主对话已删除")
             is_user = source_conversation_id is None
+            if is_user and conversation.metadata.get("supervised") and not conversation.metadata.get("sidebar_parent_id"):
+                raise ValueError("实验模式的任务和纠偏请先交给监督者")
             run = self.run_manager.get_run(expected_run_id)
             if not run or run["conversation_id"] != conversation_id or run["kind"] != "chat":
                 raise ValueError("目标不是本对话的主运行")
@@ -2558,7 +2603,7 @@ class ChatManager:
             ))
             if not events:
                 raise ValueError("主对话已经结束，未发送引导")
-            if is_user:
+            if is_user or conversation.metadata.get("supervised"):
                 controller.input_received.set()
             return {"message_id": payload["message_id"], "run_id": run_id, "status": "accepted"}
 
@@ -2633,6 +2678,9 @@ class ChatManager:
         mode = normalize_context_mode(self._current_node_task_context_mode(conversation))
         task = None
         conversation_id = str(((conversation.metadata if conversation is not None else {}) or {}).get("id") or "")
+        if conversation is not None and conversation.metadata.get("supervised"):
+            mode = TaskContextMode.ATTACHED
+            conversation_id = conversation.metadata.get("sidebar_parent_id") or conversation_id
         task_service = getattr(self, "task_service", None)
         if mode == TaskContextMode.ATTACHED and conversation_id and task_service is not None:
             task = task_service.get_active_task_snapshot(conversation_id)
@@ -2824,6 +2872,8 @@ class ChatManager:
         multi_agent_mode: str,
         permission_mode: str,
         task_turn_context: TaskTurnContext,
+        allow_task_replacement: bool = False,
+        task_read_only: bool = False,
     ) -> List[Dict[str, Any]]:
         filtered = self._filter_agent_tools_for_mode(tools, multi_agent_mode)
         filtered = self._filter_plan_tools_for_mode(filtered, permission_mode)
@@ -2831,6 +2881,8 @@ class ChatManager:
             filtered,
             task_turn_context.mode,
             has_active_task=task_turn_context.current_task is not None,
+            allow_task_replacement=allow_task_replacement,
+            read_only=task_read_only,
         )
 
     def _refresh_task_turn_context(
@@ -2839,8 +2891,8 @@ class ChatManager:
         run_context: Optional[Dict[str, Any]],
         turn_context: Optional[TaskTurnContext],
         conversation_id: Optional[str],
-        tool_call: Dict[str, Any],
-        tool_message: Message,
+        tool_call: Optional[Dict[str, Any]] = None,
+        tool_message: Optional[Message] = None,
     ) -> None:
         if (
             run_context is None
@@ -2850,8 +2902,8 @@ class ChatManager:
             or self.task_service is None
         ):
             return
-        outcome = self._task_outcome_from_tool_execution(tool_call, tool_message)
-        task = self.task_service.get_active_task_snapshot(conversation_id)
+        outcome = self._task_outcome_from_tool_execution(tool_call, tool_message) if tool_call is not None and tool_message is not None else None
+        task = self.task_service.get_active_task_snapshot(run_context.get("task_conversation_id") or conversation_id)
         turn_context.refresh(task, outcome)
         run_context["task_generation_id"] = turn_context.generation_id
         run_context["task_revision"] = turn_context.revision
@@ -4132,6 +4184,7 @@ class ChatManager:
         result = format_persisted_tool_result(
             raw_result=raw_result,
             tool_result_id=tool_result_id,
+            reference_binary=not (name == "read" and (arguments or {}).get("tool_result_id")),
             preserve_full_result=(
                 name == "read_main_conversation"
                 or (name == "read" and read_has_explicit_length(arguments or {}))

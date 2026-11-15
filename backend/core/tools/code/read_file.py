@@ -24,7 +24,11 @@ class ReadFileTool(common._CodeTool):
             "Choose exactly one input: path, "
             "non-empty targets, attachment_id, or tool_result_id. Use this instead of shell for cat/head/tail/type/Get-Content/sed. "
             "File reads return numbered lines by default. Explicit read lengths are returned in full "
-            "without tool-result preview or round-budget truncation; omitted lengths use default limits."
+            "without tool-result preview or round-budget truncation; omitted lengths use default limits. "
+            "Embedded base64 data URLs are shown as references, leaving surrounding source intact. "
+            "Each reference gives tool_result_id, offset and length in the saved original tool result. "
+            "Use tool_result_id with offset and a bounded limit to read the original encoding when needed; "
+            "these raw-result reads are not replaced again. Keep reference markers out of file edits."
         )
 
     def parameters_schema(self) -> Dict[str, Any]:
@@ -199,6 +203,15 @@ class ReadFileTool(common._CodeTool):
             )
         except KeyError:
             result = None
+        if result is None:
+            with repository.persistence.connect() as conn:
+                parent = conn.execute(
+                    "SELECT json_extract(settings_json, '$.sidebar_parent_id') FROM conversations "
+                    "WHERE id = ? AND json_extract(settings_json, '$.supervised') = 1 AND deleted_at IS NULL",
+                    (conversation_id,),
+                ).fetchone()
+            if parent and parent[0]:
+                result = repository.get_tool_result_slice(parent[0], tool_result_id, offset=offset, limit=limit)
         if result is None:
             return common._error("not_found", "tool result not found", tool_result_id=tool_result_id)
         payload = {

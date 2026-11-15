@@ -7,6 +7,7 @@ from typing import Any, Protocol
 from .events import decode_record_row, validate_record_rows
 from .idempotency import RunIdempotencyConflictError
 from .projector import project_run
+from .types import RETRYABLE_RUN_STATUSES
 
 
 class RunRepository(Protocol):
@@ -156,8 +157,8 @@ class MemoryRunRepository:
     def reactivate_run(self, run_id: str) -> None:
         with self._lock:
             run = self.get_run(run_id)
-            if run is None or run.get("status") not in {"failed", "cancelled"}:
-                raise ValueError("only a failed or cancelled run can be retried")
+            if run is None or run.get("status") not in RETRYABLE_RUN_STATUSES:
+                raise ValueError("只能重试失败、已取消或已中断的运行")
             self._runs[run_id]["committed_at"] = None
 
     def commit_records(self, run_id: str, rows: list[list[Any]]) -> dict[str, Any]:

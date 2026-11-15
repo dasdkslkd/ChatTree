@@ -198,6 +198,9 @@ def test_task_tool_schemas_expose_only_public_arguments():
 
     assert set(manager.tools) == {"create_task", "set_task_step", "cancel_task"}
     assert manager.tools["create_task"].parameters_schema()["required"] == ["title", "steps"]
+    step_schema = manager.tools["create_task"].parameters_schema()["properties"]["steps"]["items"]
+    assert set(step_schema["properties"]) == {"title", "detail", "stage", "status", "evidence"}
+    assert step_schema["additionalProperties"] is False
     assert manager.tools["set_task_step"].parameters_schema()["required"] == ["step", "status", "evidence"]
     assert manager.tools["set_task_step"].description == SET_TASK_STEP_DESCRIPTION
     for tool in manager.tools.values():

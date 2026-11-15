@@ -8,11 +8,12 @@ from typing import Any
 from backend.core.transcript import TranscriptAssembler
 
 from .base import BaseTool
+from .item_history import ItemHistory
 from .security.capabilities import ToolCapability
 
 
 def serialize_history(payload: dict[str, Any], budget: int = 8000) -> str:
-    """优先保留回答；只裁剪文本字段，保持编号、分页与结构完整。"""
+    """保留轮次、工具引用和分页，优先裁剪文本而不是删除执行证据。"""
     def encode(value):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -20,26 +21,30 @@ def serialize_history(payload: dict[str, Any], budget: int = 8000) -> str:
     if len(encoded.encode("utf-8")) <= budget:
         return encoded
     payload["truncated"] = True
-    for turn in payload["turns"]:
-        answers = [item for item in turn["items"] if item["type"] == "agentMessage"]
-        turn["items"] = answers[-1:]
-        turn["truncated"] = True
 
     def shorten(value, length):
         if isinstance(value, dict):
             result = {}
+            truncated = False
             for key, item in value.items():
                 if key in {"text", "title", "preview", "arguments", "message", "plan"} and isinstance(item, str):
                     result[key] = item[:length]
                     if len(item) > length:
-                        result["truncated"] = True
+                        truncated = True
                 else:
                     result[key] = shorten(item, length)
+            if truncated:
+                result["truncated"] = True
             return result
         if isinstance(value, list):
             return [shorten(item, length) for item in value]
         return value
 
+    if len(encode(shorten(payload, 0)).encode("utf-8")) > budget:
+        for turn in payload["turns"]:
+            answers = [item for item in turn["items"] if item["type"] == "agentMessage"]
+            turn["items"] = answers[-1:]
+            turn["truncated"] = True
     low, high, fitted = 0, budget, None
     while low <= high:
         length = (low + high) // 2
@@ -57,10 +62,14 @@ def serialize_history(payload: dict[str, Any], budget: int = 8000) -> str:
 class ReadMainConversationTool(BaseTool):
     name = "read_main_conversation"
     description = (
-        "按轮次读取关联主对话的最新结构化历史，包括正在生成的文字、工具调用和运行状态。"
-        "只有 1 个活动聊天运行时读取该运行的目标节点；没有活动运行或多个分支同时运行时读取界面选中的分支。"
-        "回答当前进展或行为原因前必须重新调用。轮次从新到旧返回，轮内按原顺序排列；"
-        "使用 page.nextCursor 继续读取更早轮次。默认不返回工具输出，可通过 includeOutputs 请求。"
+        "Read the bound main conversation before judging progress. Follow its sole active chat run; "
+        "when multiple chats are active or none is active, read the selected branch. Supervisors get compact item pages, "
+        "starting at the latest turn, in chronological order; no reasoning or per-item identifiers. User text is verbatim. "
+        "Tool keys name tools; omitted state/error means the call returned, not task acceptance. Command out is a preview. "
+        "Use page.cursor: next continues, current with view=detail expands, newer (compact only) reads new/updated work, "
+        "older reads the prior turn. Filter by tool/match/kind/turn. Follow the cursor to finish split text; "
+        "changed streaming text must be reopened. Pages are limited to 8000 bytes. "
+        "Ordinary sidebars default to the legacy turn view with page.nextCursor and optional output previews."
     )
     capabilities = {ToolCapability.READ_ONLY, ToolCapability.PARALLEL_SAFE}
 
@@ -72,6 +81,13 @@ class ReadMainConversationTool(BaseTool):
                 "turnLimit": {"type": "integer", "minimum": 1, "maximum": 10, "description": "读取轮数，默认 1。"},
                 "includeOutputs": {"type": "boolean", "description": "是否返回工具结果预览，默认否。"},
                 "maxOutputCharsPerItem": {"type": "integer", "minimum": 0, "maximum": 20000, "description": "每项工具输出的字符上限，默认 2000。"},
+                "view": {"type": "string", "enum": ["compact", "detail"], "description": "实验监督默认 compact；detail 用同一工具展开原始参数和结果。普通侧栏未指定时保留原有按轮读取。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "条目页大小，默认 20，实际还受整页预算限制。"},
+                "direction": {"type": "string", "enum": ["next", "current", "newer", "older"], "description": "条目游标方向；newer 返回新增和更新，未读完时继续使用 newer。"},
+                "tool": {"type": "string", "description": "只读取指定工具的调用。"},
+                "match": {"type": "string", "description": "匹配原文、文件路径或命令参数中的子串。"},
+                "kind": {"type": "string", "enum": ["user", "note", "answer", "tool", "event"]},
+                "turn": {"type": "integer", "minimum": 0, "description": "无游标时选择轮次，0 为最新轮，1 为上一轮。"},
             },
         }
 
@@ -91,6 +107,12 @@ class ReadMainConversationTool(BaseTool):
         main_runs = [run for run in runs if run["kind"] == "chat" and run.get("target_node_id")]
         if len(main_runs) == 1:
             parent = {**parent, "current_node_id": main_runs[0]["target_node_id"]}
+        if json.loads(sidebar["settings_json"]).get("supervised") or kwargs.get("view"):
+            item_context = {**context, "history_commands": {
+                run["run_id"]: {"run": run, **chat_manager.run_manager.timeline_snapshot(run["run_id"])}
+                for run in runs if run["kind"] == "command"
+            }}
+            return await asyncio.to_thread(ItemHistory(item_context, parent, streams, runs).read, dict(kwargs))
         return await asyncio.to_thread(self._execute_sync, dict(kwargs), parent, streams, runs)
 
     def _execute_sync(self, kwargs, parent, streams, runs) -> str:
@@ -120,6 +142,7 @@ class ReadMainConversationTool(BaseTool):
                             call = {"type": "toolCall", "id": block["tool_call_id"], "name": block["tool_name"],
                                     "arguments": block["args_preview"][:2000], "status": block["status"]}
                             if kwargs.get("includeOutputs", False) and block.get("tool_result_id"):
+                                call["tool_result_id"] = block["tool_result_id"]
                                 result = chat_manager.run_manager.repository.get_tool_result_slice(
                                     parent_id, block["tool_result_id"], offset=0, limit=max(1, output_limit),
                                 )
@@ -157,7 +180,7 @@ class NotifyMainConversationTool(BaseTool):
         return {"type": "object", "additionalProperties": False,
                 "properties": {
                     "message": {"type": "string", "minLength": 1, "description": "用户要求转达的方向、约束或纠正。"},
-                    "expectedRunId": {"type": "string", "minLength": 1, "description": "最新读取结果 thread.activeRuns 中当前主运行的编号，变化时发送失败。"},
+                    "expectedRunId": {"type": "string", "minLength": 1, "description": "普通侧栏从 thread.activeRuns 读取，实验监督者从 supervise status 的 active_runs 读取；必须是当前执行主运行，变化时发送失败。"},
                 }, "required": ["message", "expectedRunId"]}
 
     async def execute(self, **kwargs) -> str:

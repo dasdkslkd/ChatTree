@@ -57,8 +57,11 @@ def _parse_task_etag(value: Optional[str]) -> tuple[str, int]:
 
 
 class TaskStepRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
     title: str
     detail: Optional[str] = None
+    stage: str = ""
 
 
 class CreateTaskRequest(BaseModel):

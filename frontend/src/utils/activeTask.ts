@@ -27,6 +27,7 @@ export type TaskPanelStepItem = {
   title: string;
   statusLabel: string;
   running: boolean;
+  stageHeading: string;
 };
 
 export type TaskPanelItem = {
@@ -48,14 +49,15 @@ export function createTaskPanelItem(task: ActiveTaskRecord | null): TaskPanelIte
     task,
     title: compactTaskTitle(task),
     statusLabel: taskStatusLabel(stopping ? 'stopping' : running ? 'running' : task.status),
-    progressText: `${completed}/${task.steps.length} 步`,
+    progressText: `${completed}/${task.steps.length} 步${task.current_step ? ` · 当前：第 ${task.current_step} 步` : ''}`,
     running,
     stopping,
-    steps: task.steps.map((step) => ({
+    steps: task.steps.map((step, index) => ({
       step,
       title: compactText(step.title || step.detail || `步骤 ${step.position}`, 100),
       statusLabel: taskStatusLabel(step.status),
       running: running && task.active_step === step.position,
+      stageHeading: step.stage && task.steps[index - 1]?.stage !== step.stage ? step.stage : '',
     })),
   };
 }

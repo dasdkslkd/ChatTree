@@ -349,6 +349,13 @@ class ToolManager:
         event_sink: Optional[Any] = None,
     ) -> str | list[Dict[str, Any]]:
         """Execute a tool by exposed name."""
+        if self.chat_repository is not None and runtime_context and runtime_context.get("conversation_id"):
+            from backend.core.chat.supervision import check_supervision_tool
+            row = self.chat_repository.get_conversation(runtime_context["conversation_id"])
+            try:
+                check_supervision_tool(json.loads(row["settings_json"] or "{}"), name, arguments)
+            except ValueError as exc:
+                return json.dumps({"error": str(exc)}, ensure_ascii=False)
         if not self._filter.is_allowed(name):
             return json.dumps({"error": f"Tool '{name}' is disabled"}, ensure_ascii=False)
         arguments = normalize_tool_arguments(name, arguments)

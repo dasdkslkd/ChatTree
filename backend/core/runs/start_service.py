@@ -227,7 +227,7 @@ class RunStartCoordinator:
             if not barrier.future.done():
                 barrier.future.set_result(record)
             return RunStartResult(record, created)
-        except (RunIdempotencyConflictError, SubagentConcurrencyLimitError) as exc:
+        except (RunIdempotencyConflictError, SubagentConcurrencyLimitError, RunStartValidationError) as exc:
             if isinstance(exc, RunIdempotencyConflictError):
                 barrier.run_id = exc.existing_run_id
             if not barrier.future.done():

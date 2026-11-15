@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import json
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -8,7 +10,7 @@ from uuid import uuid4
 import pytest
 
 from backend.api.routes.messages import RunEventBatcher
-from backend.core.chat.canonical_reader import messages_by_node
+from backend.core.chat.canonical_reader import messages_by_node, tool_history_by_node
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.chat.tool_result_format import apply_round_tool_result_budget
 from backend.core.config.types import Message
@@ -553,6 +555,52 @@ def test_read_explicit_lengths_survive_default_and_model_result_limits(tmp_path,
     assert default_visible["content"] != default_raw
     assert "Explicit read lengths" in tool.description
     assert "returned in full" in tool.parameters_schema()["properties"]["limit"]["description"]
+
+
+@pytest.mark.parametrize("legacy_output", [False, True])
+def test_embedded_binary_references_survive_active_completed_and_raw_reads(tmp_path, legacy_output):
+    async def scenario():
+        persistence, chat, _journal, manager, conversation_id, node_id = _runtime(tmp_path)
+        run = await _active_tool_run(manager, conversation_id, node_id)
+        uri = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 128).decode("ascii")
+        raw = json.dumps({"content": f'<img src="{uri}">\n保留代码'}, ensure_ascii=False)
+        chat_manager = ChatManager.__new__(ChatManager)
+        message = chat_manager._model_visible_tool_message(
+            Message({"content": raw}), name="read", conversation_id=conversation_id,
+            node_id=node_id, tool_call_id="call-recovery", arguments={"path": "page.html", "line_count": 2},
+        )
+        result_id = message["tool_result_id"]
+        await manager.append_event(run.run_id, canonical_run_record("tool_execution_started", {"ref": 0, "started_at": 2.0}))
+        await manager.append_event(run.run_id, canonical_run_record("tool_result_committed", {
+            "ref": 0, "result_id": result_id, "status": "completed", "created_at": 3.0,
+            "output": raw if legacy_output else message["content"],
+            **({} if legacy_output else {"raw_ref": manager.blob_reference(raw)}),
+        }))
+        repository = SQLiteRunRepository(persistence)
+        tool = ReadFileTool(CodeToolConfig.from_dict({"workspace_roots": [str(tmp_path)]}))
+        for completed in (False, True):
+            if completed:
+                await manager.append_event(run.run_id, _message(
+                    manager, message_id="assistant-final", role="assistant", content="完成", round_index=1,
+                ))
+                await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+                chat = ChatRepository(persistence)
+                repository = SQLiteRunRepository(persistence)
+            replay = tool_history_by_node(chat, conversation_id, [node_id])[node_id][0][1]
+            assert replay["model_visible_content"] == message["content"]
+            assert replay["content"] == (raw if legacy_output else message["content"])
+            ref = re.search(r"offset=(\d+) length=(\d+)", replay["model_visible_content"])
+            offset, length = int(ref[1]), int(ref[2])
+            assert repository.get_tool_result_slice(conversation_id, result_id, offset=offset, limit=length)["content"] == uri
+            assert repository.get_tool_result_slice("another-conversation", result_id, offset=offset, limit=length) is None
+            restored = json.loads(await tool.execute(
+                tool_result_id=result_id, offset=offset, limit=length,
+                _runtime_context={"persistence": persistence, "conversation_id": conversation_id},
+            ))
+            assert restored["content"] == uri
+            assert restored["next_offset"] == offset + length
+
+    asyncio.run(scenario())
 
 
 def test_schema_contains_only_v3_conversation_history_tables(tmp_path):

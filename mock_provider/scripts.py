@@ -108,6 +108,42 @@ def _workflow_call(name: str) -> ToolCall:
 # 每个场景是 {轮次: [输出段]}；轮次 = 当前用户消息后的 assistant 工具调用批次数（0 起始）。
 
 SCENARIOS: Dict[str, Dict[int, List[Any]]] = {
+    "test_supervision": {
+        0: [VerifyContext("system", "实验模式监督者"),
+            ToolCall("create_task", json.dumps({"title": "监督执行验收", "steps": [
+                {"stage": "实施", "title": "写入验收文件", "detail": "创建 supervision-result.txt 并写入约定内容"},
+                {"stage": "验收", "title": "回读文件内容", "detail": "回读文件并核对内容，然后提交目标完成"},
+            ]}, ensure_ascii=False)), Finish("tool_calls")],
+        1: [VerifyContext("system", "Current task position: step 1"),
+            ToolCall("supervise", '{"action":"set_goal","objective":"test_supervision_executor"}'), Finish("tool_calls")],
+        2: [VerifyToolResult("goal_id"), Content("已将阶段计划和可验收目标交给主对话，执行完成后自动复核。"), Finish()],
+    },
+    "test_supervision_executor": {
+        0: [VerifyContext("system", "Experimental executor role"), Delay(1),
+            ToolCall("edit", '{"operation":"create","path":"supervision-result.txt","content":"监督执行验收产物\\n"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("supervision-result.txt"), ToolCall("read", '{"path":"supervision-result.txt"}'), Finish("tool_calls")],
+        2: [VerifyToolResult("监督执行验收产物"), ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
+        3: [Content("已写入并回读文件，步骤状态交由监督者核验更新。"), Finish()],
+    },
+    "test_supervision_review": {
+        0: [ToolCall("supervise", '{"action":"status"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("complete"), ToolCall("read_main_conversation", '{"view":"detail"}'), Finish("tool_calls")],
+        2: [ToolCall("read", '{"path":"supervision-result.txt"}'), Finish("tool_calls")],
+        3: [VerifyToolResult("监督执行验收产物"), ToolCall("set_task_step", '{"step":1,"status":"completed","evidence":"已核验执行者的写入记录及真实文件"}'), Finish("tool_calls")],
+        4: [VerifyContext("system", "Current task position: step 2"), ToolCall("set_task_step", '{"step":2,"status":"completed","evidence":"监督者已独立回读并核对文件内容"}'), Finish("tool_calls")],
+        5: [ToolCall("supervise", '{"action":"accept","goal_id":"{goal_id}","revision":{goal_revision}}'), Finish("tool_calls")],
+        6: [VerifyToolResult('"supervision_accepted": true'), Content("验收通过：监督者已核验证据并更新全部步骤状态。"), Finish()],
+    },
+    "test_supervision_background": {
+        0: [ToolCall("supervise", '{"action":"set_goal","objective":"test_supervision_background_execute"}'), Finish("tool_calls")],
+        1: [Content("主对话已启动后台命令；可以暂停目标或重启后继续。"), Finish()],
+    },
+    "test_supervision_background_execute": {
+        0: [ToolCall("shell", json.dumps({"command": f'& "{sys.executable}" -u -c "import time; print(\'监督后台进度\', flush=True); time.sleep(30)"', "background": True})), Finish("tool_calls")],
+        1: [ToolCall("wait_command", '{"command_run_id":"{command_run_id}","timeout_seconds":60}'), Finish("tool_calls")],
+        2: [VerifyToolResult("监督后台进度"), ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
+        3: [Content("后台命令完成，目标已核验。"), Finish()],
+    },
     "test1": {0: [Content("这是 test1 的固定回答。"), Finish("stop")]},
     "test_long_transcript": {
         0: [
@@ -687,8 +723,11 @@ def _last_tool_result_field(messages: List[Dict[str, Any]], field: str) -> Optio
         content = str(message.get("content") or "")
         try:
             parsed = json.loads(content)
-            if isinstance(parsed, dict) and parsed.get(field) is not None:
-                return str(parsed[field])
+            value = parsed
+            for key in field.split("."):
+                value = value.get(key) if isinstance(value, dict) else value[int(key)] if isinstance(value, list) and key.isdigit() and int(key) < len(value) else None
+            if value is not None:
+                return str(value)
         except json.JSONDecodeError:
             continue
     return None
@@ -705,6 +744,9 @@ def _render_tool_call(tool_call: ToolCall, params: Dict[str, Any], messages: Lis
         "{command_run_id}": command_run_id,
         "{tool_result_id}": str(params.get("tool_result_id", "")),
         "{attachment_id}": str(params.get("attachment_id", "")),
+        "{goal_id}": _last_tool_result_field(messages, "goal.goal_id") or "",
+        "{goal_revision}": _last_tool_result_field(messages, "goal.revision") or "0",
+        "{executor_run_id}": _last_tool_result_field(messages, "active_runs.0.run_id") or "",
     }
     for placeholder, value in replacements.items():
         args = args.replace(placeholder, value)

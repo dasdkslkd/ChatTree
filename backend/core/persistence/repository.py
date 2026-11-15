@@ -31,6 +31,7 @@ class ChatRepository:
         thinking_enabled: bool | None = None,
         multi_agent_mode: str | None = None,
         sidebar_parent_id: str | None = None,
+        supervised: bool = False,
     ) -> str:
         conversation_id = conversation_id or str(uuid.uuid4())
         with self.persistence.connect() as conn:
@@ -55,7 +56,7 @@ class ChatRepository:
                     None if thinking_enabled is None else int(bool(thinking_enabled)),
                     multi_agent_mode,
                     self._json_field(workspace),
-                    self._json_field({"sidebar_parent_id": sidebar_parent_id}) if sidebar_parent_id else None,
+                    self._json_field({"sidebar_parent_id": sidebar_parent_id, "supervised": supervised}),
                 ),
             )
         return conversation_id
@@ -72,6 +73,7 @@ class ChatRepository:
         thinking_enabled: bool | None = None,
         multi_agent_mode: str | None = None,
         sidebar_parent_id: str | None = None,
+        supervised: bool = False,
     ) -> str:
         with self.persistence.connect() as conn:
             cursor = conn.execute(
@@ -93,7 +95,7 @@ class ChatRepository:
                   thinking_enabled = excluded.thinking_enabled,
                   multi_agent_mode = COALESCE(excluded.multi_agent_mode, conversations.multi_agent_mode),
                   workspace_json = COALESCE(excluded.workspace_json, conversations.workspace_json),
-                  settings_json = COALESCE(excluded.settings_json, conversations.settings_json),
+                  settings_json = json_patch(COALESCE(conversations.settings_json, '{}'), excluded.settings_json),
                   updated_at = strftime('%s', 'now')
                 WHERE conversations.deleted_at IS NULL
                 """,
@@ -106,7 +108,7 @@ class ChatRepository:
                     None if thinking_enabled is None else int(bool(thinking_enabled)),
                     multi_agent_mode,
                     self._json_field(workspace),
-                    self._json_field({"sidebar_parent_id": sidebar_parent_id}) if sidebar_parent_id else None,
+                    self._json_field({"sidebar_parent_id": sidebar_parent_id, "supervised": supervised}),
                 ),
             )
         if not cursor.rowcount:
@@ -140,7 +142,9 @@ class ChatRepository:
         for row in rows:
             item = dict(row)
             item["workspace"] = self._json_object(item.pop("workspace_json", None))
-            item.pop("settings_json", None)
+            settings = self._json_object(item.pop("settings_json", None)) or {}
+            item["supervised"] = bool(settings.get("supervised"))
+            item["supervision_locked"] = bool(settings.get("supervision_locked"))
             result.append(item)
         return result
 
@@ -191,6 +195,12 @@ class ChatRepository:
 
     def delete_conversation(self, conversation_id: str) -> bool:
         with self.persistence.connect() as conn:
+            row = conn.execute("SELECT settings_json FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+            settings = json.loads(row[0] or "{}") if row else {}
+            if settings.get("supervised") and settings.get("sidebar_parent_id"):
+                parent = conn.execute("SELECT deleted_at FROM conversations WHERE id = ?", (settings["sidebar_parent_id"],)).fetchone()
+                if parent and parent[0] is None:
+                    raise ValueError("监督侧栏固定绑定主对话，不能单独删除或刷新")
             cursor = conn.execute(
                 "UPDATE conversations SET deleted_at = strftime('%s','now') "
                 "WHERE (id = ? OR json_extract(settings_json, '$.sidebar_parent_id') = ?) "
@@ -203,7 +213,8 @@ class ChatRepository:
         with self.persistence.connect() as conn:
             cursor = conn.execute(
                 "UPDATE conversations SET deleted_at = strftime('%s','now') "
-                "WHERE json_extract(settings_json, '$.sidebar_parent_id') IS NOT NULL AND deleted_at IS NULL"
+                "WHERE json_extract(settings_json, '$.sidebar_parent_id') IS NOT NULL "
+                "AND COALESCE(json_extract(settings_json, '$.supervised'), 0) = 0 AND deleted_at IS NULL"
             )
         return cursor.rowcount
 
@@ -241,7 +252,7 @@ class ChatRepository:
         focus: bool = True,
     ) -> None:
         conversation = conn.execute(
-            "SELECT root_node_id FROM conversations WHERE id = ? AND deleted_at IS NULL",
+            "SELECT root_node_id, settings_json FROM conversations WHERE id = ? AND deleted_at IS NULL",
             (conversation_id,),
         ).fetchone()
         if conversation is None:
@@ -268,6 +279,10 @@ class ChatRepository:
             ).fetchone()
             if parent is None:
                 raise KeyError(parent_id)
+            if json.loads(conversation["settings_json"] or "{}").get("supervised") and conn.execute(
+                "SELECT 1 FROM nodes WHERE conversation_id = ? AND parent_id = ?", (conversation_id, parent_id),
+            ).fetchone():
+                raise ValueError("实验模式只允许线性追加，不能从历史节点创建分支")
             depth = int(parent["depth"]) + 1
         conn.execute(
             """
@@ -496,6 +511,7 @@ class ChatRepository:
             thinking_enabled=metadata.get("thinking_enabled"),
             multi_agent_mode=metadata.get("multi_agent_mode"),
             sidebar_parent_id=metadata.get("sidebar_parent_id"),
+            supervised=bool(metadata.get("supervised")),
             workspace=(
                 metadata.get("workspace")
                 if isinstance(metadata.get("workspace"), dict)
@@ -539,6 +555,7 @@ class ChatRepository:
             thinking_enabled=metadata.get("thinking_enabled"),
             multi_agent_mode=metadata.get("multi_agent_mode"),
             sidebar_parent_id=metadata.get("sidebar_parent_id"),
+            supervised=bool(metadata.get("supervised")),
             workspace=(
                 metadata.get("workspace")
                 if isinstance(metadata.get("workspace"), dict)

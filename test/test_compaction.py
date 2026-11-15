@@ -581,6 +581,9 @@ def test_compact_route_delegates_to_chat_manager():
         def __init__(self):
             self.called_with = None
 
+        def get_conversation(self, conversation_id):
+            return Conversation(conversation_id=conversation_id)
+
         async def compact_conversation(self, conversation_id, **kwargs):
             self.called_with = (conversation_id, kwargs)
             return {"conversation_id": conversation_id, "node_id": "compact-1"}

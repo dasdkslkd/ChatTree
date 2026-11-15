@@ -45,13 +45,18 @@ class ActiveTaskService:
         detail: str = "",
         created_by_run_id: Optional[str] = None,
         tool_call_id: Optional[str] = None,
+        replace_existing: bool = False,
+        expected_generation: Optional[str] = None,
+        expected_revision: Optional[int] = None,
     ) -> ActiveTask:
         title = str(title or "").strip()
         if not conversation_id:
             raise ValueError("conversation_id is required")
         if not title:
             raise ValueError("title is required")
-        prepared_steps = self._prepare_steps(steps)
+        prepared_steps = self._prepare_steps(steps, replace_existing=replace_existing)
+        if replace_existing and (not expected_generation or expected_revision is None):
+            raise ActiveTaskConflictError("replanning requires the current task context")
         if self.repository is not None:
             try:
                 row = self.repository.create_task(
@@ -61,22 +66,31 @@ class ActiveTaskService:
                     steps=prepared_steps,
                     created_by_run_id=created_by_run_id,
                     created_by_tool_call_id=tool_call_id,
+                    replace_existing=replace_existing,
+                    expected_generation=expected_generation,
+                    expected_revision=expected_revision,
                 )
+            except KeyError as exc:
+                raise ActiveTaskNotFoundError(str(exc)) from exc
             except RuntimeError as exc:
                 raise ActiveTaskConflictError(str(exc)) from exc
             return self._from_row(row)
 
         async with self._lock:
             existing = self._tasks.get(conversation_id)
-            if existing is not None:
+            if replace_existing:
+                self._require_in_memory(conversation_id, expected_generation, expected_revision)
+                if conversation_id in self._bindings:
+                    raise ActiveTaskConflictError("pause the running task step before replanning")
+            elif existing is not None:
                 if tool_call_id and existing.created_by_tool_call_id == tool_call_id:
                     return existing
                 raise ActiveTaskConflictError("conversation already has an active task")
             now = time()
             task = ActiveTask(
                 conversation_id=conversation_id,
-                generation_id=f"taskgen_{uuid.uuid4().hex}",
-                revision=0,
+                generation_id=existing.generation_id if replace_existing else f"taskgen_{uuid.uuid4().hex}",
+                revision=existing.revision + 1 if replace_existing else 0,
                 title=title,
                 detail=str(detail or ""),
                 steps=tuple(
@@ -84,12 +98,15 @@ class ActiveTaskService:
                         position=index,
                         title=item["title"],
                         detail=item["detail"],
+                        status=normalize_step_status(item["status"]),
+                        evidence_summary=item["evidence_summary"],
+                        stage=item["stage"],
                     )
                     for index, item in enumerate(prepared_steps, start=1)
                 ),
-                created_by_run_id=created_by_run_id,
-                created_by_tool_call_id=tool_call_id,
-                created_at=now,
+                created_by_run_id=existing.created_by_run_id if replace_existing else created_by_run_id,
+                created_by_tool_call_id=existing.created_by_tool_call_id if replace_existing else tool_call_id,
+                created_at=existing.created_at if replace_existing else now,
                 updated_at=now,
             )
             self._tasks[conversation_id] = task
@@ -412,18 +429,35 @@ class ActiveTaskService:
                 task_snapshot=task_snapshot,
             )
 
-    def _prepare_steps(self, steps: Iterable[dict[str, Any]]) -> list[dict[str, str]]:
+    def _prepare_steps(self, steps: Iterable[dict[str, Any]], *, replace_existing: bool = False) -> list[dict[str, Any]]:
         prepared: list[dict[str, str]] = []
+        unfinished = False
         for item in steps or []:
             data = dict(item or {})
             title = str(data.get("title") or "").strip()
             if not title:
                 raise ValueError("step title is required")
-            prepared.append({"title": title, "detail": str(data.get("detail") or "")})
+            stage = str(data.get("stage") or "").strip()
+            if {"substage", "steps", "children"}.intersection(data):
+                raise ValueError("task hierarchy has only two levels: stage and concrete step; intermediate groups and nested steps are not supported")
+            status = normalize_step_status(data.get("status") or "pending")
+            evidence = str(data.get("evidence") or "").strip()
+            if not replace_existing and status != TaskStepStatus.PENDING:
+                raise ValueError("new task steps must be pending")
+            if status != TaskStepStatus.PENDING and not evidence:
+                raise ValueError(f"{status.value} task step requires evidence")
+            if status == TaskStepStatus.COMPLETED and unfinished:
+                raise ValueError("completed steps must precede the current unfinished step")
+            unfinished = unfinished or status != TaskStepStatus.COMPLETED
+            prepared.append({"title": title, "detail": str(data.get("detail") or ""),
+                             "stage": stage, "status": status.value,
+                             "evidence_summary": evidence})
         if not prepared:
             raise ValueError("at least one task step is required")
         if len(prepared) > 64:
             raise ValueError("task supports at most 64 steps")
+        if replace_existing and not unfinished:
+            raise ValueError("a revised plan must contain unfinished work")
         return prepared
 
     def _with_current_run_state(self, task: Optional[ActiveTask]) -> Optional[ActiveTask]:
@@ -486,6 +520,7 @@ class ActiveTaskService:
                     status=normalize_step_status(step.get("status") or TaskStepStatus.PENDING.value),
                     evidence_run_id=step.get("evidence_run_id"),
                     evidence_summary=str(step.get("evidence_summary") or ""),
+                    stage=str(step.get("stage") or ""),
                 )
                 for step in row.get("steps") or []
             ),

@@ -85,7 +85,7 @@ test('侧边对话连续多轮流式更新和终态刷新保持历史顺序', ()
     conversation_id: 'sidebar', node_id: 'root', revision: 0, run_revisions: {}, items: [],
   }) };
   const onPatch = loadHook('streamManager.onTranscriptPatch', 'applyTranscriptPatch(', {
-    sidebarRef, transcriptRef, applyTranscriptPatch, startTransition, flushFrame: null,
+    supervised: false, sidebarRef, transcriptRef, applyTranscriptPatch, startTransition, flushFrame: null,
     requestAnimationFrame: () => 1, setTranscript() {},
     coordinator: { request() { assert.fail('连续增量不应重新请求历史'); } },
   }, sidebarSource);
@@ -117,6 +117,21 @@ test('侧边对话连续多轮流式更新和终态刷新保持历史顺序', ()
     transcriptRef.current = mergeTranscriptPage(transcriptRef.current, page, false);
     assert.deepEqual(transcriptRef.current.items.map(item => item.id), expected, '结束后旧快照不能改动顺序');
   }
+});
+
+test('自动复核的新侧栏节点先切换读取目标，再校准最新历史', () => {
+  const sidebarSource = ts.createSourceFile('SidebarConversation.tsx', fs.readFileSync(
+    path.join(__dirname, '../src/components/SidebarConversation.tsx'), 'utf8',
+  ), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const sidebarRef = { current: { id: 'supervisor', current_node_id: 'old-tip' } };
+  const requests = [];
+  const onPatch = loadHook('streamManager.onTranscriptPatch', 'applyTranscriptPatch(', {
+    supervised: true, sidebarRef, setSidebar() {},
+    coordinator: { request(target) { requests.push(target); } },
+  }, sidebarSource);
+  onPatch({ conversation_id: 'supervisor', node_id: 'review-tip' });
+  assert.equal(sidebarRef.current.current_node_id, 'review-tip');
+  assert.deepEqual(requests, [{ conversationId: 'supervisor', tipNodeId: 'review-tip' }]);
 });
 
 function harness(run, tip = 'node-old') {

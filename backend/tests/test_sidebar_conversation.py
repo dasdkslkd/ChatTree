@@ -218,7 +218,8 @@ def test_structured_history_budget_preserves_answers_and_pagination():
         "schemaVersion": 1, "thread": {"id": "parent", "status": "active"},
         "page": {"nextCursor": "cursor-must-not-change", "hasMore": True},
         "turns": [{"id": "turn-id", "status": "inProgress", "items": [
-            {"type": "toolCall", "id": "tool-id", "arguments": "参数" * 10000},
+            {"type": "toolCall", "id": "tool-id", "tool_result_id": "persisted-result", "arguments": "参数" * 10000,
+             "output": {"text": "工具输出" * 10000, "truncated": False}},
             {"type": "agentMessage", "id": "answer-id", "text": "回答" * 10000, "phase": "final"},
         ]}],
     }
@@ -227,8 +228,10 @@ def test_structured_history_budget_preserves_answers_and_pagination():
     parsed = json.loads(result)
     assert parsed["page"]["nextCursor"] == "cursor-must-not-change"
     assert parsed["turns"][0]["id"] == "turn-id"
-    assert parsed["turns"][0]["items"][0]["id"] == "answer-id"
-    assert parsed["turns"][0]["items"][0]["text"].startswith("回答")
+    tool, answer = parsed["turns"][0]["items"]
+    assert tool["id"] == "tool-id" and tool["tool_result_id"] == "persisted-result"
+    assert tool["output"]["truncated"] and tool["output"]["text"].startswith("工具输出")
+    assert answer["id"] == "answer-id" and answer["text"].startswith("回答")
     assert parsed["truncated"]
 
 
@@ -307,11 +310,13 @@ def test_history_projects_requested_turns_off_loop_and_bounds_initial_reference(
     assert set(projected) == set(node_ids[-4:])
 
 
-def test_sidebar_follows_live_node_without_moving_focus_and_keeps_parallel_branches_separate(tmp_path):
+@pytest.mark.parametrize("view", [None, "compact", "detail"])
+def test_sidebar_follows_live_node_without_moving_focus_and_keeps_parallel_branches_separate(tmp_path, view):
     _, repository, parent, root, manager = _runtime(tmp_path)
     sidebar = repository.create_conversation(sidebar_parent_id=parent)
     context = {"chat_manager": SimpleNamespace(chat_repository=repository, run_manager=manager),
                "conversation_id": sidebar}
+    options = {"view": view} if view else {}
 
     async def check():
         nodes, runs = [], []
@@ -328,17 +333,18 @@ def test_sidebar_follows_live_node_without_moving_focus_and_keeps_parallel_branc
 
         tool = ReadMainConversationTool()
         # 多个分支同时生成时读取当前选择，不混入另一个分支。
-        selected = await tool.execute(_runtime_context=context)
+        selected = await tool.execute(_runtime_context=context, **options)
         assert "实时内容 1" in selected and "实时内容 0" not in selected
         await manager.finish_run(runs[1].run_id, RunStatus.CANCELLED)
         # 只剩一个生成任务时跟随真实目标节点，不修改界面选择。
-        live = await tool.execute(_runtime_context=context)
+        live = await tool.execute(_runtime_context=context, **options)
         assert "实时内容 0" in live and "实时内容 1" not in live
         assert repository.get_conversation(parent)["current_node_id"] == nodes[1]
-        assert json.loads(live)["thread"]["nodeId"] == nodes[0]
-        assert json.loads(live)["thread"]["activeRuns"] == [{"id": runs[0].run_id, "status": "running"}]
+        if view is None:
+            assert json.loads(live)["thread"]["nodeId"] == nodes[0]
+            assert json.loads(live)["thread"]["activeRuns"] == [{"id": runs[0].run_id, "status": "running"}]
         await manager.finish_run(runs[0].run_id, RunStatus.CANCELLED)
-        idle = await tool.execute(_runtime_context=context)
+        idle = await tool.execute(_runtime_context=context, **options)
         assert "分支问题 1" in idle and "分支问题 0" not in idle
 
     asyncio.run(check())

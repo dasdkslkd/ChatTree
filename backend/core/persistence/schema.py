@@ -231,6 +231,15 @@ CREATE TABLE IF NOT EXISTS active_task_steps (
 CREATE INDEX IF NOT EXISTS idx_active_tasks_blob ON active_tasks(detail_blob_id);
 CREATE INDEX IF NOT EXISTS idx_active_task_steps_blob ON active_task_steps(detail_blob_id);
 
+CREATE TABLE IF NOT EXISTS active_task_step_stages (
+  conversation_id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  stage TEXT NOT NULL,
+  PRIMARY KEY (conversation_id, position),
+  FOREIGN KEY (conversation_id, position)
+    REFERENCES active_task_steps(conversation_id, position) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS task_run_bindings (
   run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,

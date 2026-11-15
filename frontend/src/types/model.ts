@@ -284,6 +284,7 @@ export interface ConfigData {
   projects?: Record<string, ProjectCapabilityConfig>;
   memory: MemoryConfig;
   subagent?: SubagentConfig;
+  experimental?: { supervision: SupervisionConfig };
 }
 
 // 配置更新请求
@@ -300,6 +301,14 @@ export interface ConfigUpdateRequest {
   projects?: Record<string, ProjectCapabilityConfig>;
   memory?: MemoryConfig;
   subagent?: SubagentConfig;
+  experimental?: { supervision: Partial<SupervisionConfig> };
+}
+
+export interface SupervisionConfig {
+  turn_finished: boolean;
+  goal_stopped: boolean;
+  timed_review: boolean;
+  review_interval_seconds: number;
 }
 
 export interface SubagentConfig {

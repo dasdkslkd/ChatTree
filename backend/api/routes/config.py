@@ -51,6 +51,21 @@ class SubagentConfigUpdateRequest(BaseModel):
         return self
 
 
+class SupervisionConfigUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turn_finished: bool = Field(default=True, strict=True)
+    goal_stopped: bool = Field(default=True, strict=True)
+    timed_review: bool = Field(default=True, strict=True)
+    review_interval_seconds: int = Field(default=300, strict=True, ge=1)
+
+
+class ExperimentalConfigUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    supervision: SupervisionConfigUpdateRequest
+
+
 class ConfigUpdateRequest(BaseModel):
     default_provider: Optional[str] = None
     default_model: Optional[str] = None
@@ -64,6 +79,7 @@ class ConfigUpdateRequest(BaseModel):
     dev_environment: Optional[Dict[str, Any]] = None
     memory: Optional[MemoryConfigUpdateRequest] = None
     subagent: Optional[SubagentConfigUpdateRequest] = None
+    experimental: Optional[ExperimentalConfigUpdateRequest] = None
 
     @field_validator('provider_configs')
     @classmethod
@@ -257,7 +273,9 @@ def _sync_runtime_managers(app, config_data: Dict[str, Any], model_manager, tool
     execution = getattr(app.state, "conversation_execution", None)
     if execution is not None:
         from ...core.tools.goal_tools import register_goal_tools
+        from ...core.tools.supervision_tools import SuperviseTool
         register_goal_tools(tool_manager, execution)
+        tool_manager.register(SuperviseTool())
 
 
 def _runtime_config_for_app(app, config_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -395,6 +413,12 @@ async def update_config(
             config_manager.data['memory'] = {'enabled': request.memory.enabled}
         if request.subagent is not None:
             config_manager.data['subagent'] = request.subagent.model_dump()
+        if request.experimental is not None:
+            experimental = config_manager.data.setdefault('experimental', {})
+            experimental['supervision'] = {
+                **experimental.get('supervision', {}),
+                **request.experimental.supervision.model_dump(exclude_unset=True),
+            }
         if request.model_transport is not None:
             config_manager.data['model_transport'] = normalize_model_transport({
                 **config_manager.data['model_transport'],
@@ -415,6 +439,13 @@ async def update_config(
         # 同步全局配置与运行中的模型管理器
         config_manager.data = config_manager._load_config()
         cfg.data = config_manager.data
+
+        if request.experimental is not None:
+            execution = getattr(http_request.app.state, 'conversation_execution', None)
+            if execution is not None and execution.supervision is not None:
+                for conversation_id in execution.repository.pending_conversations():
+                    if execution.supervision.role(conversation_id) == 'executor':
+                        execution.supervision.watch(conversation_id)
 
         if not rebuild_runtime:
             tool_manager = getattr(http_request.app.state, 'tool_manager', None)

@@ -4,6 +4,7 @@ from typing import Annotated, Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 import asyncio
+from contextlib import aclosing
 import json
 import logging
 import re
@@ -28,6 +29,7 @@ from ...core.model.providers.retry import classify_retry_error
 from ...core.perf import get_profiler
 from ...core.runs import (
     ProducerRegistry,
+    RETRYABLE_RUN_STATUSES,
     RunIdempotency,
     RunIdempotencyConflictError,
     RunKind,
@@ -339,28 +341,29 @@ async def _consume_chat_stream(
     retry_count = int(stream_kwargs.get("initial_retry_count", 0))
     event_batcher = RunEventBatcher(run_manager, run.run_id)
     try:
-        async for chunk in chat_manager.send_message_stream(**stream_kwargs):
-            chunk_status = str(_enum_value(chunk.get("status")) or "")
-            node_id = chunk.get("node_id")
-            if run.kind == RunKind.CHAT and node_id and node_id != bound_node_id:
-                bound_node_id = str(node_id)
-                await run_manager.bind_target_node(run.run_id, bound_node_id)
-                if await run_manager.is_stop_requested(run.run_id):
-                    await chat_manager.stop_stream(bound_node_id)
-            chunk_data = build_run_event_data(chunk, run_manager)
-            if chunk.get("event_type") == "provider_status":
-                retry_count = chunk["payload"]["retry_count"]
-            if (
-                chunk_data is not None
-                and chunk_status not in _CHAT_TERMINAL_CHUNK_STATUSES
-            ):
-                await event_batcher.append(chunk_data)
-            if chunk_status == "error":
-                final_status = RunStatus.FAILED
-                final_error = chunk.get("error") or "unknown error"
-                final_retryable = bool((chunk.get("metadata") or {}).get("retryable"))
-            elif chunk_status == "stopped":
-                final_status = RunStatus.CANCELLED
+        async with aclosing(chat_manager.send_message_stream(**stream_kwargs)) as stream:
+            async for chunk in stream:
+                chunk_status = str(_enum_value(chunk.get("status")) or "")
+                node_id = chunk.get("node_id")
+                if run.kind == RunKind.CHAT and node_id and node_id != bound_node_id:
+                    bound_node_id = str(node_id)
+                    await run_manager.bind_target_node(run.run_id, bound_node_id)
+                    if await run_manager.is_stop_requested(run.run_id):
+                        await chat_manager.stop_stream(bound_node_id)
+                chunk_data = build_run_event_data(chunk, run_manager)
+                if chunk.get("event_type") == "provider_status":
+                    retry_count = chunk["payload"]["retry_count"]
+                if (
+                    chunk_data is not None
+                    and chunk_status not in _CHAT_TERMINAL_CHUNK_STATUSES
+                ):
+                    await event_batcher.append(chunk_data)
+                if chunk_status == "error":
+                    final_status = RunStatus.FAILED
+                    final_error = chunk.get("error") or "unknown error"
+                    final_retryable = bool((chunk.get("metadata") or {}).get("retryable"))
+                elif chunk_status == "stopped":
+                    final_status = RunStatus.CANCELLED
     except asyncio.CancelledError:
         final_status = RunStatus.CANCELLED
         await event_batcher.flush()
@@ -463,8 +466,8 @@ async def retry_message_run(
     previous = run_manager.get_run(run_id)
     if previous is None:
         raise HTTPException(status_code=404, detail="运行不存在")
-    if previous["kind"] != RunKind.CHAT.value or previous["status"] not in {RunStatus.FAILED.value, RunStatus.CANCELLED.value}:
-        raise HTTPException(status_code=409, detail="只能重试失败或已停止的对话运行")
+    if previous["kind"] != RunKind.CHAT.value or previous["status"] not in RETRYABLE_RUN_STATUSES:
+        raise HTTPException(status_code=409, detail="只能重试失败、已取消或已中断的对话运行")
     records = run_manager.read_records(run_id)
     user = next(record for record in records if record["record_type"] == "message_committed" and record["role"] == "user")
     metadata = previous["metadata"]
@@ -607,7 +610,21 @@ def _freeze_message_attachments(conversation_id: str, body: BaseModel, chat_mana
                 try:
                     _data, mime_type = chat_manager.storage.read_attachment(conversation_id, blob_id)
                 except (KeyError, ValueError) as exc:
-                    raise RunStartValidationError(f"附件不存在：{filename}") from exc
+                    conversation = chat_manager.get_conversation(conversation_id)
+                    parent_id = conversation.metadata.get("sidebar_parent_id") if conversation and conversation.metadata.get("supervised") else None
+                    if not parent_id:
+                        raise RunStartValidationError(f"附件不存在：{filename}") from exc
+                    try:
+                        _data, mime_type = chat_manager.storage.read_attachment(parent_id, blob_id)
+                    except (KeyError, ValueError) as parent_exc:
+                        raise RunStartValidationError(f"附件不存在：{filename}") from parent_exc
+                    # 同一固定双代理共享用户明确提交的附件引用，其他会话仍保持隔离。
+                    with chat_manager.storage.persistence.connect() as conn:
+                        conn.execute(
+                            "INSERT INTO conversation_attachments VALUES (?, ?, ?) "
+                            "ON CONFLICT(conversation_id, filename) DO UPDATE SET blob_id=excluded.blob_id",
+                            (conversation_id, filename, blob_id),
+                        )
                 reference = {"filename": filename, "blob": chat_manager.storage.blobs.get_reference(blob_id)}
             elif field == "import_files":
                 reference = chat_manager.storage.get_import_file_reference(conversation_id, filename)
@@ -672,6 +689,15 @@ async def _start_message_run(
         )
         _freeze_message_attachments(conversation_id, body, chat_manager)
         slash_result = SlashCommandDispatcher().dispatch(body.content)
+        conversation = chat_manager.get_conversation(conversation_id)
+        if conversation is not None and conversation.metadata.get("supervised"):
+            if not slash_result.is_passthrough:
+                raise RunStartValidationError("实验模式不允许通过斜杠命令另建分支、代理或切换执行方式")
+            if not conversation.metadata.get("sidebar_parent_id") and (metadata or {}).get("trigger") != "goal":
+                raise RunStartValidationError("实验模式的执行主对话只能由目标调度器启动")
+            expected_mode = "full_allow" if conversation.metadata.get("sidebar_parent_id") else "auto_approve"
+            if body.tool_permission_mode not in (None, expected_mode, "supervised"):
+                raise RunStartValidationError("实验会话已锁定角色权限，不能切换到其它模式")
         if slash_result.kind == SlashDispatchKind.ERROR:
             raise RunStartValidationError(
                 slash_result.error or "Slash command error"
@@ -771,7 +797,7 @@ async def _start_message_run(
                     "message_id": str(uuid4()),
                     "role": "user",
                     "content": run_manager.stored_text(body.content),
-                    "audience": "model" if (metadata or {}).get("trigger") == "goal" else "internal" if slash_result.canonical_name == "prune-summary" else "both",
+                    "audience": "model" if (metadata or {}).get("trigger") in {"goal", "supervision"} else "internal" if slash_result.canonical_name == "prune-summary" else "both",
                     "created_at": time(),
                     **({"import_files": body.import_files} if body.import_files else {}),
                     **({"image_refs": body.image_refs} if body.image_refs else {}),

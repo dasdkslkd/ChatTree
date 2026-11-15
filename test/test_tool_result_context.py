@@ -1,13 +1,17 @@
 import asyncio
+import base64
 import json
+import re
 import time
 
+import pytest
+
 from backend.core.chat.chat_manager import ChatManager
-from backend.core.chat.tool_result_format import apply_round_tool_result_budget
+from backend.core.chat.tool_result_format import apply_round_tool_result_budget, format_persisted_tool_result
 from backend.core.config.config import cfg
 from backend.core.config.types import Message, Role
 from backend.core.tools.code import ripgrep as code_ripgrep
-from backend.core.tools.code import CodeToolConfig, ListFilesTool
+from backend.core.tools.code import CodeToolConfig, ListFilesTool, ReadFileTool
 from backend.core.tools.security.capabilities import ToolCapability
 
 
@@ -91,6 +95,60 @@ def test_execute_tool_calls_preserves_raw_and_model_visible_content(monkeypatch)
     assert tool_msg["content"] == tool_msg["model_visible_content"]
     assert tool_msg["tool_result_id"]
     assert json.loads(tool_msg["model_visible_content"])["preview"] == "abcde"
+
+
+@pytest.mark.parametrize("output_format,batch", [(kind, batch) for kind in ("raw", "numbered", "json") for batch in (False, True)])
+def test_file_reads_reference_embedded_binary_and_keep_surrounding_source(tmp_path, monkeypatch, output_format, batch):
+    monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 100, "max_round_result_length": 120})
+    encoded = base64.b64encode(bytes(range(256)) * 32).decode("ascii")
+    resources = [f"data:{mime};base64,{encoded}" for mime in ("image/png", "font/woff2", "application/octet-stream")]
+    source = "标题😀\n" + "\n".join(f'<item src="{uri}">保留代码</item>' for uri in resources) + "\n末行\n"
+    path = tmp_path / "resources.html"
+    original = source.replace("\n", "\r\n").encode("utf-8")
+    path.write_bytes(original)
+    arguments = {"targets": [{"path": path.name, "line_count": 5}]} if batch else {"path": path.name, "line_count": 5}
+    arguments["format"] = output_format
+    tool = ReadFileTool(CodeToolConfig.from_dict({"workspace_roots": [str(tmp_path)], "max_read_chars": 20}))
+    raw = asyncio.run(tool.execute(**arguments))
+    visible = make_manager(FakeToolManager())._model_visible_tool_message(
+        Message({"content": raw}), name="read", conversation_id=None, node_id="node",
+        tool_call_id="read-call", arguments=arguments,
+    )
+    assert visible["raw_content"] == raw
+    assert path.read_bytes() == original
+    refs = list(re.finditer(r"\[内嵌二进制引用 mime_type=\S+ tool_result_id=(\S+) offset=(\d+) length=(\d+)\]", visible["content"]))
+    assert len(refs) == len(resources)
+    restored = visible["content"]
+    for ref, resource in reversed(list(zip(refs, resources))):
+        assert ref[1] == visible["tool_result_id"]
+        offset, length = int(ref[2]), int(ref[3])
+        assert raw[offset:offset + length] == resource
+        restored = restored[:ref.start()] + raw[offset:offset + length] + restored[ref.end():]
+    assert restored == raw
+    assert encoded not in visible["content"]
+    assert len(visible["content"]) < len(raw) // 10
+    json.loads(visible["content"])
+    call = {"id": "read-call", "function": {"name": "read", "arguments": json.dumps(arguments)}}
+    assert apply_round_tool_result_budget([visible], [call])[0]["content"] == visible["content"]
+
+
+def test_binary_reference_preview_keeps_original_continuation_offset(monkeypatch):
+    monkeypatch.setitem(cfg.data, "tools", {"max_result_length": 500})
+    uri = "data:application/octet-stream;base64," + base64.b64encode(b"binary" * 1000).decode("ascii")
+    raw = "前文😀 " + uri + " 后文" * 1000
+    result = json.loads(format_persisted_tool_result(raw_result=raw, tool_result_id="original"))
+    expected_offset = len("前文😀 " + uri)
+    assert result["read_more"] == f'read({{"tool_result_id":"original","offset":{expected_offset}}})'
+    assert result["total_chars"] == len(raw)
+    assert "内嵌二进制引用" in result["preview"] and uri not in result["preview"]
+    assert raw[expected_offset:].startswith(" 后文")
+    # 明确回读原文时不再引用化，字符切片仍可精确恢复。
+    read_output = json.dumps({"source": "tool_result", "content": uri}, ensure_ascii=False)
+    restored = make_manager(FakeToolManager())._model_visible_tool_message(
+        Message({"content": read_output}), name="read", conversation_id=None, node_id="node",
+        tool_call_id="restore", arguments={"tool_result_id": "original", "offset": 4, "limit": len(uri)},
+    )
+    assert restored["content"] == read_output
 
 
 def test_execute_tool_calls_runs_read_only_tools_concurrently(monkeypatch):

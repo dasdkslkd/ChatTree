@@ -21,6 +21,7 @@ import { TextTooltip } from '@/components/ui/text-tooltip';
 import { CommandOutput } from '../components/CommandOutput';
 import { TerminalPanel } from '../components/TerminalPanel';
 import { SidebarConversation } from '../components/SidebarConversation';
+import { sendToSupervisor } from '../services/supervision';
 import {
   Dialog,
   DialogContent,
@@ -993,14 +994,22 @@ export default function ChatPage() {
     return normalizeTaskContextMode(runs[0]?.taskContextMode);
   }, [activeRunStates, currentBranchNodeIds, selectedBranchTipId]);
   useEffect(() => {
-    const next = syncToolPermissionDraftFromBranch(
-      toolPermissionDraftRef.current,
-      liveBranchToolPermissionMode ?? currentBranchToolPermissionMode,
+    const inherited = liveBranchToolPermissionMode ?? currentBranchToolPermissionMode;
+    const next = currentConversation?.supervised ? createToolPermissionDraft('supervised') : syncToolPermissionDraftFromBranch(
+      currentConversation && toolPermissionDraftRef.current.mode === 'supervised'
+        ? createToolPermissionDraft(inherited ?? defaultToolPermissionMode) : toolPermissionDraftRef.current,
+      inherited,
     );
     if (next !== toolPermissionDraftRef.current) {
       updateToolPermissionDraft(next);
     }
-  }, [currentBranchToolPermissionMode, liveBranchToolPermissionMode, updateToolPermissionDraft]);
+  }, [currentConversation, defaultToolPermissionMode, currentBranchToolPermissionMode, liveBranchToolPermissionMode, updateToolPermissionDraft]);
+
+  useEffect(() => {
+    if (!currentConversation?.supervised) return;
+    setRightPanelView('sidebar');
+    setChatViewMode('chat');
+  }, [currentConversation?.id, currentConversation?.supervised, setChatViewMode]);
 
   useEffect(() => {
     setTaskContextMode(liveBranchTaskContextMode ?? currentBranchTaskContextMode ?? 'attached');
@@ -2080,6 +2089,9 @@ export default function ChatPage() {
         const unresolvedRunCount = unresolvedRunCounts.reduce((total, count) => total + count, 0);
         if (currentConversationId) {
           void refreshTaskNotifications(currentConversationId);
+          if (useConversationStore.getState().currentConversation?.supervised) {
+            void scheduleConversationSync(currentConversationId, { reason: 'supervision-progress', include: ['taskState'] });
+          }
         }
         if (cancelled) return;
         for (const item of activeStreams) {
@@ -2241,6 +2253,7 @@ export default function ChatPage() {
   const switchSiblingBranch = useCallback((direction: -1 | 1) => {
     const { treeData: tree, currentNodeId: tipNodeId, currentConversation: conversation } = useConversationStore.getState();
     if (!tree || !tipNodeId) return;
+    if (conversation?.supervised) return;
     const node = tree.nodes.find((entry) => entry.id === tipNodeId);
     if (!node?.parent_id) return;
     const siblings = tree.nodes.find((entry) => entry.id === node.parent_id)?.children_ids ?? [];
@@ -2278,6 +2291,7 @@ export default function ChatPage() {
         }
         if (event.key.toLowerCase() === 't') {
           event.preventDefault();
+          if (useConversationStore.getState().currentConversation?.supervised) return;
           saveComposerDraft();
           toggleChatViewMode();
           return;
@@ -2405,6 +2419,8 @@ export default function ChatPage() {
     requestAnimationFrame(scrollToBottom);
 
     let conversationId = currentConversation?.id;
+    const supervised = currentConversation ? Boolean(currentConversation.supervised)
+      : toolPermissionMode === 'supervised' || toolPermissionDraftRef.current.mode === 'supervised';
     const composerDraftKey = currentConversation?.id ?? NEW_COMPOSER_DRAFT_KEY;
     const importFiles = attachedFiles.map(filename => ({ filename, blob: attachedFileRefs.current[filename]?.blob }));
     const imageRefs = attachedImageRefs.map(ref => ({ ...ref }));
@@ -2443,6 +2459,7 @@ export default function ChatPage() {
         prompt_mode: promptId ? promptMode : undefined,
         workspace: workspaceForCreateRequest(),
         multi_agent_mode: modelConfig?.tools?.default_multi_agent_mode,
+        supervised,
       });
       conversationId = newConv.id;
       createdConversationId = newConv.id;
@@ -2478,6 +2495,25 @@ export default function ChatPage() {
       streamTargetPolicy: slashCommand?.stream_target_policy,
     });
     const request = sendNodeId ? buildRequest(sendNodeId) : null;
+
+    if (conversationId && request && supervised) {
+      // 主模型只保存到执行主对话，监督者始终使用侧栏自己的模型设置。
+      if (modelId && providerId) await useConversationStore.getState().updateConversationModel(
+        conversationId, modelId, providerId, currentReasoningEffort, currentThinkingEnabled,
+      );
+      const sidebar = await conversationApi.openSidebar(conversationId);
+      await sendToSupervisor(sidebar, request);
+      if (currentConversationIdRef.current === conversationId) {
+        setRightPanelView('sidebar');
+        setOutlineCollapsed(false);
+        clearAttachments();
+        resetEditState();
+      }
+      activeStreamSyncRef.current();
+      void refreshTaskState(conversationId);
+      if (getComposerDraft(composerDraftKey)?.text === val) removeComposerDraft(composerDraftKey);
+      return;
+    }
 
     if (conversationId && request && slashCommand?.name === 'goal') {
       const command = slashMatch?.args.trim() ?? '';
@@ -2548,7 +2584,7 @@ export default function ChatPage() {
     });
   };
 
-  const goalControl = <GoalBar key={currentConversation?.id ?? 'new'} goal={goal} open={goalEditorOpen} onOpenChange={setGoalEditorOpen}
+  const goalControl = <GoalBar key={currentConversation?.id ?? 'new'} goal={goal} open={goalEditorOpen} onOpenChange={setGoalEditorOpen} supervised={currentConversation?.supervised}
     onSave={async (objective, tokenBudget) => {
       const model = useModelStore.getState();
       await handleSend(`/goal ${objective}`, model.currentModel ?? undefined, model.currentProvider ?? undefined,
@@ -2767,12 +2803,13 @@ export default function ChatPage() {
         </span>
         <div className="flex items-center gap-2">
           <span className="text-xs" style={{ color: 'var(--fg-secondary)' }}>
-            {taskContextMode === 'attached' ? '接入' : '隔离'}
+            {currentConversation?.supervised ? '固定接入' : taskContextMode === 'attached' ? '接入' : '隔离'}
           </span>
           <TextTooltip content={taskContextMode === 'attached' ? '下一条消息接入任务上下文' : '下一条消息不接入任务上下文'}>
             <Switch
               size="sm"
-              checked={taskContextMode === 'attached'}
+              checked={Boolean(currentConversation?.supervised) || taskContextMode === 'attached'}
+              disabled={Boolean(currentConversation?.supervised)}
               onCheckedChange={(checked) => setTaskContextMode(checked ? 'attached' : 'detached')}
               aria-label="切换下一条消息的任务上下文"
             />
@@ -2829,7 +2866,11 @@ export default function ChatPage() {
                         ? 'var(--fg-tertiary)'
                         : 'var(--icon-accent)';
                     return (
-                      <div key={step.step.position} className="flex min-w-0 items-start gap-2">
+                      <div key={step.step.position} className="min-w-0">
+                        {step.stageHeading && (
+                          <div className="mb-2 mt-3 text-sm font-semibold" style={{ color: 'var(--fg-85)' }}>{step.stageHeading}</div>
+                        )}
+                      <div className={`flex min-w-0 items-start gap-2 ${step.step.stage ? 'pl-2' : ''}`}>
                         <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center" style={{ color: stepColor }}>
                           {step.step.status === 'completed' ? (
                             <Check className="h-3 w-3" />
@@ -2857,6 +2898,7 @@ export default function ChatPage() {
                             <div className="mt-0.5 truncate">{step.step.evidence_summary}</div>
                           )}
                         </div>
+                      </div>
                       </div>
                     );
                   })}
@@ -3307,6 +3349,7 @@ export default function ChatPage() {
                 type="button"
                 role="tab"
                 aria-selected={chatViewMode === 'tree'}
+                disabled={Boolean(currentConversation?.supervised)}
                 className={cn('view-toggle-btn', chatViewMode === 'tree' && 'is-active')}
                 onClick={() => { saveComposerDraft(); setChatViewMode('tree'); }}
               >
@@ -3405,10 +3448,10 @@ export default function ChatPage() {
                     isLoading={transcriptLoading}
                     transcriptError={transcriptError}
                     onCopyItem={handleCopyTranscriptItem}
-                    onEditUserMessage={handleEditUserMessage}
-                    onDeleteUserMessage={handleDeleteUserMessage}
-                    onRetry={handleRetry}
-                    onEditBranchAnswer={handleEditBranchAnswer}
+                    onEditUserMessage={currentConversation?.supervised ? undefined : handleEditUserMessage}
+                    onDeleteUserMessage={currentConversation?.supervised ? undefined : handleDeleteUserMessage}
+                    onRetry={currentConversation?.supervised ? undefined : handleRetry}
+                    onEditBranchAnswer={currentConversation?.supervised ? undefined : handleEditBranchAnswer}
                     onApprovePlan={handleApprovePlan}
                     onRejectPlan={handleRejectPlan}
                     onAnswerPlanQuestion={handleAnswerPlanQuestion}
@@ -3455,8 +3498,8 @@ export default function ChatPage() {
                   onSend={handleSend}
                   onStop={currentBranchStoppableRunIds.length > 0 ? handleStopStreaming : undefined}
                   isStreaming={currentBranchHasStreamingChat || (goal?.status === 'active' && goal.node_id === selectedBranchTipId)}
-                  canSteer={Boolean(currentSteerRunId)}
-                  disabled={currentBranchHasStreamingChat}
+                  canSteer={!currentConversation?.supervised && Boolean(currentSteerRunId)}
+                  disabled={!currentConversation?.supervised && currentBranchHasStreamingChat}
                   conversationId={currentConversation?.id || null}
                   onValueChange={handleComposerValueChange}
                   editValue={editValue}
@@ -3542,10 +3585,10 @@ export default function ChatPage() {
                   className="h-8 shrink-0 gap-1.5 px-2 text-xs"
                   disabled={!currentConversation}
                   onClick={() => setRightPanelView('sidebar')}
-                  aria-label="侧边对话"
+                  aria-label={currentConversation?.supervised ? '监督者' : '侧边对话'}
                 >
                   <MessageSquare className="h-3.5 w-3.5" />
-                  侧边对话
+                  {currentConversation?.supervised ? '监督者' : '侧边对话'}
                 </Button>
                 <Button
                   variant={rightPanelView === 'side' ? 'secondary' : 'ghost'}
@@ -3649,7 +3692,7 @@ export default function ChatPage() {
                   ))}
                 </div>
               ) : rightPanelView === 'sidebar' ? (
-                currentConversation && <SidebarConversation key={currentConversation.id} parentConversationId={currentConversation.id} />
+                currentConversation && <SidebarConversation key={currentConversation.id} parentConversationId={currentConversation.id} supervised={currentConversation.supervised} />
               ) : rightPanelView === 'review' ? (
                 <ReviewPanel conversationId={currentConversation?.id} items={displayTranscriptItems} roots={fileBrowserRoots} />
               ) : rightPanelView === 'tasks' ? (

@@ -18,6 +18,21 @@ def client_for(service: ActiveTaskService) -> TestClient:
     return TestClient(app)
 
 
+def test_task_routes_allow_only_stage_and_concrete_step_levels():
+    client = client_for(ActiveTaskService())
+    for extra_level in ({"substage": "中间层"}, {"steps": [{"title": "更深步骤"}]}):
+        response = client.post("/conversations/conv-1/task", json={
+            "title": "两层任务", "steps": [{"stage": "实施", "title": "修复接口", **extra_level}],
+        })
+        assert response.status_code == 422
+        assert client.get("/conversations/conv-1/task-state").json()["task"] is None
+    response = client.post("/conversations/conv-1/task", json={
+        "title": "两层任务", "steps": [{"stage": "实施", "title": "修复接口"}, {"stage": "验收", "title": "运行测试"}],
+    })
+    assert response.status_code == 200
+    assert [step["stage"] for step in response.json()["steps"]] == ["实施", "验收"]
+
+
 def test_task_routes_manage_single_active_task_until_completion():
     client = client_for(ActiveTaskService())
 

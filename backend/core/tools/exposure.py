@@ -61,6 +61,7 @@ class ToolExposureContext:
     allowed_tools: Optional[tuple[str, ...]] = None
     disallowed_tools: tuple[str, ...] = ()
     include_mcp: bool = False
+    task_tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,7 @@ class ToolExposureResolver:
             allowed_tools=_optional_tuple(overrides.get("allowed_tools")),
             disallowed_tools=tuple(str(item) for item in (overrides.get("disallowed_tools") or ())),
             include_mcp=bool(overrides.get("include_mcp", False)),
+            task_tools=tuple(overrides.get("task_tools") or ()),
         )
 
     def is_local_visible(self, descriptor: ToolDescriptor, context: Optional[ToolExposureContext] = None) -> bool:
@@ -195,6 +197,8 @@ class ToolExposureResolver:
                 if self._profile_allows(descriptor, context.profile)
             }
 
+        visible |= set(context.task_tools) & INTERNAL_MODEL_TOOL_NAMES & descriptor_by_name.keys()
+
         if context.permission_mode in {"plan", "plan_mode"}:
             visible -= PLAN_MUTATING_TOOLS
 
@@ -207,7 +211,7 @@ class ToolExposureResolver:
                 requested = {
                     name
                     for name in requested
-                    if self._explicit_allows(descriptor_by_name[name])
+                    if self._explicit_allows(descriptor_by_name[name]) or name in context.task_tools
                 }
                 visible |= requested
             visible &= requested
@@ -217,6 +221,8 @@ class ToolExposureResolver:
 
         if context.run_kind != "sidebar":
             visible -= set(SIDEBAR_TOOLS)
+        if context.run_kind != "sidebar" or not _patterns_include(context.allowed_tools, "supervise"):
+            visible.discard("supervise")
         if context.run_kind != "chat":
             visible -= {"create_goal", "get_goal", "update_goal"}
         visible -= self._hidden

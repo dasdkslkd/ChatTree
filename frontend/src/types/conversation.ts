@@ -19,6 +19,8 @@ export interface Conversation {
   multi_agent_mode?: MultiAgentMode;
   current_node_id: string;
   sidebar_parent_id?: string | null;
+  supervised?: boolean;
+  supervision_locked?: boolean;
   workspace?: WorkspaceContext;
   total_tokens: {
     prompt_tokens: number;
@@ -30,6 +32,7 @@ export interface Conversation {
 export type MultiAgentMode = 'none' | 'explicit_request_only' | 'proactive';
 
 export interface ConversationCreateRequest {
+  supervised?: boolean;
   title?: string;
   prompt_id?: string;
   prompt_mode?: 'override' | 'append';

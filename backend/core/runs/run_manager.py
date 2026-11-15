@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sqlite3
 import uuid
@@ -27,7 +28,7 @@ from .projector import project_run, resolve_text, terminal_result
 from .projector import store_text as store_journal_text
 from .public import public_run_dict
 from .repository import MemoryRunRepository, RunRepository
-from .types import FINISHED_RUN_STATUSES, RunKind, RunRecord, RunStatus, TerminalRunResult
+from .types import FINISHED_RUN_STATUSES, RETRYABLE_RUN_STATUSES, RunKind, RunRecord, RunStatus, TerminalRunResult
 
 
 logger = logging.getLogger(__name__)
@@ -191,7 +192,27 @@ class RunManager:
         run_kind = kind if isinstance(kind, RunKind) else RunKind(str(kind))
         if run_kind == RunKind.CHAT and self.conversation_execution is not None:
             metadata = self.conversation_execution.bind_start_context(conversation_id, anchor_node_id, dict(metadata or {}))
-        canonical_journal_context(run_kind, metadata)
+        context = canonical_journal_context(run_kind, metadata)
+        persistence = getattr(self.repository, "persistence", None)
+        settings_row = None
+        if persistence is not None:
+            with persistence.connect() as conn:
+                settings_row = conn.execute("SELECT settings_json FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        if settings_row:
+            settings = json.loads(settings_row[0] or "{}")
+            if settings.get("supervised"):
+                from .start_service import RunStartValidationError
+                expected_permission = "full_allow" if settings.get("sidebar_parent_id") else "auto_approve"
+                if run_kind not in {RunKind.CHAT, RunKind.COMMAND} or (settings.get("sidebar_parent_id") and run_kind == RunKind.COMMAND):
+                    raise RunStartValidationError("实验模式只能运行固定的监督、执行和所属命令")
+                if run_kind == RunKind.CHAT and context["permission_mode"] != expected_permission:
+                    raise RunStartValidationError("实验会话的角色权限不可改变")
+                if run_kind == RunKind.CHAT and not settings.get("sidebar_parent_id") and (metadata or {}).get("trigger") != "goal":
+                    raise RunStartValidationError("实验执行者只能由目标调度器启动")
+                if create_target_node:
+                    with persistence.connect() as conn:
+                        if conn.execute("SELECT 1 FROM nodes WHERE conversation_id = ? AND parent_id = ?", (conversation_id, anchor_node_id)).fetchone():
+                            raise RunStartValidationError("实验模式只允许线性追加，不能从历史节点创建分支")
         profiler = get_profiler()
         with profiler.span(
             "run.create",
@@ -447,11 +468,17 @@ class RunManager:
     async def reactivate_run(self, run_id: str) -> RunRecord:
         async with self._lock:
             stored = self.repository.get_run(run_id)
-            if stored is None or stored.get("kind") != RunKind.CHAT.value or stored.get("status") not in {RunStatus.FAILED.value, RunStatus.CANCELLED.value}:
-                raise ValueError("only a failed or cancelled chat run can be retried")
+            if stored is None or stored.get("kind") != RunKind.CHAT.value or stored.get("status") not in RETRYABLE_RUN_STATUSES:
+                raise ValueError("只能重试失败、已取消或已中断的对话运行")
             if self._subscribers.get(run_id):
                 raise ValueError("run subscribers must finish before retry")
             target_node_id = stored.get("target_node_id")
+            persistence = getattr(self.repository, "persistence", None)
+            if persistence is not None:
+                with persistence.connect() as conn:
+                    settings = conn.execute("SELECT settings_json FROM conversations WHERE id = ?", (stored["conversation_id"],)).fetchone()
+                    if settings and json.loads(settings[0] or "{}").get("supervised"):
+                        raise ValueError("实验模式不允许原位重跑，请由监督者调整目标继续")
             if not target_node_id:
                 raise ValueError("chat run is missing its target node")
             if self.repository.is_conversation_deleted(str(stored["conversation_id"])):
@@ -510,6 +537,21 @@ class RunManager:
                 finished_at = float(stored["finished_at"])
                 payload = self._payload_only(stored)
             else:
+                # 非成功结束必须封存未完成调用；成功结束仍由协议校验拒绝遗漏结果。
+                if final_status != RunStatus.COMPLETED:
+                    results = self._interrupted_tool_results(existing_records, run_id)
+                    for result in self.journal.append_records(record.conversation_id, run_id, results, durable=True):
+                        self._apply_record(record, result)
+                        event = indexed_stream_event(record.stream_revision, {
+                            "event_type": result["record_type"],
+                            "record_index": result["record_index"],
+                            **self._payload_only(result),
+                        })
+                        self.journal.append_stream(self._events[run_id], [event])
+                        record.stream_revision += 1
+                    if results:
+                        for signal in self._subscribers.get(run_id, set()):
+                            signal.set()
                 finished_at = time()
                 payload = {
                     "status": final_status.value,
@@ -901,32 +943,8 @@ class RunManager:
                     continue
                 repository.reactivate_run(run_id)
             if rows[-1][1] != "run_finished":
-                declared = {
-                    int(call["ref"])
-                    for row in rows
-                    if row[1] == "message_committed" and row[2].get("role") == "assistant"
-                    for call in row[2].get("tool_calls") or []
-                }
-                started = {int(row[2]["ref"]) for row in rows if row[1] == "tool_execution_started"}
-                completed = {int(row[2]["ref"]) for row in rows if row[1] == "tool_result_committed"}
-                for ref in sorted(declared - completed):
-                    unknown = ref in started
-                    journal.append_record(
-                        conversation_id,
-                        run_id,
-                        canonical_run_record(
-                            "tool_result_committed",
-                            {
-                                "ref": ref,
-                                "result_id": f"recovery:{run_id}:{ref}",
-                                "status": "failed" if unknown else "cancelled",
-                                "output": "工具副作用状态未知，未自动重放。" if unknown else "运行在工具执行前中断。",
-                                **({"error": "工具副作用状态未知"} if unknown else {}),
-                                "created_at": time(),
-                            },
-                        ),
-                        durable=True,
-                    )
+                for result in cls._interrupted_tool_results(journal.read_records(conversation_id, run_id), run_id):
+                    journal.append_record(conversation_id, run_id, result, durable=True)
                 journal.append_terminal_record(
                     conversation_id,
                     run_id,
@@ -944,6 +962,28 @@ class RunManager:
             repository.commit_records(run_id, rows)
             journal.delete_journal(conversation_id, run_id)
         return recovered
+
+    @staticmethod
+    def _interrupted_tool_results(records: list[dict[str, Any]], run_id: str) -> list[dict[str, Any]]:
+        declared = {
+            int(call["ref"])
+            for record in records
+            if record["record_type"] == "message_committed" and record.get("role") == "assistant"
+            for call in record.get("tool_calls") or []
+        }
+        started = {int(record["ref"]) for record in records if record["record_type"] == "tool_execution_started"}
+        completed = {int(record["ref"]) for record in records if record["record_type"] == "tool_result_committed"}
+        return [
+            canonical_run_record("tool_result_committed", {
+                "ref": ref,
+                "result_id": f"recovery:{run_id}:{ref}",
+                "status": "failed" if ref in started else "cancelled",
+                "output": "工具副作用状态未知，未自动重放。" if ref in started else "运行在工具执行前中断。",
+                **({"error": "工具副作用状态未知"} if ref in started else {}),
+                "created_at": time(),
+            })
+            for ref in sorted(declared - completed)
+        ]
 
     def _hydrate_active_runs(self) -> None:
         for stored in self.repository.list_active():

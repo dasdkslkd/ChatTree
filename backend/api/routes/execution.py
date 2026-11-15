@@ -55,6 +55,8 @@ async def get_execution(conversation_id: str, service: ConversationExecution = D
 
 @router.put("/conversations/{conversation_id}/goal")
 async def set_goal(conversation_id: str, body: SetGoalRequest, service: ConversationExecution = Depends(get_conversation_execution)):
+    if service.supervision and service.supervision.role(conversation_id):
+        raise HTTPException(409, "实验模式的目标由监督者制定，请向监督者发送要求")
     if not body.request.content.strip():
         raise HTTPException(422, "目标不能为空")
     settings = body.request.model_dump(exclude={"content", "parent_node_id", "import_files", "image_refs", "focus_new_node"})
@@ -70,14 +72,22 @@ async def set_goal(conversation_id: str, body: SetGoalRequest, service: Conversa
 
 @router.patch("/conversations/{conversation_id}/goal")
 async def change_goal_status(conversation_id: str, body: GoalStatusRequest, service: ConversationExecution = Depends(get_conversation_execution)):
+    if service.supervision and service.supervision.role(conversation_id) and body.status not in {"active", "paused"}:
+        raise HTTPException(409, "实验模式只提供用户暂停和继续，完成状态由执行者核验后更新")
     try:
-        return await service.change_status(conversation_id, body.status)
+        result = await service.change_status(conversation_id, body.status, reason="用户暂停" if body.status == "paused" else "")
+        if service.supervision and service.supervision.role(conversation_id) == "executor" and body.status == "paused":
+            for run in list(service.run_manager.list_active(conversation_id)):
+                await service.supervision.stop_run(run["run_id"])
+        return result
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
 
 @router.delete("/conversations/{conversation_id}/goal")
 async def clear_goal(conversation_id: str, service: ConversationExecution = Depends(get_conversation_execution)):
+    if service.supervision and service.supervision.role(conversation_id):
+        raise HTTPException(409, "实验模式保留目标及累计用量，请通过监督者调整目标")
     return await service.clear_goal(conversation_id)
 
 

@@ -109,4 +109,4 @@ export interface SendMessageRequest {
   image_refs?: AttachmentReference[];
 }
 
-export type ToolPermissionMode = 'auto_approve' | 'full_allow' | 'modify_only' | 'ask_always' | 'plan';
+export type ToolPermissionMode = 'auto_approve' | 'full_allow' | 'modify_only' | 'ask_always' | 'plan' | 'supervised';

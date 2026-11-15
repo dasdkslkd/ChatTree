@@ -156,6 +156,8 @@ class ConversationMetadata(TypedDict, total=False):
     thinking_enabled: Optional[bool]  # 当前对话的思考模式开关（None=不发送）
     schema_version: Optional[int] # 持久化 schema 版本
     sidebar_parent_id: Optional[str] # 侧边对话关联的主对话
+    supervised: bool             # 固定监督与执行双角色
+    supervision_locked: bool    # 首条消息已接收，禁止切换模式和分支
     workspace: Dict[str, Any] # 对话绑定的工作区快照
     selected_system_prompt: Dict[str, Any] # 选中的系统提示词快照
 

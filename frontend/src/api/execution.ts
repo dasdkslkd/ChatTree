@@ -13,6 +13,7 @@ export interface ConversationGoal {
   active_since: number | null;
   updated_at: number;
   reason: string;
+  supervision_accepted?: boolean;
 }
 
 export interface QueuedSubmission {
@@ -32,6 +33,7 @@ const path = (conversationId: string) => `/conversations/${encodeURIComponent(co
 const queuePath = (conversationId: string, id: string) => `${path(conversationId)}/messages/queue/${encodeURIComponent(id)}`;
 
 export const executionApi = {
+  get: async (conversationId: string): Promise<ExecutionSnapshot> => (await apiClient.get(`${path(conversationId)}/execution`)).data,
   setGoal: async (conversationId: string, request: SendMessageRequest, tokenBudget: number | null, replace: boolean): Promise<ExecutionSnapshot> =>
     (await apiClient.put(`${path(conversationId)}/goal`, { request, token_budget: tokenBudget, replace })).data,
   setGoalStatus: async (conversationId: string, status: 'active' | 'paused'): Promise<ExecutionSnapshot> =>

@@ -2,6 +2,8 @@ from fastapi import Request
 
 from backend.core.chat.execution import ConversationExecution
 from backend.core.tools.goal_tools import register_goal_tools
+from backend.core.chat.supervision import Supervision
+from backend.core.tools.supervision_tools import SuperviseTool
 
 
 def execution_for_app(app) -> ConversationExecution:
@@ -19,10 +21,24 @@ def execution_for_app(app) -> ConversationExecution:
             )
 
         service = ConversationExecution(app.state.chat_manager, app.state.run_manager, start_message)
+        async def open_sidebar(conversation_id):
+            from .routes.conversations import open_sidebar_conversation
+            return await open_sidebar_conversation(conversation_id, app.state.chat_manager)
+
+        async def stop_run(run_id):
+            from .routes.run_control import stop_run_tree
+            return await stop_run_tree(
+                run_id, run_manager=app.state.run_manager, chat_manager=app.state.chat_manager,
+                command_executor=app.state.command_executor, subagent_executor=app.state.subagent_executor,
+                workflow_manager=app.state.workflow_manager,
+            )
+
+        service.supervision = Supervision(service, open_sidebar, stop_run)
         app.state.conversation_execution = service
         app.state.chat_manager.conversation_execution = service
         app.state.run_manager.conversation_execution = service
         register_goal_tools(app.state.tool_manager, service)
+        app.state.tool_manager.register(SuperviseTool())
     return service
 
 

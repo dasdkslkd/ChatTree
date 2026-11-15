@@ -41,7 +41,8 @@ class SQLiteExecutionRepository:
     def pending_conversations(self) -> list[str]:
         with self.persistence.connect() as conn:
             rows = conn.execute(
-                "SELECT conversation_id FROM conversation_goals WHERE status = 'active' "
+                "SELECT g.conversation_id FROM conversation_goals g JOIN conversations c ON c.id = g.conversation_id "
+                "WHERE g.status = 'active' OR (g.status != 'complete' AND json_extract(c.settings_json, '$.supervised') = 1) "
                 "UNION SELECT conversation_id FROM queued_messages WHERE error IS NULL AND dispatched_run_id IS NULL"
             ).fetchall()
         return [str(row[0]) for row in rows]

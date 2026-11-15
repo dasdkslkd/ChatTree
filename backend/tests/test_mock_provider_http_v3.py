@@ -443,8 +443,8 @@ def _open_http_v3_runtime(tmp_path: Path, mock_server):
     persistence = SQLitePersistence(home)
     persistence.initialize()
     chat_repository = ChatRepository(persistence)
-    run_repository = SQLiteRunRepository(persistence)
     task_repository = SQLiteTaskRepository(persistence)
+    run_repository = SQLiteRunRepository(persistence, task_repository=task_repository)
     run_manager = RunManager(repository=run_repository)
     producer_registry = ProducerRegistry.for_run_manager(run_manager)
     coordinator = RunStartCoordinator(run_manager, producer_registry)
@@ -454,6 +454,8 @@ def _open_http_v3_runtime(tmp_path: Path, mock_server):
     run_manager.task_service = task_service
 
     tool_manager = ToolManager(runtime_config, chat_repository=chat_repository)
+    from backend.core.tools.task_tools import register_task_tools
+    register_task_tools(tool_manager, task_service)
     approval_manager = ApprovalManager()
     command_executor = CommandExecutor(run_manager, task_service=task_service)
     tool_manager.command_executor = command_executor
@@ -2360,6 +2362,42 @@ def test_http_powershell_quoting_and_syntax_failure(http_v3_runtime, scenario, s
     assert "examples" not in shell_schema["description"]
     assert "tools.code" not in shell_schema["description"]
     messages = requests[-1]["messages"]
+    results = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+    assert len(results) == 1
+    assert results[0]["status"] == status
+    assert results[0]["exit_code"] == exit_code
+    assert runtime.mock_state.stream_request_count == 2
+    assert runtime.mock_state.errors == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows PowerShell 7")
+@pytest.mark.parametrize("scenario,status,exit_code,output", [
+    ("test_command_quoting", "completed", 0, "MOCK_PWSH_QUOTES_OK"),
+    ("test_command_invalid_quote", "failed", 1, "UNCLOSED"),
+])
+def test_http_powershell_quoting_and_syntax_failure(http_v3_runtime, scenario, status, exit_code, output):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime, "命令引号与失败状态验收")
+    run = _start_run(runtime, conversation, scenario, scenario, permission_mode="bypass_permissions")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+
+    commands = [item for item in runtime.run_manager.list_runs(conversation["id"]) if item["kind"] == "command"]
+    assert len(commands) == 1
+    command = _wait_finished(runtime, commands[0]["run_id"])
+    assert command["status"] == status
+    result = runtime.app.state.command_executor.snapshot(command["run_id"])
+    assert result["exit_code"] == exit_code
+    assert output in result.get("stdout", "") + result.get("stderr", "")
+    assert command["run_id"] not in runtime.app.state.command_executor._processes
+
+    records = runtime.run_repository.read_records(command["run_id"])
+    assert records[0]["context"]["shell_id"] == "pwsh"
+    assert records[0]["context"]["shell"] == runtime.app.state.command_executor.shell_profile.executable
+    assert runtime.run_repository.get_run(command["run_id"])["committed_at"] is not None
+    assert sum(record["record_type"] == "run_finished" for record in records) == 1
+    assert records[-1]["status"] == status
+
+    messages = runtime.mock_state.snapshot()["requests"][-1]["messages"]
     results = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
     assert len(results) == 1
     assert results[0]["status"] == status
