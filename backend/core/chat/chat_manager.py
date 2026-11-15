@@ -1455,7 +1455,7 @@ class ChatManager:
         tokens_used = 0
         usage_info = None
         context_usage = None
-        context_estimate = 0
+        context_estimate = None
         loop_finished = False
         generation_rate: dict[str, float] | None = None
         sampled_output_tokens = 0
@@ -1471,12 +1471,44 @@ class ChatManager:
                 if append_to_existing_node and run_id and self.run_manager
                 else []
             )
+            # 原运行重新激活后，节点统计尚未包含日志中的历史；直接恢复最近的上下文用量。
+            last_usage = next((
+                record for record in reversed(prior_records)
+                if record.get("usage") and record.get("subtype") != "compact_boundary"
+            ), None)
+            if last_usage:
+                context_usage = last_usage["usage"]
+                if context_usage.get("input_breakdown"):
+                    context_estimate = sum(context_usage["input_breakdown"].values())
+                    if last_usage.get("role") == "assistant":
+                        last_output = next(
+                            message for message in _canonical_messages_by_node(
+                                self.chat_repository, conversation_id, [new_node["id"]],
+                            )[new_node["id"]]
+                            if message["id"] == last_usage["message_id"]
+                        )
+                        context_estimate += self._rough_token_count_for_messages([last_output])
+            elif append_to_existing_node:
+                context_usage = (new_node.get("usage") or {}).get("active_context_usage")
             tool_refs = ToolRefRegistry({
                 call["tool_call_id"]: call["ref"]
                 for record in prior_records
                 if record["record_type"] == "message_committed"
                 for call in record.get("tool_calls", [])
             })
+            # 恢复已提交的执行阶段；摘要不是新要求，不能让完成的回答再次生成。
+            last_message = next((
+                record for record in reversed(prior_records)
+                if record["record_type"] == "message_committed"
+                and record["audience"] != "internal"
+                and record.get("subtype") != "compact_summary"
+            ), None)
+            loop_finished = bool(
+                last_message and last_message["role"] == "assistant"
+                and last_message["audience"] == "both"
+                and not last_message.get("tool_calls")
+                and not last_message.get("interrupted")
+            )
             tool_round = 0
             model_round_index = 0
             seen_run_inputs = {
@@ -1593,32 +1625,34 @@ class ChatManager:
                 live_context_input_tokens = sum(input_breakdown.values())
                 if context_usage:
                     # 已确认的上下文不再重新估算，只计入此后新增的消息和工具结果。
-                    live_context_input_tokens = usage_total(context_usage) + max(
-                        live_context_input_tokens - context_estimate, 0,
+                    live_context_input_tokens = (
+                        max(live_context_input_tokens, usage_total(context_usage))
+                        if context_estimate is None
+                        else usage_total(context_usage) + max(live_context_input_tokens - context_estimate, 0)
                     )
-                if model_round_index:
-                    auto_result = await self._auto_compact_if_needed(
-                        conversation_id,
-                        parent_node_id=new_node["id"],
-                        target_model=target_model,
-                        target_provider=target_provider,
-                        context_window=self._effective_context_window(meta.get("context_length")),
-                        created_by_run_id=run_id,
-                        context_tokens=live_context_input_tokens,
-                        stream_controller=controller,
-                        context_messages=messages,
-                        tools=tools,
-                        last_pre_compact_message_id=last_pre_compact_message_id,
-                    )
-                    if auto_result["was_compacted"]:
-                        compact_result = auto_result["result"]
-                        messages = compact_result["messages"]
-                        usage_info = add_usage(usage_info, {"total_tokens": compact_result["tokens_used"]})
-                        tokens_used = usage_total(usage_info)
-                        context_usage = None
-                        context_estimate = 0
-                        input_breakdown = self._input_token_breakdown(messages, tools)
-                        live_context_input_tokens = sum(input_breakdown.values())
+                # 每次普通模型请求前都检查，包括首次发送和失败后的恢复。
+                auto_result = await self._auto_compact_if_needed(
+                    conversation_id,
+                    parent_node_id=new_node["id"],
+                    target_model=target_model,
+                    target_provider=target_provider,
+                    context_window=self._effective_context_window(meta.get("context_length")),
+                    created_by_run_id=run_id,
+                    context_tokens=live_context_input_tokens,
+                    stream_controller=controller,
+                    context_messages=messages,
+                    tools=tools,
+                    last_pre_compact_message_id=last_pre_compact_message_id,
+                )
+                if auto_result["was_compacted"]:
+                    compact_result = auto_result["result"]
+                    messages = compact_result["messages"]
+                    usage_info = add_usage(usage_info, {"total_tokens": compact_result["tokens_used"]})
+                    tokens_used = usage_total(usage_info)
+                    context_usage = None
+                    context_estimate = 0
+                    input_breakdown = self._input_token_breakdown(messages, tools)
+                    live_context_input_tokens = sum(input_breakdown.values())
                 has_run_input, _ = await self._consume_run_inputs(
                     conversation_id, new_node["id"], run_id, messages, seen_run_inputs,
                     finish=loop_finished,
@@ -1631,6 +1665,13 @@ class ChatManager:
                     text_buffers.close()
                     continue
                 if loop_finished:
+                    if not pending_terminal_chunks:
+                        pending_terminal_chunks.append(StreamChunk(
+                            status=StreamStatus.COMPLETE, content=None,
+                            node_id=new_node["id"], target_node_id=new_node["id"],
+                            conversation_id=conversation_id, run_id=run_id,
+                            tokens_used=tokens_used,
+                        ))
                     break
                 round_input_usage = estimated_usage(live_context_input_tokens, 0)
                 for key in ("cached_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
@@ -2020,7 +2061,7 @@ class ChatManager:
                         round_content.strip() or round_output_items
                         or (round_status == "stopped" and round_reasoning.strip())
                     ):
-                        yield self._assistant_record_stream_chunk(
+                        partial = self._assistant_record_stream_chunk(
                             message_id=assistant_message_id,
                             round_index=committed_round_index,
                             content=round_content,
@@ -2035,6 +2076,8 @@ class ChatManager:
                             conversation_id=conversation_id,
                             run_id=run_id,
                         )
+                        partial["payload"]["interrupted"] = True
+                        yield partial
                     if complete_chunk:
                         complete_chunk["conversation_id"] = conversation_id
                         complete_chunk["run_id"] = run_id

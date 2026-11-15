@@ -244,6 +244,9 @@ def terminal_result(
             if record.get("subtype") == "prune_summary":
                 result["content"] = resolve_text(record["content"], blobs)
         return result
+    stopped_output = next((
+        record for record in reversed(records) if record["record_type"] == "message_committed"
+    ), None) if terminal["status"] == "cancelled" else None
     for record in reversed(records[:-1]):
         record_type = str(record["record_type"])
         if record_type == "run_result":
@@ -253,7 +256,7 @@ def terminal_result(
                 result["result"] = deepcopy(record["data"])
             break
         if record_type == "message_committed" and record.get("role") == "assistant":
-            if not record.get("tool_calls") and not record.get("interrupted"):
+            if not record.get("tool_calls") and (not record.get("interrupted") or record is stopped_output):
                 result["content"] = resolve_text(record["content"], blobs)
                 break
     return result

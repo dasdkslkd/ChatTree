@@ -1303,6 +1303,9 @@ def test_http_stop_preserves_reasoning_in_committed_and_reopened_transcript(tmp_
         assert len(assistants) == 1
         assert assistants[0]["reasoning"]["inline"] == reasoning
         assert assistants[0]["content"]["inline"] == content
+        assert assistants[0]["interrupted"]
+        from backend.core.runs.projector import terminal_result
+        assert terminal_result(records, None)["content"] == content
         assert "停止后不应出现" not in json.dumps(records, ensure_ascii=False)
         before_reopen = runtime.client.get(
             f"/api/v1/conversations/{conversation['id']}/transcript",

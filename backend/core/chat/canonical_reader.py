@@ -67,6 +67,9 @@ def messages_by_node(
             prune_run = is_prune_summary_run(records)
             completed = bool(records and records[-1].get("record_type") == "run_finished"
                              and records[-1]["status"] == "completed")
+            stopped_output = next((
+                record for record in reversed(records) if record["record_type"] == "message_committed"
+            ), None) if records and records[-1].get("status") == "cancelled" else None
             for record in records:
                 pending_input = record.get("record_type") == "run_input_received"
                 if pending_input and record["message_id"] in applied:
@@ -107,7 +110,8 @@ def messages_by_node(
                     if field_name in record:
                         message[field_name] = record[field_name]
                 if role == Role.ASSISTANT:
-                    if record.get("interrupted"):
+                    # 停止时的最后一段正文仍单独展示；中断标记只阻止把它当作已完成回答续跑。
+                    if record.get("interrupted") and record is not stopped_output:
                         message["subtype"] = "assistant_round"
                     if record.get("reasoning") is not None:
                         message["reasoning"] = resolve_text(record["reasoning"], blobs)

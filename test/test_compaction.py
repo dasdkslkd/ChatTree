@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -885,37 +886,49 @@ def test_agent_loop_compacts_multiple_times_in_same_node(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("with_tool", [False, True])
 @pytest.mark.parametrize("ending", ["error", "length", "empty"])
-def test_failed_in_run_compaction_keeps_original_context(tmp_path, monkeypatch, with_tool, ending):
+def test_failed_in_run_compaction_resumes_without_repeating_completed_work(tmp_path, monkeypatch, with_tool, ending):
+    from backend.api.routes.messages import retry_message_run
+    from backend.core.runs import ProducerRegistry
     from test_stream_tool_approval import FakeStreamingToolManager, make_tool_call
 
     manager = _manager(str(tmp_path))
     manager.tool_manager = FakeStreamingToolManager()
     monkeypatch.setitem(cfg.data, "context_window", 200_000)
-    conversation = manager.create_conversation("压缩失败保留历史")
+    conversation = manager.create_conversation("压缩失败恢复原阶段")
     cid = conversation.metadata["id"]
 
     class Provider(CompactProvider):
         closed = False
+        compact_succeeds = False
 
         async def generate_response_stream(self, model, messages, **kwargs):
             if kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS:
+                self.calls.append("compact")
                 try:
-                    if ending != "empty":
-                        yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="未完成的摘要")
-                    if ending == "error":
-                        yield StreamChunk(status=StreamStatus.ERROR, error="摘要生成失败")
+                    if self.compact_succeeds:
+                        yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="<summary>原始请求和已完成工作。</summary>")
+                        yield StreamChunk(status=StreamStatus.COMPLETE, tokens_used=42, metadata={"finish_reason": "stop"})
                     else:
-                        yield StreamChunk(status=StreamStatus.COMPLETE, metadata={"finish_reason": "length" if ending == "length" else "stop"})
+                        if ending != "empty":
+                            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="未完成的摘要")
+                        if ending == "error":
+                            yield StreamChunk(status=StreamStatus.ERROR, error="摘要生成失败")
+                        else:
+                            yield StreamChunk(status=StreamStatus.COMPLETE, metadata={"finish_reason": "length" if ending == "length" else "stop"})
                 finally:
                     self.closed = True
                 return
-            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="原始答复")
-            if with_tool:
+            self.calls.append("response")
+            first = self.calls.count("response") == 1
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="原始答复" if first else "工具执行后的答复")
+            if first and with_tool:
                 yield StreamChunk(status=StreamStatus.CONTENT, event_type="tool_calls_committed",
                                   tool_calls=[make_tool_call("filesystem__read_file", {"path": "1.txt"})])
+            # 工具轮次的已确认用量尚未越线；新增工具结果使上下文达到阈值。
+            total = (179_999 if with_tool else 180_000) if first else 9
             yield StreamChunk(status=StreamStatus.COMPLETE,
-                              usage_info={"input_tokens": 179_998, "output_tokens": 2, "total_tokens": 180_000, "source": "api"},
-                              metadata={"finish_reason": "tool_calls" if with_tool else "stop"})
+                              usage_info={"input_tokens": total - 2, "output_tokens": 2, "total_tokens": total, "source": "api"},
+                              metadata={"finish_reason": "tool_calls" if first and with_tool else "stop"})
 
     provider = Provider()
     manager.model_manager.provider = provider
@@ -926,6 +939,7 @@ def test_failed_in_run_compaction_keeps_original_context(tmp_path, monkeypatch, 
             terminals = [chunk for chunk in chunks if chunk["status"] in {StreamStatus.COMPLETE, StreamStatus.ERROR, StreamStatus.STOPPED}]
             assert len(terminals) == 1 and terminals[0]["status"] == StreamStatus.ERROR
             run_id = terminals[0]["run_id"]
+            node_id = terminals[0]["target_node_id"]
             records = manager.run_manager.read_records(run_id)
             assert not any(record.get("subtype") in {"compact_boundary", "compact_summary"} for record in records)
             assert sum(record["record_type"] == "tool_result_committed" for record in records) == int(with_tool)
@@ -934,6 +948,105 @@ def test_failed_in_run_compaction_keeps_original_context(tmp_path, monkeypatch, 
             context = manager._prepare_messages_for_api_with_conversation(manager.get_conversation(cid))
             assert "原始请求" in [message["content"] for message in context]
             assert provider.closed and not manager._active_controllers
+            assert provider.calls == ["response", "compact"]
+
+            # 连续失败仍只重试摘要；重试必须沿真实入口复用原运行和原节点。
+            for succeeds in (False, True):
+                provider.compact_succeeds = succeeds
+                before = manager.run_manager.read_records(run_id)
+                call_count = len(provider.calls)
+                started = await retry_message_run(run_id, manager.run_manager, manager)
+                body = json.loads(started.body)
+                assert body["run_id"] == run_id and body["target_node_id"] == node_id
+                await ProducerRegistry.for_run_manager(manager.run_manager).task_for(run_id)
+                records = manager.run_manager.read_records(run_id)
+                assert records[:len(before) - 1] == before[:-1]
+                assert provider.calls[call_count:] == ["compact"] + (["response"] if succeeds and with_tool else [])
+                assert records[-1]["status"] == ("completed" if succeeds else "failed")
+                assert not manager._active_controllers and not manager.run_manager.list_active()
+
+            assert sum(record.get("role") == "assistant" for record in records) == 1 + int(with_tool)
+            assert sum(record.get("role") == "user" and not record.get("subtype") for record in records) == 1
+            assert sum(record.get("subtype") == "compact_boundary" for record in records) == 1
+            assert sum(record["record_type"] == "tool_result_committed" for record in records) == int(with_tool)
+            assert len(manager.run_manager.list_runs(cid)) == 1
+            assert manager.run_manager.repository.get_run(run_id)["committed_at"] is not None
+        finally:
+            await manager.run_manager.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("initial_state", ["history", "large_input", "stopped_output"])
+def test_retry_compacts_before_generating_unfinished_answer(tmp_path, monkeypatch, initial_state):
+    from uuid import uuid4
+    from backend.api.routes.messages import SendMessageRequest, _produce_chat_run, retry_message_run
+    from backend.core.runs import ProducerRegistry
+
+    manager = _manager(str(tmp_path))
+    monkeypatch.setitem(cfg.data, "context_window", 200_000)
+    conversation = manager.create_conversation("首次请求和中断回复的压缩恢复")
+    if initial_state == "history":
+        _add_turn(manager, conversation, "历史请求", "历史答复", usage_info={
+            "input_tokens": 179_998, "output_tokens": 2, "total_tokens": 180_000, "source": "api",
+        })
+
+    class Provider(CompactProvider):
+        resuming = False
+
+        async def generate_response_stream(self, model, messages, **kwargs):
+            compact = kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS
+            self.stream_calls.append("compact" if compact else "response")
+            if not self.resuming:
+                if initial_state != "stopped_output":
+                    assert compact  # 历史或当前输入越过阈值，都必须在回答前压缩。
+                    yield StreamChunk(status=StreamStatus.ERROR, error="摘要生成失败")
+                else:
+                    assert not compact
+                    yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text="未完成的答复")
+                    yield StreamChunk(status=StreamStatus.STOPPED, usage_info={
+                        "input_tokens": 179_998, "output_tokens": 2, "total_tokens": 180_000, "source": "api",
+                    })
+                return
+            text = "<summary>保留原始请求。</summary>" if compact else "完成的答复"
+            yield StreamChunk(status=StreamStatus.CONTENT, event_type="content_delta", text=text)
+            yield StreamChunk(status=StreamStatus.COMPLETE, tokens_used=9, usage_info={
+                "input_tokens": 7, "output_tokens": 2, "total_tokens": 9, "source": "api",
+            }, metadata={"finish_reason": "stop"})
+
+    provider = Provider()
+    manager.model_manager.provider = provider
+
+    async def scenario():
+        try:
+            request = SendMessageRequest(
+                content="长" * 200_000 if initial_state == "large_input" else "原始请求",
+                parent_node_id=conversation.current_node_id, model_id="fake-model", provider_id="fake",
+            )
+            run = await manager.run_manager.create_run(
+                conversation_id=conversation.metadata["id"], kind="chat",
+                anchor_node_id=request.parent_node_id, target_node_id=str(uuid4()), create_target_node=True,
+                metadata={"provider_id": "fake", "model_id": "fake-model", "permission_mode": "default", "task_context_mode": "attached"},
+                initial_records=[message_record("user", request.content)],
+            )
+            await _produce_chat_run(
+                run=run, conversation_id=conversation.metadata["id"], request=request,
+                chat_manager=manager, run_manager=manager.run_manager,
+            )
+            run_id = run.run_id
+            records = manager.run_manager.read_records(run_id)
+            assert records[-1]["status"] == ("cancelled" if initial_state == "stopped_output" else "failed")
+            if initial_state == "stopped_output":
+                assert next(record for record in records if record.get("role") == "assistant")["interrupted"]
+            provider.resuming = True
+            provider.stream_calls.clear()
+            await retry_message_run(run_id, manager.run_manager, manager)
+            await ProducerRegistry.for_run_manager(manager.run_manager).task_for(run_id)
+            assert provider.stream_calls == ["compact", "response"]
+            records = manager.run_manager.read_records(run_id)
+            assert records[-1]["status"] == "completed"
+            answers = [record for record in records if record.get("role") == "assistant" and not record.get("interrupted")]
+            assert len(answers) == 1 and manager.run_manager.resolved_text(answers[0]["content"]) == "完成的答复"
         finally:
             await manager.run_manager.close()
 
