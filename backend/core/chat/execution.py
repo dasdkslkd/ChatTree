@@ -146,6 +146,53 @@ class ConversationExecution:
                     raise RunStartValidationError("监督者正在处理上一条消息，请排队发送")
             return await self.start_message(conversation_id, request, key, {}, request_id)
 
+    async def notify_main_conversation(self, sidebar_id: str, source_run_id: str, content: str,
+                                       expected_run_id: str | None = None) -> dict:
+        sidebar = self.chat_manager.chat_repository.get_conversation(sidebar_id)
+        settings = json.loads(sidebar["settings_json"])
+        parent_id = settings["sidebar_parent_id"]
+        supervised = settings.get("supervised")
+        message = {
+            "message_id": str(uuid4()), "role": "tool", "name": "notify_main_conversation",
+            "subtype": "delegation", "audience": "both", "created_at": time(),
+            "content": self.run_manager.stored_text(content),
+            "data": {"source_conversation_id": sidebar_id, "source_run_id": source_run_id},
+        }
+        # 用户发言、队列派发和侧边唤起在同一把锁下选择接收方。
+        async with self._lock(parent_id):
+            node_id = self.chat_manager.chat_repository.get_conversation(parent_id)["current_node_id"]
+            active = [run for run in self.run_manager.list_active(parent_id)
+                      if run["kind"] == "chat" and run.get("target_node_id")]
+            if expected_run_id:
+                run = self.run_manager.get_run(expected_run_id)
+                if not run or run["conversation_id"] != parent_id or run["kind"] != "chat":
+                    raise ValueError("目标不是本对话的主运行")
+                if run["finished_at"] is not None and (active or run["target_node_id"] != node_id):
+                    raise ValueError("主对话活动运行已变化，请重新读取主对话")
+            else:
+                run = active[0] if len(active) == 1 else next(
+                    (item for item in active if item["target_node_id"] == node_id), None)
+            if run and run["finished_at"] is None:
+                node_id = run["target_node_id"]
+                if await self.chat_manager.deliver_sidebar_input(run, message, interrupt_response=supervised):
+                    return {"status": "accepted", "message_id": message["message_id"], "run_id": run["run_id"]}
+
+            # 通知原文只写入工具消息，不能作为用户输入解析斜杠命令、技能或授权。
+            parent = self.chat_manager.get_conversation(parent_id)
+            if parent is None or node_id not in parent.nodes:
+                raise ValueError("主对话目标分支已删除")
+            focus = node_id == parent.current_node_id
+            parent.switch_to_node(node_id)
+            model, provider = self.chat_manager._resolve_model_for_conversation(parent)
+            request = {"parent_node_id": node_id, "content": "侧边对话转达",
+                       "model_id": model, "provider_id": provider,
+                       "task_context_mode": parent.nodes[node_id].get("task_context_mode"),
+                       "focus_new_node": focus,
+                       **{key: parent.metadata.get(key) for key in ("reasoning_effort", "thinking_enabled")}}
+            result = await self.start_message(parent_id, request, f"sidebar:{message['message_id']}",
+                                              {"trigger": "supervision"} if supervised else {}, initial_message=message)
+            return {"status": "started", "message_id": message["message_id"], "run_id": result.run.run_id}
+
     async def enqueue(self, conversation_id: str, message_id: str, request: dict, blockers: list[str], *, source_run_id: str | None = None) -> dict:
         async with self._lock(conversation_id):
             supervised_dispatch = self.supervision and self.supervision.role(conversation_id) == "executor"

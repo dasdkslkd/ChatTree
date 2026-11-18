@@ -108,10 +108,9 @@ def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3
     older = json.loads(asyncio.run(tool.execute(cursor=read_result["page"]["nextCursor"], _runtime_context=runtime_context)))
     assert older["turns"][0]["id"] == earlier["target_node_id"]
     assert "较早的对话" in json.dumps(older, ensure_ascii=False)
-    with pytest.raises(ValueError, match="没有正在接收引导的运行"):
-        asyncio.run(runtime.chat_manager.send_run_input(
-            conversation_id=parent["id"], source_conversation_id=sidebar["id"],
-            source_run_id=query["run_id"], content="不能投递到其他轮次", expected_run_id=earlier["run_id"],
+    with pytest.raises(ValueError, match="活动运行已变化"):
+        asyncio.run(runtime.chat_manager.conversation_execution.notify_main_conversation(
+            sidebar["id"], query["run_id"], "不能投递到其他轮次", earlier["run_id"],
         ))
     monkeypatch.setitem(SCENARIOS, "test_sidebar_guide", {
         0: [VerifyContext("assistant", "已读取实时进展。"),
@@ -197,19 +196,58 @@ def test_sidebar_reads_workspace_and_web_through_existing_tools(http_v3_runtime,
         runtime.client.portal.call(fetch.close)
 
 
-def test_sidebar_notification_rejects_finished_main(http_v3_runtime, monkeypatch):
+@pytest.mark.parametrize("main_state", ["empty", "completed", "stopping"])
+def test_main_starts_reply_when_previous_turn_cannot_receive(http_v3_runtime, monkeypatch, main_state):
     runtime = http_v3_runtime
     parent = _create_conversation(runtime)
-    main = _start_run(runtime, parent, "echo:主对话完成", "finished-main")
-    assert _wait_finished(runtime, main["run_id"])["status"] == "completed"
+    anchor = parent["current_node_id"]
+    scenario = "test_sidebar_awakened"
+    if main_state == "completed":
+        monkeypatch.setitem(SCENARIOS, scenario, {0: [Content("此前的回答"), Finish()]})
+        previous = _start_run(runtime, parent, scenario, "finished-main")
+        assert _wait_finished(runtime, previous["run_id"])["status"] == "completed"
+        anchor = previous["target_node_id"]
+    if main_state == "stopping":
+        # 在停止流程的两个正式步骤之间发送通知，旧轮结束后才允许新轮回答。
+        async def stopping_turn():
+            node = runtime.chat_manager.chat_repository.create_node(parent["id"], parent_id=anchor)
+            run = await runtime.run_manager.create_run(
+                conversation_id=parent["id"], kind="chat", anchor_node_id=anchor, target_node_id=node,
+                metadata={**CHAT_METADATA, "provider_id": "mock", "model_id": "mock-model"},
+                initial_records=[_message(runtime.run_manager, "old", "user", scenario)],
+            )
+            await runtime.run_manager.request_stop(run.run_id)
+            return run
+        stopping = runtime.client.portal.call(stopping_turn)
+        anchor = stopping.target_node_id
     sidebar = runtime.client.post(f"/api/v1/conversations/{parent['id']}/sidebar").json()
-    monkeypatch.setitem(SCENARIOS, "test_sidebar_finished", {
-        0: [ToolCall("notify_main_conversation", json.dumps({"message": "继续检查", "expectedRunId": main["run_id"]})), Finish("tool_calls")],
-        1: [VerifyToolResult("没有正在接收引导的运行"), Content("主对话已结束，未送达引导。"), Finish("stop")],
+    message = "/help 请核对记录，不修改文件"
+    runtime.mock_state.config["script"] = scenario
+    monkeypatch.setitem(SCENARIOS, scenario, {0: [
+        VerifyContext("assistant", "<codex_delegation>"), VerifyContext("assistant", message),
+        VerifyContext("user", message, present=False), Content("收到，先核对记录。"), Finish(),
+    ]})
+    monkeypatch.setitem(SCENARIOS, "test_sidebar_notify", {
+        0: [ToolCall("notify_main_conversation", json.dumps({"message": message})), Finish("tool_calls")],
+        1: [VerifyToolResult('"status": "started"'), Content("已转达。"), Finish()],
     })
-    side = _start_run(runtime, sidebar, "test_sidebar_finished", "finished-side")
+    side = _start_run(runtime, sidebar, "test_sidebar_notify", "notify-side")
+    if main_state == "stopping":
+        _wait_value(lambda: any(r["record_type"] == "tool_execution_started" for r in _records(runtime, side["run_id"])))
+        assert len(runtime.run_manager.list_runs(parent["id"])) == 1
+        runtime.client.portal.call(runtime.run_manager.finish_run, stopping.run_id, RunStatus.CANCELLED)
     assert _wait_finished(runtime, side["run_id"])["status"] == "completed"
-    assert not any(record.get("subtype") == "delegation" for record in _records(runtime, main["run_id"]))
+    receipt = json.loads(next(r["output"] for r in _records(runtime, side["run_id"]) if r["record_type"] == "tool_result_committed"))
+    reply = _wait_finished(runtime, receipt["run_id"])
+    assert reply["status"] == "completed" and reply["anchor_node_id"] == anchor
+    messages = [r for r in _records(runtime, receipt["run_id"]) if r["record_type"] == "message_committed"]
+    assert [r["role"] for r in messages] == ["tool", "assistant"]
+    assert messages[0]["data"] == {"source_conversation_id": sidebar["id"], "source_run_id": side["run_id"]}
+    assert messages[0]["content"]["inline"] == message
+    assert messages[1]["content"]["inline"] == "收到，先核对记录。"
+    transcript = runtime.client.get(f"/api/v1/conversations/{parent['id']}/transcript").json()
+    assert transcript["node_id"] == reply["target_node_id"]
+    assert "侧边对话转达" in json.dumps(transcript["items"], ensure_ascii=False)
     assert runtime.mock_state.errors == 0
 
 

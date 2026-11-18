@@ -9,6 +9,7 @@ import { sendToSupervisor } from '../services/supervision';
 import { getApiErrorMessage } from '../api/errors';
 import { useRunManager } from '../hooks/useRunManager';
 import { streamManager } from '../services/streamManager';
+import { useConversationStore } from '../store/conversationStore';
 import { transcriptService } from '../services/transcript';
 import { createTranscriptRequestCoordinator } from '../services/transcriptRequestCoordinator';
 import type { Conversation } from '../types/conversation';
@@ -56,7 +57,8 @@ export function SidebarConversation({ parentConversationId, supervised = false }
     const subscription = new AbortController();
     subscriptionRef.current = subscription;
     let flushFrame: number | null = null;
-    const unsubscribePatch = streamManager.onTranscriptPatch((patch) => {
+    const seenNotifications = new Set<string>();
+    const unsubscribePatch = streamManager.onTranscriptPatch(async (patch) => {
       const current = sidebarRef.current;
       if (patch.conversation_id !== current?.id) return;
       if (supervised && patch.node_id && current.current_node_id !== patch.node_id) {
@@ -78,6 +80,29 @@ export function SidebarConversation({ parentConversationId, supervised = false }
           flushFrame = null;
           startTransition(() => setTranscript(transcriptRef.current));
         });
+      }
+      // 唤起的主对话可能在两次活动查询之间就已回复；收到转达回执就同步，不等侧栏结束。
+      const delivered = patch.operations.some(op => op.op === 'upsert' && op.item.type === 'assistant_process'
+        && op.item.blocks.some(block => {
+          if (block.type !== 'tool_call' || block.tool_name !== 'notify_main_conversation'
+            || block.status !== 'complete' || !block.tool_result_id || seenNotifications.has(block.tool_result_id)) return false;
+          seenNotifications.add(block.tool_result_id);
+          return true;
+        }));
+      if (!delivered) return;
+      const before = useConversationStore.getState();
+      if (before.currentConversation?.id !== parentConversationId) return;
+      try {
+        await before.loadTree(parentConversationId);
+        const after = useConversationStore.getState();
+        const tip = after.treeData?.current_node_id;
+        if (mounted && tip && after.currentConversation?.id === parentConversationId
+          && after.currentNodeId === before.currentNodeId
+          && after.treeData?.nodes.some(node => node.id === tip && node.parent_id === before.currentNodeId)) {
+          after.setCurrentNodeIdLocal(tip);
+        }
+      } catch (value) {
+        if (mounted) setError(getApiErrorMessage(value, '更新主对话回复失败'));
       }
     });
     const unsubscribeFinish = streamManager.onFinish(({ conversationId }) => {

@@ -76,6 +76,30 @@ function loadHook(hook, marker, bindings, hookSource = source) {
   return new Function(...Object.keys(bindings), `${compiled}; return callback;`)(...Object.values(bindings));
 }
 
+test('侧边通知唤起的快速回复按已保存的分支显示，不覆盖期间的手动切换', async () => {
+  const sidebarSource = ts.createSourceFile('SidebarConversation.tsx', fs.readFileSync(
+    path.join(__dirname, '../src/components/SidebarConversation.tsx'), 'utf8',
+  ), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  for (const switchDuringLoad of [false, true]) {
+    let selected = 'previous';
+    const onPatch = loadHook('streamManager.onTranscriptPatch', 'loadTree(', {
+      sidebarRef: { current: { id: 'side' } }, supervised: false, seenNotifications: new Set(),
+      transcriptRef: { current: {} }, applyTranscriptPatch: () => ({ status: 'ignored' }),
+      parentConversationId: 'main', mounted: true,
+      useConversationStore: { getState: () => ({ currentConversation: { id: 'main' }, currentNodeId: selected,
+        treeData: { current_node_id: 'reply', nodes: [{ id: 'reply', parent_id: 'previous' }] }, loadTree: async () => { if (switchDuringLoad) selected = 'other'; },
+        setCurrentNodeIdLocal: id => { selected = id; },
+      }) },
+    }, sidebarSource);
+    await onPatch({ conversation_id: 'side', operations: [{ op: 'upsert', item: {
+      type: 'assistant_process', blocks: [
+        { type: 'tool_call', tool_name: 'notify_main_conversation', status: 'complete', tool_result_id: 'receipt' },
+      ],
+    } }] });
+    assert.equal(selected, switchDuringLoad ? 'other' : 'reply');
+  }
+});
+
 test('侧边对话连续多轮流式更新和终态刷新保持历史顺序', () => {
   const sidebarSource = ts.createSourceFile('SidebarConversation.tsx', fs.readFileSync(
     path.join(__dirname, '../src/components/SidebarConversation.tsx'), 'utf8',

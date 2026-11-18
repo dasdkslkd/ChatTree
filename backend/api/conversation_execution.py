@@ -11,10 +11,10 @@ def execution_for_app(app) -> ConversationExecution:
     if service is None:
         from .routes.messages import SendMessageRequest, _start_message_run
 
-        async def start_message(conversation_id, payload, key, metadata, request_id=None):
+        async def start_message(conversation_id, payload, key, metadata, request_id=None, *, initial_message=None):
             return await _start_message_run(
                 conversation_id=conversation_id, body=SendMessageRequest.model_validate(payload),
-                request_id=request_id or f"execution:{key}", idempotency_key=key, metadata=metadata,
+                request_id=request_id or f"execution:{key}", idempotency_key=key, metadata=metadata, initial_message=initial_message,
                 chat_manager=app.state.chat_manager, run_manager=app.state.run_manager,
                 coordinator=app.state.run_start_coordinator, subagent_executor=app.state.subagent_executor,
                 workflow_manager=app.state.workflow_manager,

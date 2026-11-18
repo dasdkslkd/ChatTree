@@ -1136,6 +1136,8 @@ def test_sidebar_guidance_during_compaction_survives_context_rebuild(tmp_path, m
     conversation = manager.create_conversation("压缩期间接收引导")
     cid = conversation.metadata["id"]
     sidebar = manager.create_conversation("侧边对话", sidebar_parent_id=cid)
+    from backend.core.chat.execution import ConversationExecution
+    execution = ConversationExecution(manager, manager.run_manager, None)
     guidance = "先查日志，不修改文件"
 
     class Provider(CompactProvider):
@@ -1145,9 +1147,8 @@ def test_sidebar_guidance_during_compaction_survives_context_rebuild(tmp_path, m
             compact = kwargs.get("max_tokens") == COMPACT_MAX_OUTPUT_TOKENS
             if compact:
                 assert not any(guidance in str(message.get("content")) for message in messages)
-                receipt = await manager.send_run_input(
-                    conversation_id=cid, source_conversation_id=sidebar.metadata["id"],
-                    source_run_id="sidebar-turn", content=guidance, expected_run_id=manager.run_manager.list_active(cid)[0]["run_id"],
+                receipt = await execution.notify_main_conversation(
+                    sidebar.metadata["id"], "sidebar-turn", guidance, manager.run_manager.list_active(cid)[0]["run_id"],
                 )
                 assert receipt["status"] == "accepted"
                 text, total = "<summary>已核对原始请求，接下来继续调查。</summary>", 42

@@ -469,10 +469,10 @@ async def retry_message_run(
     if previous["kind"] != RunKind.CHAT.value or previous["status"] not in RETRYABLE_RUN_STATUSES:
         raise HTTPException(status_code=409, detail="只能重试失败、已取消或已中断的对话运行")
     records = run_manager.read_records(run_id)
-    user = next(record for record in records if record["record_type"] == "message_committed" and record["role"] == "user")
+    initial = next(record for record in records if record["record_type"] == "message_committed")
     metadata = previous["metadata"]
     request = SendMessageRequest(
-        content=run_manager.resolved_text(user["content"]),
+        content=run_manager.resolved_text(initial["content"]) if initial["role"] == "user" else "",
         parent_node_id=previous["target_node_id"],
         model_id=metadata["model_id"],
         provider_id=metadata["provider_id"],
@@ -676,6 +676,7 @@ async def _start_message_run(
     subagent_executor: SubagentExecutor,
     workflow_manager: WorkflowManager,
     metadata: dict | None = None,
+    initial_message: dict | None = None,
 ) -> RunStartResult:
     profiler = get_profiler()
     with profiler.span(
@@ -708,7 +709,7 @@ async def _start_message_run(
                 operation="message",
                 conversation_id=conversation_id,
                 anchor_node_id=body.parent_node_id,
-                payload=body.model_dump(mode="json"),
+                payload={**body.model_dump(mode="json"), **({"initial_message": initial_message} if initial_message else {})},
             ),
         )
 
@@ -793,7 +794,7 @@ async def _start_message_run(
             idempotency=idempotency,
             request_id=request_id,
             initial_records=(
-                canonical_run_record("message_committed", {
+                canonical_run_record("message_committed", initial_message or {
                     "message_id": str(uuid4()),
                     "role": "user",
                     "content": run_manager.stored_text(body.content),

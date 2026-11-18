@@ -169,10 +169,10 @@ class ReadMainConversationTool(BaseTool):
 class NotifyMainConversationTool(BaseTool):
     name = "notify_main_conversation"
     description = (
-        "向关联主对话指定运行中的模型发送来自侧边助手的工具信息。"
+        "向关联主对话转达工具信息：运行中送入当前轮，空闲时立即启动一轮回复。"
         "仅在用户明确要求转达或调整主对话方向时调用，忠实保留用户约束。"
         "消息在下一次模型调用前生效，不中断当前工具，也不授予新的用户权限。"
-        "主对话已结束或正在停止时明确失败。"
+        "正在停止的轮次结束后再启动回复。"
     )
     capabilities = {ToolCapability.MUTATES_RUNTIME_STATE}
 
@@ -180,16 +180,13 @@ class NotifyMainConversationTool(BaseTool):
         return {"type": "object", "additionalProperties": False,
                 "properties": {
                     "message": {"type": "string", "minLength": 1, "description": "用户要求转达的方向、约束或纠正。"},
-                    "expectedRunId": {"type": "string", "minLength": 1, "description": "普通侧栏从 thread.activeRuns 读取，实验监督者从 supervise status 的 active_runs 读取；必须是当前执行主运行，变化时发送失败。"},
-                }, "required": ["message", "expectedRunId"]}
+                    "expectedRunId": {"type": "string", "minLength": 1, "description": "指定接收通知的主对话运行。没有活动运行时省略；不会改投其他运行。"},
+                }, "required": ["message"]}
 
     async def execute(self, **kwargs) -> str:
         context = kwargs["_runtime_context"]
         chat_manager = context["chat_manager"]
-        sidebar = chat_manager.chat_repository.get_conversation(context["conversation_id"])
-        result = await chat_manager.send_run_input(
-            conversation_id=json.loads(sidebar["settings_json"])["sidebar_parent_id"],
-            source_conversation_id=context["conversation_id"], source_run_id=context["run_id"],
-            content=kwargs["message"], expected_run_id=kwargs["expectedRunId"],
+        result = await chat_manager.conversation_execution.notify_main_conversation(
+            context["conversation_id"], context["run_id"], kwargs["message"], kwargs.get("expectedRunId"),
         )
         return json.dumps(result, ensure_ascii=False)

@@ -2553,43 +2553,36 @@ class ChatManager:
 
     async def send_run_input(
         self, *, conversation_id: str, content: str, expected_run_id: str,
-        source_conversation_id: Optional[str] = None, source_run_id: Optional[str] = None,
         message_id: Optional[str] = None, import_files: Optional[List[Dict[str, Any]]] = None,
         image_refs: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """接收和收尾共用对话锁；用户输入分别记录接收与应用，侧边转达保留工具身份。"""
+        """接收和收尾共用对话锁；用户输入分别记录接收与应用。"""
         async with self._lock_for(conversation_id):
             conversation = self.get_conversation(conversation_id)
             if conversation is None:
                 raise ValueError("主对话已删除")
-            is_user = source_conversation_id is None
-            if is_user and conversation.metadata.get("supervised") and not conversation.metadata.get("sidebar_parent_id"):
+            if conversation.metadata.get("supervised") and not conversation.metadata.get("sidebar_parent_id"):
                 raise ValueError("实验模式的任务和纠偏请先交给监督者")
             run = self.run_manager.get_run(expected_run_id)
             if not run or run["conversation_id"] != conversation_id or run["kind"] != "chat":
                 raise ValueError("目标不是本对话的主运行")
             payload = {
                 "message_id": message_id or str(uuid.uuid4()),
-                "role": "user" if is_user else "tool",
+                "role": "user",
                 "content": self.run_manager.stored_text(content),
                 "audience": "both", "created_at": time(),
             }
-            if is_user:
-                if import_files:
-                    payload["import_files"] = import_files
-                if image_refs:
-                    payload["image_refs"] = image_refs
-                existing = next((record for record in self.run_manager.read_records(expected_run_id)
-                                 if record["record_type"] == "run_input_received"
-                                 and record["message_id"] == payload["message_id"]), None)
-                if existing is not None:
-                    if any(existing.get(key) != payload.get(key) for key in ("content", "import_files", "image_refs")):
-                        raise ValueError("消息编号已用于不同的引导内容")
-                    return {"message_id": payload["message_id"], "run_id": expected_run_id, "status": "accepted"}
-            else:
-                payload.update(name="notify_main_conversation", subtype="delegation", data={
-                    "source_conversation_id": source_conversation_id, "source_run_id": source_run_id,
-                })
+            if import_files:
+                payload["import_files"] = import_files
+            if image_refs:
+                payload["image_refs"] = image_refs
+            existing = next((record for record in self.run_manager.read_records(expected_run_id)
+                             if record["record_type"] == "run_input_received"
+                             and record["message_id"] == payload["message_id"]), None)
+            if existing is not None:
+                if any(existing.get(key) != payload.get(key) for key in ("content", "import_files", "image_refs")):
+                    raise ValueError("消息编号已用于不同的引导内容")
+                return {"message_id": payload["message_id"], "run_id": expected_run_id, "status": "accepted"}
             controller = self._active_controllers.get(run["target_node_id"])
             if controller is None or await controller.is_stopped():
                 raise ValueError("主对话当前分支没有正在接收引导的运行")
@@ -2599,13 +2592,31 @@ class ChatManager:
             if await self.run_manager.is_stop_requested(run_id):
                 raise ValueError("主对话正在停止，未发送引导")
             events = await self.run_manager.append_event(run_id, canonical_run_event(
-                "run_input_received" if is_user else "message_committed", payload,
+                "run_input_received", payload,
             ))
             if not events:
                 raise ValueError("主对话已经结束，未发送引导")
-            if is_user or conversation.metadata.get("supervised"):
-                controller.input_received.set()
+            controller.input_received.set()
             return {"message_id": payload["message_id"], "run_id": run_id, "status": "accepted"}
+
+    async def deliver_sidebar_input(self, run: dict, message: dict, *, interrupt_response: bool) -> bool:
+        """运行与最后一次输入消费互斥；若正处在启动或收尾阶段，等待接收方就绪或退出。"""
+        run_id = run["run_id"]
+        async with aclosing(self.run_manager.subscribe(run_id, run["stream_revision"])) as events:
+            while True:
+                async with self._lock_for(run["conversation_id"]):
+                    controller = self._active_controllers.get(run["target_node_id"])
+                    if (controller and controller.run_id == run_id and not await controller.is_stopped()
+                            and not await self.run_manager.is_stop_requested(run_id)):
+                        accepted = await self.run_manager.append_event(run_id, canonical_run_event("message_committed", message))
+                        if accepted and interrupt_response:
+                            controller.input_received.set()
+                        return bool(accepted)
+                async for event in events:
+                    if event["event_type"] == "assistant_message_bound":
+                        break
+                else:
+                    return False
 
     async def _consume_run_inputs(
         self, conversation_id: str, node_id: str, run_id: Optional[str],
