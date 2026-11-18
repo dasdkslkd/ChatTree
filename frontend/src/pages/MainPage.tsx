@@ -1690,11 +1690,14 @@ export default function ChatPage() {
           if (branchIds.has(patch.node_id)) applyPatch(patch);
           return;
         }
-        const targetLandedFromVisibleNode = patch.operations.some((operation) =>
+        // 后台派发不含可见用户消息，节点推进以运行的锚点与目标为准。
+        const targetLandedFromVisibleNode = (
+          sourceRun.anchorNodeId === visible.tipNodeId && sourceRun.targetNodeId === patch.node_id
+        ) || patch.operations.some((operation) =>
           operation.op === 'upsert'
           && operation.item.type === 'user_message'
           && operation.item.node_id === patch.node_id
-          && (operation.item.parent_node_id === visible.tipNodeId || sourceRun.anchorNodeId === visible.tipNodeId)
+          && operation.item.parent_node_id === visible.tipNodeId
         );
         if (!targetLandedFromVisibleNode) return;
         // 分支切换先取消待提交绘制，再走即时全量校准路径。

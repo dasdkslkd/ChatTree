@@ -286,6 +286,23 @@ function landedPatch(parentNodeId) {
   };
 }
 
+test('后台派发没有可见用户消息时，按运行锚点和目标推进当前分支', async () => {
+  for (const [tip, target, follows] of [
+    ['node-old', 'node-new', true], ['sibling', 'node-new', false], ['node-old', 'other-target', false],
+  ]) {
+    const app = harness({ runId: 'chat', kind: 'chat', anchorNodeId: 'node-old', targetNodeId: target }, tip);
+    const process = { id: 'process', type: 'assistant_process', node_id: 'node-new', run_id: 'chat', blocks: [] };
+    app.patch({
+      type: 'transcript_patch', conversation_id: 'conv-1', node_id: 'node-new', revision: 2,
+      base_revision: null, reset: true, operations: [{ op: 'upsert', index: 0, item: process }],
+    });
+    await app.flush();
+    assert.equal(app.store.currentNodeId, follows ? 'node-new' : tip);
+    assert.deepEqual(app.snapshots, follows ? ['node-new'] : []);
+    assert.equal(app.transcriptStateRef.current.items.some(item => item.id === 'process'), follows);
+  }
+});
+
 test('动画帧暂停时持续归并一万条文字追加，恢复后只绘制完整状态', async () => {
   const app = harness({ runId: 'chat', kind: 'chat', targetNodeId: 'leaf' }, 'leaf');
   app.patch({
