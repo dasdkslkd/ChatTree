@@ -213,3 +213,63 @@ def test_delete_project_removes_config_and_history(monkeypatch, tmp_path):
     # 该项目配置被删除，其它项目保留
     assert project_a not in config_data["projects"]
     assert project_b in config_data["projects"]
+
+
+
+def test_folder_registration_is_explicit_and_project_roots_persist(monkeypatch, tmp_path):
+    from backend.core.config.config import Config
+
+    parent = tmp_path / "主项目"
+    nested = parent / "子项目"
+    extra = tmp_path / "追加目录"
+    standalone = tmp_path / "独立项目"
+    for folder in (parent, nested, extra, standalone):
+        folder.mkdir(parents=True, exist_ok=True)
+    config = Config(str(tmp_path / "config.json"), load_from_disk=False)
+    config.data["projects"] = normalize_projects_config({str(parent): {"label": "主项目"}})
+    parent_id = config.data["projects"][str(parent)]["id"]
+    monkeypatch.setattr(conversations_route, "cfg", SimpleNamespace())
+    app = FastAPI()
+    app.state.config_manager = config
+    app.state.chat_manager = SimpleNamespace(list_conversations=lambda: [])
+    app.include_router(conversations_route.router, prefix="/api/v1")
+
+    with TestClient(app) as client:
+        roots = [str(parent), str(extra)]
+        response = client.put(f"/api/v1/projects/{parent}", json={"path": str(parent), "roots": roots})
+        assert response.status_code == 200
+        assert response.json()["project"]["id"] == parent_id
+        assert response.json()["project"]["roots"] == roots
+        catalog = client.get("/api/v1/projects").json()["projects"]
+        assert catalog[0]["workspace"]["workspace_roots"] == roots
+
+        # 对话仍按目录归属匹配；显式添加项目不应使用这条推断路径。
+        inferred = normalize_workspace({"cwd": str(nested)})
+        conversations_route._remember_workspace_project(config, inferred)
+        assert inferred["project_id"] == parent_id
+        for folder in (nested, extra, standalone):
+            response = client.post("/api/v1/projects/folders/resolve", json={"path": str(folder)})
+            assert response.status_code == 200
+            workspace = response.json()
+            assert workspace["cwd"] == str(folder)
+            assert workspace["project_id"] != parent_id
+            assert workspace["workspace_roots"] == [str(folder)]
+            assert config.data["projects"][str(folder)]["id"] == workspace["project_id"]
+            repeated = client.post("/api/v1/projects/folders/resolve", json={"path": str(folder)})
+            assert repeated.json() == workspace
+
+        # 再次添加已存在的项目保留其身份、名称、目录及能力配置，并恢复可见性。
+        response = client.put(f"/api/v1/projects/{parent}", json={
+            "path": str(parent), "visible": False, "label": "已命名项目", "enabled_skills": [],
+        })
+        assert response.status_code == 200
+        workspace = client.post("/api/v1/projects/folders/resolve", json={"path": str(parent)}).json()
+        assert workspace["project_id"] == parent_id
+        assert workspace["workspace_roots"] == roots
+        assert workspace["label"] == "已命名项目"
+        project = config.data["projects"][str(parent)]
+        assert project["visible"] is True
+        assert project["enabled_skills"] == []
+        saved = Config(config.config_path)
+        assert saved.data["projects"] == config.data["projects"]
+        assert len(saved.data["projects"]) == 4

@@ -214,6 +214,37 @@ function testStableProjectIdGroupsDifferentWorkspaceRootsTogether() {
   assert.deepEqual(groups[0].conversations.map((item) => item.id), ['first', 'second']);
 }
 
+
+function testProjectCatalogOwnsWorkspaceWhileConversationSnapshotsStayUnchanged() {
+  const conversation = conv('existing', 'needle', 20, 'D:/Projects/Extra', '旧名称');
+  conversation.workspace.project_id = 'stable-project-id';
+  const snapshot = structuredClone(conversation.workspace);
+  const workspace = {
+    project_id: 'stable-project-id',
+    cwd: 'D:/Projects/Main',
+    workspace_roots: ['D:/Projects/Main', 'D:/Projects/Extra', 'D:/Projects/Added'],
+    protected_paths: ['.git'],
+    label: '新名称',
+  };
+
+  // 项目已有对话、搜索仅匹配对话、移除追加目录时，都采用最新项目配置。
+  for (const searchQuery of ['', 'needle']) {
+    for (const roots of [workspace.workspace_roots, [workspace.cwd]]) {
+      const current = { ...workspace, workspace_roots: roots };
+      const groups = groupConversationsByProject([conversation], {
+        extraWorkspaces: [current], searchQuery,
+      });
+      assert.equal(groups.length, 1);
+      assert.equal(groups[0].path, current.cwd);
+      assert.equal(groups[0].label, current.label);
+      assert.deepEqual(groups[0].conversations, [conversation]);
+      assert.deepEqual(getWorkspaceForNewConversation(groups, current.project_id), current);
+      assert.deepEqual(conversation.workspace, snapshot);
+    }
+  }
+}
+
+testProjectCatalogOwnsWorkspaceWhileConversationSnapshotsStayUnchanged();
 testGroupsByWorkspaceAndSortsConversationsByRecentConversation();
 testProjectOrderOverridesRecentConversationSort();
 testUnknownProjectsSinkAfterSavedOrder();

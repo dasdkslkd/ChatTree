@@ -62,8 +62,16 @@ export function groupConversationsByProject(
   for (const extraWorkspace of options.extraWorkspaces || []) {
     const workspace = normalizeWorkspace(extraWorkspace, defaultWorkspace);
     const id = workspace.project_id || encodeProjectId(workspace.cwd);
-    if (!workspace.cwd || byId.has(id)) continue;
+    if (!workspace.cwd) continue;
     if (!isProjectVisible(workspace.cwd, options.projectVisibility)) continue;
+    const existing = byId.get(id);
+    if (existing) {
+      // 项目配置是新对话的工作区来源，不能被历史对话快照覆盖。
+      existing.workspace = workspace;
+      existing.path = workspace.cwd;
+      existing.label = workspace.label || labelFromPath(workspace.cwd);
+      continue;
+    }
     if (query && !workspaceMatches(workspace, query)) continue;
     byId.set(id, {
       id,

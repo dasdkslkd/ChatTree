@@ -390,8 +390,25 @@ async def resolve_project_folder(
 ):
     """登记项目文件夹并返回对话 workspace 快照。"""
     workspace = _workspace_from_project_path(request.path)
-    _remember_workspace_project(config_manager, workspace)
-    return workspace
+    path = workspace["cwd"]
+    projects = normalize_projects_config(config_manager.data.get("projects"))
+    # 显式添加以所选目录登记项目，不按对话目录归属合并到已有项目。
+    existing = projects.get(path, {})
+    projects[path] = {
+        **existing,
+        "label": existing.get("label") or workspace["label"],
+        "visible": True,
+    }
+    config_manager.data["projects"] = normalize_projects_config(projects)
+    config_manager.save()
+    cfg.data = config_manager.data
+    project = config_manager.data["projects"][path]
+    return normalize_workspace({
+        **workspace,
+        "project_id": project["id"],
+        "label": project["label"],
+        "workspace_roots": project["roots"],
+    })
 
 
 @router.post("/conversations", response_model=Dict[str, Any])
