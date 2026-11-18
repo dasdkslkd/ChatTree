@@ -33,12 +33,9 @@ class ConversationExecution:
         return self._admission_locks.setdefault(conversation_id, asyncio.Lock())
 
     def snapshot(self, conversation_id: str) -> dict:
-        goal = self.repository.goal(conversation_id)
+        goal = None if self.supervision and self.supervision.role(conversation_id) else self.repository.goal(conversation_id)
         if goal:
-            accepted = goal["status"] == "complete" and goal["settings"].get("supervision_accepted_revision") == goal["revision"]
             goal = {key: value for key, value in goal.items() if key != "settings"}
-            if self.supervision and self.supervision.role(conversation_id) == "executor":
-                goal["supervision_accepted"] = accepted
         messages = [{"id": message["id"], "conversation_id": conversation_id,
                      "request": message["request"], "blocking_run_ids": message["blocking_run_ids"],
                      "error": message["error"]} for message in self.repository.queue(conversation_id)]
@@ -58,7 +55,7 @@ class ConversationExecution:
     def goal_for_run(self, run_id: str | None) -> dict | None:
         while run_id:
             run = self.run_manager.get_run(run_id)
-            if run is None:
+            if run is None or (self.supervision and self.supervision.role(run["conversation_id"])):
                 return None
             goal = self.repository.goal(run["conversation_id"])
             goal_id = self.repository.bound_goal_id(run_id) or run["metadata"].get("goal_id")
@@ -68,15 +65,17 @@ class ConversationExecution:
         return None
 
     def bind_start_context(self, conversation_id: str, node_id: str | None, metadata: dict) -> dict:
+        if self.supervision and self.supervision.role(conversation_id):
+            return metadata
         goal = self.repository.goal(conversation_id)
         if goal and goal["status"] == "active" and node_id == goal["node_id"]:
             return {**metadata, "goal_id": goal["goal_id"]}
         return metadata
 
     async def set_goal(self, conversation_id: str, *, objective: str, node_id: str,
-                       token_budget: int | None, settings: dict, replace: bool = False,
-                       continue_existing: bool = False, expected_goal_id: str | None = None,
-                       expected_revision: int | None = None) -> dict:
+                       token_budget: int | None, settings: dict, replace: bool = False) -> dict:
+        if self.supervision and self.supervision.role(conversation_id):
+            raise ValueError("逐轮监督模式不使用持久目标，请向监督者发送要求")
         if not objective.strip():
             raise ValueError("目标不能为空")
         async with self._lock(conversation_id):
@@ -85,17 +84,13 @@ class ConversationExecution:
                 raise ValueError("只能在主对话中设置目标")
             self.run_manager.validate_run_references(conversation_id, anchor_node_id=node_id)
             goal = self.repository.goal(conversation_id)
-            if expected_goal_id is not None and (not goal or goal["goal_id"] != expected_goal_id or goal["revision"] != expected_revision):
-                raise ValueError("目标已变化，请重新读取目标")
             if goal and not replace and goal["status"] != "complete":
                 raise ValueError("已有未完成目标，请编辑或恢复当前目标")
-            if goal and goal["status"] == "complete" and not continue_existing:
+            if goal and goal["status"] == "complete":
                 self.repository.clear_goal(conversation_id)
                 goal = None
             if goal:
                 goal.update(objective=objective, token_budget=token_budget, settings=settings, no_progress_turns=0)
-                if continue_existing and goal["status"] in {"complete", "blocked", "usage_limited"}:
-                    goal["status"] = "active"
                 if goal["status"] == "budget_limited" and (token_budget is None or token_budget > goal["tokens_used"]):
                     goal["status"] = "paused"
                 self._set_status(goal, goal["status"], goal["reason"] if goal["status"] == "paused" else "")
@@ -114,8 +109,6 @@ class ConversationExecution:
                     self.repository.bind_goal_run(goal["goal_id"], active["run_id"], records[-1]["record_index"])
             self._wake(goal)
         self.schedule(conversation_id)
-        if self.supervision and self.supervision.role(conversation_id) == "executor":
-            self.supervision.watch(conversation_id)
         return self.snapshot(conversation_id)
 
     async def change_status(self, conversation_id: str, status: str, *, expected_goal_id: str | None = None,
@@ -132,10 +125,6 @@ class ConversationExecution:
                 self.repository.save_goal(goal)
         if status == "active":
             self.schedule(conversation_id)
-            if self.supervision and self.supervision.role(conversation_id) == "executor":
-                self.supervision.watch(conversation_id)
-        elif self.supervision:
-            self.supervision.on_goal_stopped(goal)
         return self.snapshot(conversation_id)
 
     async def clear_goal(self, conversation_id: str) -> dict:
@@ -157,13 +146,23 @@ class ConversationExecution:
                     raise RunStartValidationError("监督者正在处理上一条消息，请排队发送")
             return await self.start_message(conversation_id, request, key, {}, request_id)
 
-    async def enqueue(self, conversation_id: str, message_id: str, request: dict, blockers: list[str]) -> dict:
+    async def enqueue(self, conversation_id: str, message_id: str, request: dict, blockers: list[str], *, source_run_id: str | None = None) -> dict:
         async with self._lock(conversation_id):
-            if self.supervision and self.supervision.role(conversation_id) == "executor":
-                raise ValueError("实验模式的新任务必须先交给监督者，不能直接排队到执行者")
+            supervised_dispatch = self.supervision and self.supervision.role(conversation_id) == "executor"
+            if supervised_dispatch:
+                source = self.run_manager.get_run(source_run_id) if source_run_id else None
+                sidebar = self.chat_manager.get_conversation(source["conversation_id"]) if source else None
+                if (not source or source["kind"] != "chat" or source["finished_at"] is not None or source["status"] == "stopping"
+                        or sidebar.metadata.get("sidebar_parent_id") != conversation_id
+                        or blockers != [source_run_id] or message_id != f"supervision:execute:{source_run_id}"):
+                    raise ValueError("实验执行者只能接收绑定监督者本轮派发的消息")
+                if any(run["kind"] == "chat" for run in self.run_manager.list_active(conversation_id)):
+                    raise ValueError("执行者仍在本轮运行，请读取进展或发送引导，不能并发派发")
+                if self.repository.queue(conversation_id):
+                    raise ValueError("已有一轮等待执行，请结束本轮监督")
             for run_id in blockers:
                 run = self.run_manager.get_run(run_id)
-                if run is None or run["conversation_id"] != conversation_id:
+                if run is None or (run["conversation_id"] != conversation_id and not supervised_dispatch):
                     raise ValueError("排队消息的等待运行不属于当前对话")
             fingerprint = fingerprint_run_request(operation="queue", conversation_id=conversation_id,
                                                   anchor_node_id=request["parent_node_id"],
@@ -186,6 +185,8 @@ class ConversationExecution:
         return self.snapshot(conversation_id)
 
     async def edit_queued(self, conversation_id: str, message_id: str, content: str | None) -> dict:
+        if self.supervision and self.supervision.role(conversation_id) == "executor":
+            raise ValueError("请向监督者发送执行要求，不能直接改写派发消息")
         async with self._lock(conversation_id):
             message = next((item for item in self.repository.queue(conversation_id) if item["id"] == message_id), None)
             if message is None:
@@ -227,6 +228,19 @@ class ConversationExecution:
         return self.snapshot(conversation_id)
 
     async def pause_for_stop(self, run: dict) -> list[str]:
+        if self.supervision and self.supervision.role(run["conversation_id"]):
+            conversation = self.chat_manager.get_conversation(run["conversation_id"])
+            parent_id = conversation.metadata.get("sidebar_parent_id") or run["conversation_id"]
+            sidebar = await self.supervision.open_sidebar(parent_id)
+            for conversation_id in (parent_id, sidebar["id"]):
+                async with self._lock(conversation_id):
+                    for message in self.repository.queue(conversation_id):
+                        self.repository.delete_queued(conversation_id, message["id"])
+            watch = self.supervision._watches.pop(parent_id, None)
+            if watch:
+                watch.cancel()
+            return [item["run_id"] for conversation_id in (parent_id, sidebar["id"])
+                    for item in self.run_manager.list_active(conversation_id) if item["run_id"] != run["run_id"]]
         async with self._lock(run["conversation_id"]):
             goal = self.goal_for_run(run["run_id"])
             if goal and goal["status"] == "active":
@@ -280,25 +294,24 @@ class ConversationExecution:
 
     async def restore(self) -> None:
         for conversation_id in self.repository.pending_conversations():
+            if self.supervision and self.supervision.role(conversation_id):
+                # 重启不重放旧的模型派发或复核；用户排队消息保留，等待重新交互。
+                for message in self.repository.queue(conversation_id):
+                    if message["id"].startswith("supervision:"):
+                        self.repository.delete_queued(conversation_id, message["id"])
+                continue
             goal = self.repository.goal(conversation_id)
-            experimental = self.supervision and self.supervision.role(conversation_id)
             if goal and goal["status"] == "active":
                 goal["time_used_seconds"] += max(0, goal["updated_at"] - goal["active_since"])
-                goal["active_since"] = None
-                if experimental:
-                    self._set_status(goal, "paused", "服务重启后暂停，等待用户点击继续")
-                else:
-                    goal["active_since"] = time()
-                    self.repository.save_goal(goal)
-            elif experimental and goal and goal["status"] != "complete":
-                self._set_status(goal, "paused", "服务重启后暂停，等待用户点击继续")
-            if not experimental:
-                self.schedule(conversation_id)
+                goal["active_since"] = time()
+                self.repository.save_goal(goal)
+            self.schedule(conversation_id)
 
     async def _dispatch(self, conversation_id: str) -> None:
         async with self._lock(conversation_id):
             if self.run_manager.repository.is_conversation_deleted(conversation_id):
                 return
+            role = self.supervision.role(conversation_id) if self.supervision else None
             active = self.run_manager.list_active(conversation_id)
             messages = self.repository.queue(conversation_id)
             for position, message in enumerate(messages):
@@ -318,7 +331,10 @@ class ConversationExecution:
                 parents = [run["target_node_id"] for run in blockers if run and run["kind"] == "chat" and run["target_node_id"]]
                 if parents:
                     request["parent_node_id"] = parents[-1]
-                if self.supervision and self.supervision.role(conversation_id) == "supervisor":
+                if role == "executor" and any(not run or run["status"] != "completed" for run in blockers):
+                    self.repository.delete_queued(conversation_id, message["id"])
+                    continue
+                if role:
                     if any(run["kind"] == "chat" for run in active):
                         continue
                     request["parent_node_id"] = self.chat_manager.get_conversation(conversation_id).current_node_id
@@ -331,6 +347,12 @@ class ConversationExecution:
                 except START_ERRORS as exc:
                     message["error"] = str(exc)
                     self.repository.save_queued(message)
+                    if role == "executor":
+                        self.producers.create_background(
+                            self.supervision.review(conversation_id, f"dispatch:{message['id']}:failed",
+                                                    f"Executor could not start: {exc}. Read the queued error; clear the failed dispatch with stop before correcting it. Do not repeat an unchanged failing request"),
+                            name=f"supervision-review:{conversation_id}",
+                        )
                     return
                 run = result.run.to_dict()
                 for following in messages[position + 1:]:
@@ -343,6 +365,10 @@ class ConversationExecution:
                         self.repository.save_queued(following)
                 self.repository.mark_dispatched(message["id"], run["run_id"])
                 active.append(run)
+                if role == "executor":
+                    self.supervision.watch(conversation_id)
+            if role:
+                return
             goal = self.repository.goal(conversation_id)
             if goal is None or goal["status"] != "active" or self.repository.queue(conversation_id):
                 return
@@ -350,13 +376,8 @@ class ConversationExecution:
                 return
             if await self.chat_manager._current_plan(conversation_id, goal["node_id"]) is not None:
                 return
-            experimental = self.supervision and self.supervision.role(conversation_id) == "executor"
-            settings = dict(goal["settings"])
-            if experimental:
-                conversation = self.chat_manager.get_conversation(conversation_id)
-                settings.update({key: conversation.metadata.get(key) for key in ("provider_id", "model_id", "reasoning_effort", "thinking_enabled")})
-            request = {**settings, "content": goal["objective"],
-                       "parent_node_id": goal["node_id"], "focus_new_node": bool(experimental)}
+            request = {**goal["settings"], "content": goal["objective"],
+                       "parent_node_id": goal["node_id"], "focus_new_node": False}
             try:
                 result = await self.start_message(conversation_id, request, f"goal:{goal['goal_id']}:{goal['node_id']}:{goal['revision']}",
                                                   {"goal_id": goal["goal_id"], "trigger": "goal"})
@@ -365,8 +386,6 @@ class ConversationExecution:
                 self.repository.save_goal(current)
             except START_ERRORS as exc:
                 self._set_status(self.repository.goal(conversation_id), "blocked", str(exc))
-                if experimental:
-                    self.supervision.on_goal_stopped(self.repository.goal(conversation_id))
 
     @staticmethod
     def prompt(goal: dict | None) -> str:

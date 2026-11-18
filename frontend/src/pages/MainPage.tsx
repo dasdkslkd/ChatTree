@@ -2497,8 +2497,8 @@ export default function ChatPage() {
     const request = sendNodeId ? buildRequest(sendNodeId) : null;
 
     if (conversationId && request && supervised) {
-      // 主模型只保存到执行主对话，监督者始终使用侧栏自己的模型设置。
-      if (modelId && providerId) await useConversationStore.getState().updateConversationModel(
+      // 首轮配置已在创建时保存，监督侧栏据此初始化；之后主输入框只调整执行者。
+      if (!createdConversationId && modelId && providerId) await useConversationStore.getState().updateConversationModel(
         conversationId, modelId, providerId, currentReasoningEffort, currentThinkingEnabled,
       );
       const sidebar = await conversationApi.openSidebar(conversationId);
@@ -2584,7 +2584,7 @@ export default function ChatPage() {
     });
   };
 
-  const goalControl = <GoalBar key={currentConversation?.id ?? 'new'} goal={goal} open={goalEditorOpen} onOpenChange={setGoalEditorOpen} supervised={currentConversation?.supervised}
+  const goalControl = currentConversation?.supervised ? null : <GoalBar key={currentConversation?.id ?? 'new'} goal={goal} open={goalEditorOpen} onOpenChange={setGoalEditorOpen}
     onSave={async (objective, tokenBudget) => {
       const model = useModelStore.getState();
       await handleSend(`/goal ${objective}`, model.currentModel ?? undefined, model.currentProvider ?? undefined,
@@ -3514,9 +3514,9 @@ export default function ChatPage() {
                   onRemoveFile={handleRemoveFile}
                   onPreviewImage={handlePreviewImage}
                   queuedMessages={visibleQueuedMessages}
-                  onUpdateQueuedMessage={handleUpdateQueuedMessage}
-                  onDeleteQueuedMessage={handleDeleteQueuedMessage}
-                  onSteerQueuedMessage={handleSteerQueuedMessage}
+                  onUpdateQueuedMessage={currentConversation?.supervised ? undefined : handleUpdateQueuedMessage}
+                  onDeleteQueuedMessage={currentConversation?.supervised ? undefined : handleDeleteQueuedMessage}
+                  onSteerQueuedMessage={currentConversation?.supervised ? undefined : handleSteerQueuedMessage}
                   steeringQueuedMessageId={steeringQueuedMessageId}
                   toolPermissionDraft={toolPermissionDraft}
                   getToolPermissionDraft={getToolPermissionDraft}

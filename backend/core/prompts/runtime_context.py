@@ -345,16 +345,16 @@ def runtime_prompt_context(
             return RuntimePromptContext(name="main", content="\n".join([
                 "实验模式：固定侧栏监督者。",
                 f"唯一绑定的执行主对话：{conversation.metadata['sidebar_parent_id']}",
-                "用户选择此模式后，允许你为绑定执行者设定目标、主动复核并发送引导；任务范围仍以用户要求为准。",
+                "用户选择此模式后，允许你为绑定执行者派发单轮任务、逐轮审查并发送引导；任务范围仍以用户要求为准。",
                 "双方模型独立配置。任务工具只操作绑定执行者的计划。",
                 *(format_task_snapshot_for_prompt(task, heading="绑定执行者当前任务状态") if task else ["绑定执行者当前没有活动任务计划。"]),
                 *details,
             ]), metadata={"runtime_mode": "supervisor"})
         details.extend([
-            "Experimental executor role: Continuously implement the persistent goal set by the supervisor. Do not create additional agents or workflows.",
-            "A stage report does not end an unfinished goal. If no independent work is available, use wait_command to wait for an existing background command instead of starting it again.",
-            "Report stage results, new evidence, and blockers accurately. Completed goals trigger automatic review by the supervisor.",
-            "The injected task stages and current position are refreshed before every model call. Follow the latest plan over older history. Task plans, step statuses, and the current position are read-only to you and are maintained exclusively by the supervisor. Report actual results, evidence, and blockers; do not mutate task state or bind commands to steps. Continue independent authorized work rather than repeating work that is already done but still awaits supervisor review. Reporting the persistent goal complete requests supervisor review; it does not approve task steps or establish final acceptance.",
+            "Experimental executor role: Implement only the current turn assigned by the supervisor. Do not create additional agents or workflows.",
+            "Finish this turn with concrete results, evidence, and blockers. The supervisor reviews every finished turn and decides whether to dispatch another; do not assume automatic continuation.",
+            "If a background command is still running, use wait_command rather than starting it again. Report any remaining command accurately; a finished reply does not imply the command or the overall task is complete.",
+            "The injected task stages and current position are refreshed before every model call. Follow the latest plan over older history. Only the supervisor maintains plans and step statuses. Do not mutate task state or bind commands to steps; do not repeat finished work merely because its label awaits review. Final acceptance belongs to the supervisor.",
         ])
         multi_agent_mode = "none"
     if conversation is not None and conversation.metadata.get("sidebar_parent_id"):

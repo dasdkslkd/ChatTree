@@ -97,19 +97,9 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
         createConversation: async (request) => {
           set({ loading: true });
           try {
-            const conversation = await conversationApi.create(request);
-            // 本地插入列表头部（避免整表重拉）；下次 loadConversations 会与后端排序对齐
-            set((state) => ({
-              conversations: [conversation, ...state.conversations],
-              currentConversation: conversation,
-              treeData: null,
-              currentNodeId: null,
-              pendingScrollNodeId: null,
-            }));
-            // 保留用户已选模型：新建对话前若用户已在模型框里选过模型（store 里有
-            // current 值），把它持久化到新对话，并保持 store 不变——否则
-            // resetToDefault() 会把按钮显示回退到默认模型（请求仍用已选模型，但
-            // 显示串掉）。仅当 store 没有任何选择时才回退默认作为初始化。
+            let conversation = await conversationApi.create(request);
+            // 实验模式必须先保存首轮选择，再显示主对话；侧栏挂载时会继承这套监督者配置。
+            // 普通对话仍保留模型后台保存、不阻塞创建的行为。
             const ms = useModelStore.getState();
             if (ms.currentProvider && ms.currentModel) {
               const updatedConversation = {
@@ -119,27 +109,41 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
                 reasoning_effort: ms.currentReasoningEffort,
                 thinking_enabled: ms.currentThinkingEnabled,
               };
-              void conversationApi.updateModel(
+              const saveModel = conversationApi.updateModel(
                 conversation.id,
                 ms.currentModel,
                 ms.currentProvider,
                 ms.currentReasoningEffort,
                 ms.currentThinkingEnabled,
-              ).then(() => {
-                set((state) => ({
-                  conversations: state.conversations.map((item) => (
-                    item.id === conversation.id ? { ...item, ...updatedConversation } : item
-                  )),
-                  currentConversation: state.currentConversation?.id === conversation.id
-                    ? { ...state.currentConversation, ...updatedConversation }
-                    : state.currentConversation,
-                }));
-              }).catch(() => {
-                // 持久化失败不阻断创建；store 选择仍保留，显示不会串
-              });
+              );
+              if (conversation.supervised) {
+                await saveModel;
+                conversation = updatedConversation;
+              } else {
+                void saveModel.then(() => {
+                  set((state) => ({
+                    conversations: state.conversations.map((item) => (
+                      item.id === conversation.id ? { ...item, ...updatedConversation } : item
+                    )),
+                    currentConversation: state.currentConversation?.id === conversation.id
+                      ? { ...state.currentConversation, ...updatedConversation }
+                      : state.currentConversation,
+                  }));
+                }).catch(() => {
+                  // 普通对话持久化失败不阻断创建，保留当前模型选择。
+                });
+              }
             } else {
               void ms.resetToDefault();
             }
+            // 先完成实验模式初始化，再允许页面挂载并创建监督侧栏。
+            set((state) => ({
+              conversations: [conversation, ...state.conversations],
+              currentConversation: conversation,
+              treeData: null,
+              currentNodeId: null,
+              pendingScrollNodeId: null,
+            }));
             return conversation;
           } finally {
             set({ loading: false });

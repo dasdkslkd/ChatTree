@@ -215,7 +215,7 @@ export function SidebarConversation({ parentConversationId, supervised = false }
 
   return (
     <section className="sidebar-conversation flex min-h-0 flex-1 flex-col" aria-label={supervised ? '监督者对话' : '侧边对话'}>
-      {supervised ? <div className="px-3 py-2 text-xs" style={{ color: 'var(--fg-tertiary)' }}>监督者规划与验收 · 主对话自动执行</div> : <TextTooltip content="刷新对话" side="bottom" align="start">
+      {supervised ? <div className="px-3 py-2 text-xs" style={{ color: 'var(--fg-tertiary)' }}>监督者逐轮审查 · 执行者按轮执行</div> : <TextTooltip content="刷新对话" side="bottom" align="start">
         <Button variant="ghost" size="icon-sm" className="sidebar-conversation-refresh hover:bg-transparent" disabled={!sidebar || sending || loading} onClick={() => void refresh()} aria-label="刷新侧边对话">
           <RefreshCw className="size-3.5" />
         </Button>

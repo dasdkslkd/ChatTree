@@ -423,6 +423,8 @@ export function ChatInput({
     ...referNodeCandidates.map((node) => ({ kind: 'node' as const, key: `node:${node.id}`, node })),
   ];
   const supervised = Boolean((conversation ?? currentConversation)?.supervised || toolPermissionDraft?.mode === 'supervised');
+  const modelRole = supervised ? variant === 'compact' || !conversationId ? '监督者' : '执行者' : null;
+  const modelSelectionLabel = modelRole ? `选择${modelRole}模型` : variant === 'compact' ? '选择侧边对话模型' : '选择模型';
   const suggestionOpen = !supervised && variant !== 'compact' && suggestionItems.length > 0 && slashDismissedForValue !== value;
   const highlightedSuggestion = suggestionOpen
     ? suggestionItems[Math.min(slashHighlightIndex, suggestionItems.length - 1)]
@@ -667,7 +669,7 @@ export function ChatInput({
                         {steeringQueuedMessageId === message.id ? '发送中' : '引导'}
                       </button>
                     )}
-                    <TextTooltip content={isEditing ? '完成编辑' : '编辑'}>
+                    {onUpdateQueuedMessage && <TextTooltip content={isEditing ? '完成编辑' : '编辑'}>
                       <button
                         type="button"
                         className="hover-row mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
@@ -687,8 +689,8 @@ export function ChatInput({
                       >
                         {isEditing ? <Check className="h-3.5 w-3.5" /> : <Pencil className="h-3.5 w-3.5" />}
                       </button>
-                    </TextTooltip>
-                    <TextTooltip content="删除">
+                    </TextTooltip>}
+                    {onDeleteQueuedMessage && <TextTooltip content="删除">
                       <button
                         type="button"
                         className="hover-row mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 cursor-pointer"
@@ -702,7 +704,7 @@ export function ChatInput({
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
-                    </TextTooltip>
+                    </TextTooltip>}
                   </div>
                 );
               })}
@@ -957,9 +959,10 @@ export function ChatInput({
               className="composer-chip composer-model flex h-8 min-w-0 items-center gap-1.5 rounded-full px-2 text-xs cursor-pointer"
               onClick={handleOpenModelDialog}
               disabled={disabled && !isStreaming}
-              aria-label={variant === 'compact' ? supervised ? '选择监督者模型' : '选择侧边对话模型' : supervised ? '选择执行者模型' : '选择模型'}
+              aria-label={modelSelectionLabel}
             >
               {isCurrentProxy && <Share2 className="h-4 w-4 shrink-0" />}
+              {modelRole && <span className="shrink-0" style={{ color: 'var(--fg-tertiary)' }}>{modelRole}</span>}
               <span className="truncate">{currentModel || '选择模型'}</span>
               {isCurrentProxy && <span className="shrink-0" style={{ color: 'var(--icon-accent)' }}>代理</span>}
               {currentReasoningEffort && <span className="shrink-0" style={{ color: 'var(--fg-tertiary)' }}>{currentReasoningEffort}</span>}
@@ -1023,7 +1026,7 @@ export function ChatInput({
       <Dialog open={modelDialogOpen} onOpenChange={(open) => { if (!open) handleCancelModel(); }}>
         <DialogContent className="flex flex-col" style={{ width: 'min(560px, 92%)', height: 'min(420px, 88%)', borderRadius: 'var(--radius-2xl)' }} showCloseButton={false}>
           <DialogHeader>
-            <DialogTitle>选择模型</DialogTitle>
+            <DialogTitle>{modelSelectionLabel}</DialogTitle>
           </DialogHeader>
           <div className="flex gap-6 flex-1 min-h-0">
             {/* 提供商选择 - 左侧 */}

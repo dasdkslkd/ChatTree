@@ -25,12 +25,13 @@ def execution_for_app(app) -> ConversationExecution:
             from .routes.conversations import open_sidebar_conversation
             return await open_sidebar_conversation(conversation_id, app.state.chat_manager)
 
-        async def stop_run(run_id):
+        async def stop_run(run_id, *, source_run_id=None):
             from .routes.run_control import stop_run_tree
             return await stop_run_tree(
                 run_id, run_manager=app.state.run_manager, chat_manager=app.state.chat_manager,
                 command_executor=app.state.command_executor, subagent_executor=app.state.subagent_executor,
                 workflow_manager=app.state.workflow_manager,
+                _seen={source_run_id} if source_run_id else None,
             )
 
         service.supervision = Supervision(service, open_sidebar, stop_run)

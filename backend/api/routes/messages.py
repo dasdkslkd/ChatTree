@@ -693,8 +693,8 @@ async def _start_message_run(
         if conversation is not None and conversation.metadata.get("supervised"):
             if not slash_result.is_passthrough:
                 raise RunStartValidationError("实验模式不允许通过斜杠命令另建分支、代理或切换执行方式")
-            if not conversation.metadata.get("sidebar_parent_id") and (metadata or {}).get("trigger") != "goal":
-                raise RunStartValidationError("实验模式的执行主对话只能由目标调度器启动")
+            if not conversation.metadata.get("sidebar_parent_id") and (metadata or {}).get("trigger") != "supervision":
+                raise RunStartValidationError("实验执行者只能由监督者派发单轮消息启动")
             expected_mode = "full_allow" if conversation.metadata.get("sidebar_parent_id") else "auto_approve"
             if body.tool_permission_mode not in (None, expected_mode, "supervised"):
                 raise RunStartValidationError("实验会话已锁定角色权限，不能切换到其它模式")

@@ -54,8 +54,6 @@ class SubagentConfigUpdateRequest(BaseModel):
 class SupervisionConfigUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    turn_finished: bool = Field(default=True, strict=True)
-    goal_stopped: bool = Field(default=True, strict=True)
     timed_review: bool = Field(default=True, strict=True)
     review_interval_seconds: int = Field(default=300, strict=True, ge=1)
 
@@ -443,7 +441,7 @@ async def update_config(
         if request.experimental is not None:
             execution = getattr(http_request.app.state, 'conversation_execution', None)
             if execution is not None and execution.supervision is not None:
-                for conversation_id in execution.repository.pending_conversations():
+                for conversation_id in {run['conversation_id'] for run in execution.run_manager.list_active()} | set(execution.supervision._watches):
                     if execution.supervision.role(conversation_id) == 'executor':
                         execution.supervision.watch(conversation_id)
 

@@ -13,7 +13,6 @@ export interface ConversationGoal {
   active_since: number | null;
   updated_at: number;
   reason: string;
-  supervision_accepted?: boolean;
 }
 
 export interface QueuedSubmission {

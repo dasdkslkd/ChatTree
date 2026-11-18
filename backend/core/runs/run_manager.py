@@ -207,8 +207,8 @@ class RunManager:
                     raise RunStartValidationError("实验模式只能运行固定的监督、执行和所属命令")
                 if run_kind == RunKind.CHAT and context["permission_mode"] != expected_permission:
                     raise RunStartValidationError("实验会话的角色权限不可改变")
-                if run_kind == RunKind.CHAT and not settings.get("sidebar_parent_id") and (metadata or {}).get("trigger") != "goal":
-                    raise RunStartValidationError("实验执行者只能由目标调度器启动")
+                if run_kind == RunKind.CHAT and not settings.get("sidebar_parent_id") and (metadata or {}).get("trigger") != "supervision":
+                    raise RunStartValidationError("实验执行者只能由监督者派发单轮消息启动")
                 if create_target_node:
                     with persistence.connect() as conn:
                         if conn.execute("SELECT 1 FROM nodes WHERE conversation_id = ? AND parent_id = ?", (conversation_id, anchor_node_id)).fetchone():

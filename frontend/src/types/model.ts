@@ -305,8 +305,6 @@ export interface ConfigUpdateRequest {
 }
 
 export interface SupervisionConfig {
-  turn_finished: boolean;
-  goal_stopped: boolean;
   timed_review: boolean;
   review_interval_seconds: number;
 }

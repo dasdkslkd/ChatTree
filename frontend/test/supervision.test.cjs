@@ -5,31 +5,6 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 
-test('完成报告待监督验收，只有监督者确认后显示最终完成，普通对话不变', () => {
-  const React = require('react');
-  const { renderToStaticMarkup } = require('react-dom/server');
-  const module = { exports: {} };
-  const source = fs.readFileSync(path.join(__dirname, '../src/components/GoalBar.tsx'), 'utf8');
-  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-  const wrapper = ({ children }) => children;
-  const dependencies = {
-    './ui/button': { Button: wrapper }, './ui/input': { Input: wrapper }, './ui/textarea': { Textarea: wrapper },
-    './ui/text-tooltip': { TextTooltip: wrapper },
-    './ui/dialog': { Dialog: ({ open, children }) => open ? children : null },
-  };
-  vm.runInNewContext(`(function(require, module, exports) { ${compiled}\n})`)(key => dependencies[key] || require(key), module, module.exports);
-  for (const [supervised, accepted, label] of [
-    [true, false, '待监督验收'], [true, true, '监督验收完成'], [false, false, '目标已完成'],
-  ]) {
-    const html = renderToStaticMarkup(React.createElement(module.exports.GoalBar, {
-      goal: { status: 'complete', objective: '验收目标', supervision_accepted: accepted, tokens_used: 0, token_budget: null },
-      supervised, open: false,
-    }));
-    assert.ok(html.includes(label), html);
-    if (supervised && !accepted) assert.ok(!html.includes('目标已完成') && !html.includes('监督验收完成'));
-  }
-});
-
 test('双输入入口沿用监督者模型并串行排队，不把命令当作监督阻塞运行', async () => {
   const calls = [];
   const module = { exports: {} };
@@ -61,4 +36,81 @@ test('双输入入口沿用监督者模型并串行排队，不把命令当作�
   assert.equal(request.parent_node_id, 'latest-tip');
   assert.equal(request.import_files, files);
   assert.equal(Array.from(blockers).join(','), 'supervisor-run');
+});
+
+
+test('监督派发消息只读，用户排队消息仍可编辑和删除', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const source = fs.readFileSync(path.join(__dirname, '../src/components/ChatInput.tsx'), 'utf8');
+  const tree = ts.createSourceFile('ChatInput.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let queue;
+  function visit(node) {
+    if (ts.isJsxExpression(node) && node.expression?.getText(tree).startsWith('queuedMessages.length > 0 &&')) queue = node.expression.getText(tree);
+    ts.forEachChild(node, visit);
+  }
+  visit(tree);
+  assert.ok(queue);
+  const compiled = ts.transpileModule(`module.exports = (${queue});`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const wrapper = ({ children }) => children;
+  for (const editable of [false, true]) {
+    const module = { exports: {} };
+    vm.runInNewContext(compiled, {
+      require, module, exports: module.exports, queuedMessages: [{ id: 'message', content: '本轮执行要求', error: null, canSteer: false }],
+      queueExpanded: true, editingQueuedMessageId: null, steeringQueuedMessageId: null,
+      Button: wrapper, TextTooltip: wrapper, ChevronDown: wrapper, Pencil: wrapper, Check: wrapper, Trash2: wrapper,
+      cn: () => '', onSteerQueuedMessage: undefined,
+      onUpdateQueuedMessage: editable ? () => {} : undefined,
+      onDeleteQueuedMessage: editable ? () => {} : undefined,
+    });
+    const html = renderToStaticMarkup(module.exports);
+    assert.ok(html.includes('本轮执行要求'));
+    assert.equal(html.includes('aria-label="编辑排队消息 1"'), editable);
+    assert.equal(html.includes('aria-label="删除排队消息 1"'), editable);
+  }
+});
+
+
+test('模型选择在首次发送前属于监督者，发送后主对话与侧栏各自标明角色', () => {
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const source = fs.readFileSync(path.join(__dirname, '../src/components/ChatInput.tsx'), 'utf8');
+  const tree = ts.createSourceFile('ChatInput.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const declarations = [];
+  let modelButton, dialogTitle;
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && ['supervised', 'modelRole', 'modelSelectionLabel'].includes(node.name.getText(tree))) {
+      declarations.push(`const ${node.getText(tree)};`);
+    }
+    if (ts.isJsxElement(node)) {
+      if (node.openingElement.tagName.getText(tree) === 'button' && node.openingElement.getText(tree).includes('onClick={handleOpenModelDialog}')) modelButton = node.getText(tree);
+      if (node.openingElement.tagName.getText(tree) === 'DialogTitle' && node.getText(tree).includes('modelSelectionLabel')) dialogTitle = node.getText(tree);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(tree);
+  assert.ok(modelButton && dialogTitle);
+  const compiled = ts.transpileModule(`${declarations.join('\n')} module.exports = <>${modelButton}${dialogTitle}</>;`, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const cases = [
+    { variant: 'composer', conversationId: null, currentConversation: null, toolPermissionDraft: { mode: 'supervised' }, label: '监督者' },
+    { variant: 'dock', conversationId: 'executor', currentConversation: { supervised: true }, label: '执行者' },
+    { variant: 'compact', conversationId: 'supervisor', conversation: { supervised: true }, label: '监督者' },
+    { variant: 'composer', conversationId: null, currentConversation: null, toolPermissionDraft: { mode: 'default' }, label: null },
+  ];
+  for (const state of cases) {
+    const module = { exports: {} };
+    vm.runInNewContext(compiled, {
+      require, module, exports: module.exports, conversation: undefined, currentConversation: null, toolPermissionDraft: undefined,
+      disabled: false, isStreaming: false, isCurrentProxy: false, currentModel: '选定模型', currentReasoningEffort: null,
+      handleOpenModelDialog: () => {}, DialogTitle: ({ children }) => children, ChevronDown: () => null, ...state,
+    });
+    const html = renderToStaticMarkup(module.exports);
+    assert.ok(html.includes(`aria-label="选择${state.label ?? ''}模型"`));
+    assert.equal(html.includes('>监督者</span>'), state.label === '监督者');
+    assert.equal(html.includes('>执行者</span>'), state.label === '执行者');
+    assert.ok(html.includes('选定模型'));
+  }
 });

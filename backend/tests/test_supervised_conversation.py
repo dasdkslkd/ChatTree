@@ -17,7 +17,7 @@ from backend.core.tools.sidebar_tools import ReadMainConversationTool
 from backend.tests.test_mock_provider_http_v3 import (
     http_v3_runtime, _open_http_v3_runtime, _start_run, _wait_finished, _wait_value, _records,
 )
-from mock_provider.scripts import Content, Delay, Finish, SCENARIOS, ToolCall, VerifyContext, VerifyToolResult
+from mock_provider.scripts import Content, Delay, Fail, Finish, SCENARIOS, ToolCall, VerifyContext, VerifyToolResult
 
 
 def _pair(runtime):
@@ -41,12 +41,37 @@ def _runs(runtime, conversation):
     return runtime.run_manager.list_runs(conversation["id"])
 
 
-def _control(runtime, sidebar, action, **arguments):
-    service = execution_for_app(runtime.app)
-    return runtime.client.portal.call(partial(service.supervision.control, sidebar["id"], {"action": action, **arguments}))
+def _dispatch(runtime, sidebar, message, monkeypatch, key="dispatch"):
+    name = "test_dispatch_" + key
+    monkeypatch.setitem(SCENARIOS, name, {
+        0: [ToolCall("supervise", json.dumps({"action": "dispatch", "message": message})), Finish("tool_calls")],
+        1: [VerifyToolResult("queued_messages"), Content("已派发本轮"), Finish()],
+    })
+    current = runtime.client.get(f"/api/v1/conversations/{sidebar['id']}").json()
+    run = _start_run(runtime, current, name, key, permission_mode=None, model_id=current["model_id"])
+    assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
+    return run
 
 
-def test_supervision_uses_independent_models_and_automatically_accepts_executor_completion(http_v3_runtime, monkeypatch):
+def test_first_selection_initializes_supervisor_and_later_executor_changes_are_independent(http_v3_runtime):
+    client = http_v3_runtime.client
+    parent = client.post("/api/v1/conversations", json={"supervised": True}).json()
+    selected = {"provider_id": "mock", "model_id": "kimi-k2.6", "reasoning_effort": "high", "thinking_enabled": False}
+    response = client.patch(f"/api/v1/conversations/{parent['id']}/model", json=selected)
+    assert response.status_code == 200, response.text
+    sidebar = client.post(f"/api/v1/conversations/{parent['id']}/sidebar").json()
+    assert {key: sidebar[key] for key in selected} == selected
+    executor_selection = {**selected, "model_id": "mock-model", "reasoning_effort": None, "thinking_enabled": True}
+    response = client.patch(f"/api/v1/conversations/{parent['id']}/model", json=executor_selection)
+    assert response.status_code == 200, response.text
+    saved_parent = client.get(f"/api/v1/conversations/{parent['id']}").json()
+    saved_sidebar = client.post(f"/api/v1/conversations/{parent['id']}/sidebar").json()
+    assert {key: saved_parent[key] for key in selected} == executor_selection
+    assert saved_sidebar["id"] == sidebar["id"]
+    assert {key: saved_sidebar[key] for key in selected} == selected
+
+
+def test_supervision_uses_independent_models_and_reviews_executor_completion_without_goal(http_v3_runtime, monkeypatch):
     runtime = http_v3_runtime
     runtime.app.state.config_manager.data["tools"].update(max_result_length=8000, max_round_result_length=16000)
     parent, sidebar = _pair(runtime)
@@ -70,7 +95,6 @@ def test_supervision_uses_independent_models_and_automatically_accepts_executor_
     sidebar = runtime.client.get(f"/api/v1/conversations/{sidebar['id']}").json()
     run = _start_run(runtime, sidebar, "test_supervision", "supervision-start", permission_mode=None, model_id="kimi-k2.6")
     assert _wait_finished(runtime, run["run_id"])["status"] == "completed"
-    _wait_value(lambda: _state(runtime, parent)["goal"]["status"] == "complete")
     reviews = _wait_value(lambda: runs if len(runs := _runs(runtime, sidebar)) == 3 else None)
     assert _wait_finished(runtime, reviews[-1]["run_id"])["status"] == "completed"
     assert (runtime.home / "supervision-result.txt").read_text(encoding="utf-8") == "监督执行验收产物\n"
@@ -86,12 +110,14 @@ def test_supervision_uses_independent_models_and_automatically_accepts_executor_
         assert {"glob", "grep", "read", "read_main_conversation", "notify_main_conversation", "supervise", "create_task"} <= names
         assert names <= {"glob", "grep", "read", "read_main_conversation", "notify_main_conversation", "supervise", "create_task", "set_task_step", "cancel_task"}
         control = next(tool["function"]["parameters"]["properties"] for tool in request["tools"] if tool["function"]["name"] == "supervise")
-        assert "watch" not in control["action"]["enum"] and "review_after_seconds" not in control
+        assert control["action"]["enum"] == ["status", "dispatch", "stop"]
+        assert "goal_id" not in control and "objective" not in control
         assert any(message.get("content") == load_prompt_template("supervisor") for message in request["messages"])
-    assert all(not {"agent", "create_goal", "supervise", "enter_plan_mode", "create_task", "set_task_step", "cancel_task"}
+    assert all(not {"agent", "create_goal", "get_goal", "update_goal", "supervise", "enter_plan_mode", "create_task", "set_task_step", "cancel_task"}
                & {tool["function"]["name"] for tool in request["tools"]} for request in executor_requests)
     assert runtime.chat_manager.task_service.get_active_task_snapshot(parent["id"]) is None
-    assert _state(runtime, parent)["goal"]["supervision_accepted"] is True
+    assert _state(runtime, parent)["goal"] is None
+    assert execution_for_app(runtime.app).repository.goal(parent["id"]) is None
     assert runtime.mock_state.errors == 0
     for conversation in (parent, sidebar):
         saved = runtime.client.get(f"/api/v1/conversations/{conversation['id']}").json()
@@ -107,113 +133,109 @@ def test_supervision_uses_independent_models_and_automatically_accepts_executor_
         assert response.status_code >= 400
         assert runtime.client.delete(f"/api/v1/conversations/{conversation['id']}/nodes/{conversation['current_node_id']}").status_code == 409
     assert runtime.chat_manager.chat_repository.discard_sidebar_conversations() == 0
+    for conversation in (parent, sidebar):
+        url = f"/api/v1/conversations/{conversation['id']}/goal"
+        assert runtime.client.put(url, json={"request": {"content": "不能建立目标", "parent_node_id": conversation["current_node_id"]}}).status_code == 409
+        assert runtime.client.patch(url, json={"status": "active"}).status_code == 409
+        assert runtime.client.delete(url).status_code == 409
+    response = runtime.client.post(f"/api/v1/conversations/{parent['id']}/messages/queue", json={
+        "id": "cannot-bypass-supervisor", "blocking_run_ids": [],
+        "request": {"content": "不能绕过审查", "parent_node_id": parent["current_node_id"]},
+    })
+    assert response.status_code == 409
 
 
-@pytest.mark.parametrize("turn,stopped,status,run_status,event", [
-    (False, False, "active", "completed", None),
-    (True, False, "active", "completed", "turn:"),
-    (False, True, "active", "completed", None),
-    (False, True, "complete", "completed", "goal:2:complete"),
-    (True, True, "complete", "completed", "goal:2:complete"),
-    (True, False, "complete", "completed", "turn:"),
-    (False, True, "paused", "cancelled", "goal:2:paused"),
-    (True, False, "paused", "cancelled", None),
-])
-def test_wakeup_events_are_independent_and_coincident_events_are_deduplicated(monkeypatch, turn, stopped, status, run_status, event):
+
+@pytest.mark.parametrize("status,expected", [("completed", 1), ("failed", 1), ("cancelled", 0), ("interrupted", 0)])
+def test_turn_review_needs_no_goal_and_does_not_restart_stopped_work(monkeypatch, status, expected):
     from types import SimpleNamespace
 
-    monkeypatch.setitem(cfg.data, "experimental", {"supervision": {"turn_finished": turn, "goal_stopped": stopped}})
-    goal = {"conversation_id": "main", "goal_id": "goal", "revision": 2, "status": status, "reason": "用户暂停"}
-    pending = []
-    producers = SimpleNamespace(create_background=lambda coroutine, **kwargs: pending.append(coroutine))
-    execution = SimpleNamespace(repository=SimpleNamespace(goal=lambda _: goal), producers=producers,
-                                run_manager=SimpleNamespace(list_active=lambda _: []))
+    pending, events = [], []
+    execution = SimpleNamespace(producers=SimpleNamespace(create_background=lambda coroutine, **kw: pending.append(coroutine)))
     supervision = Supervision(execution, None, None)
     monkeypatch.setattr(supervision, "role", lambda _: "executor")
-    events = []
 
-    async def review(parent, key, reason):
-        events.append((parent, key, reason))
+    async def review(*args):
+        events.append(args)
 
     monkeypatch.setattr(supervision, "review", review)
-    supervision.on_finished({"conversation_id": "main", "kind": "chat", "run_id": "run", "status": run_status})
+    supervision.on_finished({"conversation_id": "main", "kind": "chat", "run_id": "run", "status": status})
     for coroutine in pending:
         asyncio.run(coroutine)
-    assert len(events) == (1 if event else 0)
-    if event:
-        assert events[0][1].startswith(event)
+    assert len(events) == expected
 
 
-def test_experimental_config_round_trips_and_rearms_existing_reviews(http_v3_runtime, monkeypatch):
+def test_experimental_config_round_trips_and_rearms_active_runs(http_v3_runtime, monkeypatch):
     runtime = http_v3_runtime
     parent, sidebar = _pair(runtime)
     service = execution_for_app(runtime.app)
     changes = []
     monkeypatch.setattr(service.supervision, "watch", lambda conversation_id: changes.append(conversation_id))
     monkeypatch.setitem(SCENARIOS, "test_supervision_config_hold", {0: [Content("执行中"), Delay(30), Finish()]})
-    _control(runtime, sidebar, "set_goal", objective="test_supervision_config_hold")
+    _dispatch(runtime, sidebar, "test_supervision_config_hold", monkeypatch)
+    main = _wait_value(lambda: next(iter(_runs(runtime, parent)), None))
     changes.clear()
-    config = {"turn_finished": False, "goal_stopped": True, "timed_review": False, "review_interval_seconds": 17}
+    config = {"timed_review": False, "review_interval_seconds": 17}
     response = runtime.client.put("/api/v1/config", json={"experimental": {"supervision": config}})
     assert response.status_code == 200, response.text
     assert changes == [parent["id"]]
     assert runtime.client.get("/api/v1/config").json()["experimental"]["supervision"] == config
     saved = Config(runtime.app.state.config_manager.config_path)
     assert saved.data["experimental"]["supervision"] == config
-    assert runtime.client.put("/api/v1/config", json={"experimental": {"supervision": {"turn_finished": True}}}).status_code == 200
-    assert cfg.data["experimental"]["supervision"] == {**config, "turn_finished": True}
-    for invalid in ({"turn_finished": "false"}, {"review_interval_seconds": 0}, {"review_interval_seconds": 1.5}):
+    for invalid in ({"turn_finished": False}, {"goal_stopped": True}, {"timed_review": "false"}, {"review_interval_seconds": 0}):
         assert runtime.client.put("/api/v1/config", json={"experimental": {"supervision": invalid}}).status_code == 422
-    runtime.client.patch(f"/api/v1/conversations/{parent['id']}/goal", json={"status": "paused"})
+    runtime.client.portal.call(partial(service.supervision.stop_run, main["run_id"]))
 
 
-def test_completed_turn_wakes_supervisor_while_executor_continues(http_v3_runtime, monkeypatch):
+def test_each_turn_waits_for_review_and_explicit_dispatch(http_v3_runtime, monkeypatch):
     runtime = http_v3_runtime
-    runtime.app.state.config_manager.data["tools"].update(max_result_length=8000, max_round_result_length=16000)
     parent, sidebar = _pair(runtime)
-    monkeypatch.setitem(cfg.data, "experimental", {"supervision": {"turn_finished": True, "goal_stopped": False, "timed_review": False}})
     entered, release = threading.Event(), threading.Event()
-    (runtime.home / "turn-evidence.txt").write_text("阶段执行证据", encoding="utf-8")
+    (runtime.home / "review.txt").write_text("监督者核验证据", encoding="utf-8")
     original = ReadFileTool.execute
-    count = 0
 
     async def hold(self, **kwargs):
-        nonlocal count
-        if kwargs.get("path") == "turn-evidence.txt":
-            count += 1
-            if count > 1:
-                entered.set()
-                await asyncio.to_thread(release.wait, 20)
+        if kwargs.get("path") == "review.txt":
+            entered.set()
+            await asyncio.to_thread(release.wait, 20)
         return await original(self, **kwargs)
 
     monkeypatch.setattr(ReadFileTool, "execute", hold)
-    monkeypatch.setitem(SCENARIOS, "test_supervision_turns", {
-        0: [ToolCall("read", '{"path":"turn-evidence.txt"}'), Finish("tool_calls")],
-        1: [Content("本轮完成，目标继续推进"), Finish()],
+    monkeypatch.setitem(SCENARIOS, "test_review_gate", {
+        0: [ToolCall("read", '{"path":"review.txt"}'), Finish("tool_calls")],
+        1: [ToolCall("supervise", '{"action":"dispatch","message":"test_second_turn"}'), Finish("tool_calls")],
+        2: [ToolCall("supervise", '{"action":"dispatch","message":"echo:不得重复派发"}'), Finish("tool_calls")],
+        3: [VerifyToolResult("已有一轮等待执行"), Content("核验后只派发一轮"), Finish()],
     })
-    monkeypatch.setitem(SCENARIOS, "test_supervision_turn_review", {
-        0: [ToolCall("supervise", '{"action":"status"}'), Finish("tool_calls")],
-        1: [VerifyToolResult('"active"'), Content("已在轮次结束后复核，执行者仍在推进"), Finish()],
-    })
-    runtime.mock_state.config["script"] = "test_supervision_turn_review"
-    _control(runtime, sidebar, "set_goal", objective="test_supervision_turns")
+    monkeypatch.setitem(SCENARIOS, "test_second_turn", {0: [Delay(1), Content("第二轮"), Finish()]})
+    runtime.mock_state.config["script"] = "test_review_gate"
+    initial = _dispatch(runtime, sidebar, "echo:第一轮", monkeypatch)
     try:
         assert entered.wait(8)
-        review = _wait_value(lambda: rows[0] if (rows := _runs(runtime, sidebar)) else None)
-        assert _wait_finished(runtime, review["run_id"])["status"] == "completed"
-        assert len(_runs(runtime, parent)) == 2 and _state(runtime, parent)["goal"]["status"] == "active"
+        runs = _runs(runtime, parent)
+        assert len(runs) == 1 and runs[0]["status"] == "completed"
+        assert runs[0]["created_at"] >= _wait_finished(runtime, initial["run_id"])["finished_at"]
+        assert _state(runtime, parent)["goal"] is None
     finally:
-        runtime.client.patch(f"/api/v1/conversations/{parent['id']}/goal", json={"status": "paused"})
         release.set()
+    reviewed = _runs(runtime, sidebar)[-1]
+    assert _wait_finished(runtime, reviewed["run_id"])["status"] == "completed"
+    runtime.mock_state.config["script"] = "test1"
+    main = _wait_value(lambda: rows[-1] if len(rows := _runs(runtime, parent)) == 2 else None)
+    assert _wait_finished(runtime, main["run_id"])["status"] == "completed"
+    reviews = _wait_value(lambda: rows if len(rows := _runs(runtime, sidebar)) == 3 else None)
+    assert _wait_finished(runtime, reviews[-1]["run_id"])["status"] == "completed"
+    assert main["created_at"] >= reviews[1]["finished_at"]
+    assert len(_runs(runtime, parent)) == 2
     assert runtime.mock_state.errors == 0
 
 
-def test_timed_wakeup_rearms_on_supervisor_finish_and_respects_global_settings(monkeypatch):
+def test_timed_wakeup_rearms_only_while_execution_is_active(monkeypatch):
     from types import SimpleNamespace
 
-    config = {"turn_finished": False, "goal_stopped": False, "timed_review": False, "review_interval_seconds": 1}
+    config = {"timed_review": False, "review_interval_seconds": 1}
     monkeypatch.setitem(cfg.data, "experimental", {"supervision": config})
-    goal = {"goal_id": "goal", "revision": 0, "status": "active"}
+    active = [{"status": "running"}]
     tasks, reviews = [], []
 
     async def check():
@@ -222,11 +244,11 @@ def test_timed_wakeup_rearms_on_supervisor_finish_and_respects_global_settings(m
             tasks.append(task)
             return task
 
-        execution = SimpleNamespace(repository=SimpleNamespace(goal=lambda _: goal),
-                                    producers=SimpleNamespace(create_background=create),
+        execution = SimpleNamespace(producers=SimpleNamespace(create_background=create), schedule=lambda _: None,
+                                    run_manager=SimpleNamespace(list_active=lambda _: active),
                                     chat_manager=SimpleNamespace(get_conversation=lambda _: SimpleNamespace(metadata={"sidebar_parent_id": "main"})))
         supervision = Supervision(execution, None, None)
-        monkeypatch.setattr(supervision, "role", lambda conversation_id: "supervisor" if conversation_id == "sidebar" else "executor")
+        monkeypatch.setattr(supervision, "role", lambda _: "supervisor")
 
         async def review(*args):
             reviews.append(args)
@@ -237,61 +259,21 @@ def test_timed_wakeup_rearms_on_supervisor_finish_and_respects_global_settings(m
         config["timed_review"] = True
         supervision.watch("main")
         await tasks[-1]
-        assert len(reviews) == 1 and "1s" in reviews[0][2]
-        # 监督者没有调用任何预约工具，运行结束事件仍会自动续排。
-        finished = {"conversation_id": "sidebar", "kind": "chat", "run_id": "review", "status": "completed"}
-        supervision.on_finished(finished)
+        assert len(reviews) == 1
+        supervision.on_finished({"conversation_id": "sidebar", "kind": "chat", "status": "completed"})
         await tasks[-1]
         assert len(reviews) == 2
-        config["review_interval_seconds"] = 2
-        supervision.on_finished(finished)
-        await tasks[-1]
-        assert len(reviews) == 3 and "2s" in reviews[-1][2]
-        goal["status"] = "paused"
-        supervision.on_finished(finished)
-        assert len(tasks) == 3 and not supervision._watches
-        goal["status"] = "active"
+        active.clear()
+        supervision.watch("main")
+        assert len(tasks) == 2 and not supervision._watches
+        active.append({"status": "running"})
         supervision.watch("main")
         config["timed_review"] = False
         supervision.watch("main")
         await asyncio.gather(*tasks, return_exceptions=True)
-        assert len(reviews) == 3 and tasks[-1].cancelled()
+        assert len(reviews) == 2 and tasks[-1].cancelled()
 
     asyncio.run(check())
-
-
-def test_final_acceptance_is_explicit_versioned_and_persisted(http_v3_runtime, monkeypatch):
-    runtime = http_v3_runtime
-    parent, sidebar = _pair(runtime)
-    monkeypatch.setitem(cfg.data, "experimental", {"supervision": {"turn_finished": False, "goal_stopped": False, "timed_review": False}})
-    monkeypatch.setitem(SCENARIOS, "test_supervision_claim", {
-        0: [ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
-        1: [Content("仅提交完成报告"), Finish()],
-    })
-    _control(runtime, sidebar, "set_goal", objective="test_supervision_claim")
-    run = _wait_value(lambda: rows[0] if (rows := _runs(runtime, parent)) else None)
-    _wait_finished(runtime, run["run_id"])
-    goal = _state(runtime, parent)["goal"]
-    assert goal["status"] == "complete" and goal["supervision_accepted"] is False
-    service = execution_for_app(runtime.app)
-    task = runtime.client.portal.call(partial(runtime.chat_manager.task_service.create_task,
-                                             conversation_id=parent["id"], title="最终核验", steps=[{"title": "核验产物"}]))
-    with pytest.raises(ValueError, match="任务步骤"):
-        _control(runtime, sidebar, "accept", goal_id=goal["goal_id"], revision=goal["revision"])
-    runtime.client.portal.call(partial(runtime.chat_manager.task_service.set_step_result,
-                                     conversation_id=parent["id"], step=1, status="completed", evidence_summary="原始证据已核验",
-                                     expected_generation=task.generation_id, expected_revision=task.revision))
-    accepted = _control(runtime, sidebar, "accept", goal_id=goal["goal_id"], revision=goal["revision"])["goal"]
-    assert accepted["supervision_accepted"] is True and accepted["revision"] == goal["revision"]
-    assert service.repository.goal(parent["id"])["settings"]["supervision_accepted_revision"] == goal["revision"]
-    changed = _control(runtime, sidebar, "set_goal", objective="test_supervision_claim", goal_id=goal["goal_id"], revision=goal["revision"])["goal"]
-    assert changed["goal_id"] == goal["goal_id"] and changed["supervision_accepted"] is False
-    with pytest.raises(ValueError, match="目标已变化"):
-        _control(runtime, sidebar, "accept", goal_id=goal["goal_id"], revision=goal["revision"])
-    run = _wait_value(lambda: rows[-1] if len(rows := _runs(runtime, parent)) == 2 else None)
-    _wait_finished(runtime, run["run_id"])
-    assert _state(runtime, parent)["goal"]["supervision_accepted"] is False
-    assert runtime.mock_state.errors == 0
 
 
 def test_supervisor_replans_shared_stages_mid_run_and_executor_receives_latest_position(http_v3_runtime, monkeypatch):
@@ -321,13 +303,13 @@ def test_supervisor_replans_shared_stages_mid_run_and_executor_receives_latest_p
     ]}
     monkeypatch.setitem(SCENARIOS, "test_stages_start", {
         0: [ToolCall("create_task", json.dumps(plan, ensure_ascii=False)), Finish("tool_calls")],
-        1: [VerifyContext("system", "Current task position: step 1"), ToolCall("supervise", '{"action":"set_goal","objective":"test_stages_execute"}'), Finish("tool_calls")],
-        2: [Content("已安排阶段和目标"), Finish()],
+        1: [VerifyContext("system", "Current task position: step 1"), ToolCall("supervise", '{"action":"dispatch","message":"test_stages_execute"}'), Finish("tool_calls")],
+        2: [Content("已安排阶段和本轮执行"), Finish()],
     })
     monkeypatch.setitem(SCENARIOS, "test_stages_execute", {
         0: [VerifyContext("system", "Stage: 定位"), ToolCall("read", '{"path":"stage-progress.txt"}'), Finish("tool_calls")],
         1: [ToolCall("read", '{"path":"stage-evidence.txt"}'), Finish("tool_calls")],
-        2: [VerifyContext("system", "Stage: 纠偏实施"), VerifyContext("system", "Current task position: step 2"), VerifyContext("system", "验收必须保留全部接口约束"), ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
+        2: [VerifyContext("system", "Stage: 纠偏实施"), VerifyContext("system", "Current task position: step 2"), VerifyContext("system", "验收必须保留全部接口约束"), Content("本轮执行结束，等待监督审查"), Finish()],
         3: [Content("按纠偏后的阶段完成，交由监督者核验任务状态"), Finish()],
     })
     monkeypatch.setitem(SCENARIOS, "test_stages_progress", {
@@ -357,7 +339,6 @@ def test_supervisor_replans_shared_stages_mid_run_and_executor_receives_latest_p
         progress = _start_run(runtime, current, "test_stages_progress", "stages-progress", permission_mode=None)
         assert _wait_finished(runtime, progress["run_id"])["status"] == "completed"
         before = runtime.chat_manager.task_service.get_active_task_snapshot(parent["id"])
-        goal_before = _state(runtime, parent)["goal"]
         assert before.current_step == 3
         current = runtime.client.get(f"/api/v1/conversations/{sidebar['id']}").json()
         replan = _start_run(runtime, current, "test_stages_replan", "stages-replan", permission_mode=None)
@@ -367,10 +348,7 @@ def test_supervisor_replans_shared_stages_mid_run_and_executor_receives_latest_p
         assert after.current_step == 2 and after.steps[0].evidence_summary == "调用链已核对"
         assert after.steps[1].stage == "纠偏实施"
         assert runtime.chat_manager.task_service.get_active_task_snapshot(sidebar["id"]) is None
-        goal_after = _state(runtime, parent)["goal"]
-        assert goal_after["goal_id"] == goal_before["goal_id"]
-        assert goal_after["revision"] == goal_before["revision"]
-        assert goal_after["tokens_used"] >= goal_before["tokens_used"]
+        assert _state(runtime, parent)["goal"] is None
         state = runtime.client.get(f"/api/v1/conversations/{parent['id']}/task-state").json()
         assert state["task"]["current_step"] == 2 and state["task"]["steps"][1]["stage"] == "纠偏实施"
     finally:
@@ -379,7 +357,7 @@ def test_supervisor_replans_shared_stages_mid_run_and_executor_receives_latest_p
     assert _wait_finished(runtime, main["run_id"])["status"] == "completed"
     reviews = _wait_value(lambda: rows if len(rows := _runs(runtime, sidebar)) == 4 else None)
     assert _wait_finished(runtime, reviews[-1]["run_id"])["status"] == "completed"
-    assert _state(runtime, parent)["goal"]["status"] == "complete"
+    assert _state(runtime, parent)["goal"] is None
     requests = runtime.mock_state.snapshot()["requests"]
     assert all(any("Current task context mode: attached" in str(message.get("content") or "")
                    for message in request["messages"] if message["role"] == "system") for request in requests)
@@ -392,10 +370,10 @@ def test_completed_execution_evidence_can_be_recovered_after_history_truncation(
     (runtime.home / "original-output.txt").write_text("原始执行证据\n" * 2000 + "完整证据结尾", encoding="utf-8")
     monkeypatch.setitem(SCENARIOS, "test_supervision_large_evidence", {
         0: [ToolCall("read", '{"path":"original-output.txt","max_chars_per_file":20000}'), Finish("tool_calls")],
-        1: [ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
+        1: [Content("本轮执行结束，等待监督审查"), Finish()],
         2: [Content("已读取原始证据"), Finish()],
     })
-    _control(runtime, sidebar, "set_goal", objective="test_supervision_large_evidence")
+    _dispatch(runtime, sidebar, "test_supervision_large_evidence", monkeypatch)
     main = _wait_value(lambda: runs[0] if (runs := _runs(runtime, parent)) else None)
     assert _wait_finished(runtime, main["run_id"])["status"] == "completed"
     context = {"chat_manager": runtime.chat_manager, "conversation_id": sidebar["id"]}
@@ -519,7 +497,7 @@ def test_supervisor_compacts_in_place_and_preserves_new_request(http_v3_runtime)
     assert runtime.mock_state.errors == 0
 
 
-def test_timed_review_reads_live_background_output_and_pause_stops_owned_commands(http_v3_runtime, monkeypatch):
+def test_timed_review_reads_live_output_and_stop_cancels_owned_commands(http_v3_runtime, monkeypatch):
     runtime = http_v3_runtime
     monkeypatch.setitem(cfg.data, "experimental", {"supervision": {"review_interval_seconds": 1}})
     runtime.app.state.config_manager.data["tools"].update(max_result_length=8000, max_round_result_length=16000)
@@ -530,7 +508,7 @@ def test_timed_review_reads_live_background_output_and_pause_stops_owned_command
         1: [Content("等待已有后台命令，不重复启动。"), Delay(30), Finish()],
     })
     monkeypatch.setitem(SCENARIOS, "test_supervision_start_hold", {
-        0: [ToolCall("supervise", '{"action":"set_goal","objective":"test_supervision_hold"}'), Finish("tool_calls")],
+        0: [ToolCall("supervise", '{"action":"dispatch","message":"test_supervision_hold"}'), Finish("tool_calls")],
         1: [Content("执行已启动"), Finish()],
     })
     monkeypatch.setitem(SCENARIOS, "test_supervision_live_review", {
@@ -543,72 +521,25 @@ def test_timed_review_reads_live_background_output_and_pause_stops_owned_command
     _wait_finished(runtime, initial["run_id"])
     review = _wait_value(lambda: runs[-1] if len(runs := _runs(runtime, sidebar)) == 2 else None)
     assert _wait_finished(runtime, review["run_id"])["status"] == "completed"
-    # 自动续排另有覆盖；关闭定时复核后独立检查暂停及目标停止事件。
-    config = execution_for_app(runtime.app).supervision.config
-    config["timed_review"] = False
+    config = {"timed_review": False}
     assert runtime.client.put("/api/v1/config", json={"experimental": {"supervision": config}}).status_code == 200
     command_run = next(run for run in _runs(runtime, parent) if run["kind"] == "command")
     assert command_run["cancellation_parent_run_id"] is None
-    assert runtime.run_manager.get_run(command_run["run_id"])["finished_at"] is None
     main_run = next(run for run in _runs(runtime, parent) if run["kind"] == "chat")
     assert any(record.get("subtype") == "delegation" and record["role"] == "tool" for record in _records(runtime, main_run["run_id"]))
-    monkeypatch.setitem(SCENARIOS, "test_supervision_pause", {
-        0: [ToolCall("supervise", '{"action":"status"}'), Finish("tool_calls")],
-        1: [ToolCall("supervise", '{"action":"pause","goal_id":"{goal_id}","revision":{goal_revision}}'), Finish("tool_calls")],
-        2: [VerifyToolResult('"paused"'), Content("目标和所属后台命令已暂停"), Finish()],
+    monkeypatch.setitem(SCENARIOS, "test_supervision_stop", {
+        0: [ToolCall("supervise", '{"action":"dispatch","message":"echo:不得并发执行"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("不能并发派发"), ToolCall("supervise", '{"action":"stop"}'), Finish("tool_calls")],
+        2: [Content("执行者及所属后台命令已停止"), Finish()],
     })
-    monkeypatch.setitem(SCENARIOS, "test_supervision_paused_review", {
-        0: [ToolCall("supervise", '{"action":"status"}'), Finish("tool_calls")],
-        1: [VerifyToolResult('"paused"'), Content("已核对暂停结果，保持暂停"), Finish()],
-    })
-    runtime.mock_state.config["script"] = "test_supervision_paused_review"
     current = runtime.client.get(f"/api/v1/conversations/{sidebar['id']}").json()
-    pause = _start_run(runtime, current, "test_supervision_pause", "pause-owned", permission_mode=None)
-    assert _wait_finished(runtime, pause["run_id"])["status"] == "completed"
+    stop = _start_run(runtime, current, "test_supervision_stop", "stop-owned", permission_mode=None)
+    assert _wait_finished(runtime, stop["run_id"])["status"] == "completed"
     assert _wait_finished(runtime, command_run["run_id"])["status"] == "cancelled"
-    assert _state(runtime, parent)["goal"]["status"] == "paused"
+    assert _wait_finished(runtime, main_run["run_id"])["status"] == "cancelled"
     assert runtime.run_manager.list_active(parent["id"]) == []
-    paused_review = _wait_value(lambda: runs[-1] if len(runs := _runs(runtime, sidebar)) == 4 else None)
-    assert _wait_finished(runtime, paused_review["run_id"])["status"] == "completed"
-    assert runtime.mock_state.errors == 0
-
-
-def test_goal_retarget_preserves_identity_usage_and_current_tool(http_v3_runtime, monkeypatch):
-    runtime = http_v3_runtime
-    parent, sidebar = _pair(runtime)
-    entered, release = threading.Event(), threading.Event()
-    (runtime.home / "evidence.txt").write_text("完整验收证据", encoding="utf-8")
-    original = ReadFileTool.execute
-
-    async def hold(self, **kwargs):
-        if kwargs.get("path") == "evidence.txt":
-            entered.set()
-            await asyncio.to_thread(release.wait, 8)
-        return await original(self, **kwargs)
-
-    monkeypatch.setattr(ReadFileTool, "execute", hold)
-    monkeypatch.setitem(SCENARIOS, "test_supervision_retarget", {
-        0: [ToolCall("read", '{"path":"evidence.txt"}'), Finish("tool_calls")],
-        1: [VerifyContext("system", "补齐全部验收条件"), ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
-        2: [Content("按新目标完成"), Finish()],
-    })
-    runtime.mock_state.config["script"] = "test1"
-    first = _control(runtime, sidebar, "set_goal", objective="test_supervision_retarget")["goal"]
-    try:
-        assert entered.wait(5)
-        before = _state(runtime, parent)["goal"]
-        changed = _control(runtime, sidebar, "set_goal", objective="补齐全部验收条件", goal_id=before["goal_id"], revision=before["revision"])["goal"]
-        assert changed["goal_id"] == first["goal_id"] and changed["tokens_used"] == before["tokens_used"] > 0
-        assert changed["time_used_seconds"] >= before["time_used_seconds"]
-        assert len(_runs(runtime, parent)) == 1
-        with pytest.raises(ValueError, match="目标已变化"):
-            _control(runtime, sidebar, "set_goal", objective="过期目标", goal_id=first["goal_id"], revision=first["revision"])
-        with pytest.raises(ValueError, match="预算"):
-            _control(runtime, sidebar, "set_goal", objective="擅改预算", goal_id=changed["goal_id"], revision=changed["revision"], token_budget=100)
-    finally:
-        release.set()
-    assert _wait_value(lambda: _state(runtime, parent)["goal"]["status"] == "complete")
-    _wait_finished(runtime, _runs(runtime, parent)[0]["run_id"])
+    assert len(_runs(runtime, sidebar)) == 3
+    assert _state(runtime, parent)["goal"] is None
     assert runtime.mock_state.errors == 0
 
 
@@ -617,11 +548,11 @@ def test_user_attachments_reach_both_roles_without_cross_conversation_access(htt
     parent, sidebar = _pair(runtime)
     reference = runtime.chat_manager.storage.save_import_file(parent["id"], "requirements.txt", "附件中的硬性验收要求".encode("utf-8"))
     monkeypatch.setitem(SCENARIOS, "test_supervision_attachment", {
-        0: [VerifyContext("system", "附件中的硬性验收要求"), ToolCall("supervise", '{"action":"set_goal","objective":"test_supervision_attachment_execute"}'), Finish("tool_calls")],
+        0: [VerifyContext("system", "附件中的硬性验收要求"), ToolCall("supervise", '{"action":"dispatch","message":"test_supervision_attachment_execute"}'), Finish("tool_calls")],
         1: [Content("附件已交给执行者"), Finish()],
     })
     monkeypatch.setitem(SCENARIOS, "test_supervision_attachment_execute", {
-        0: [VerifyContext("system", "附件中的硬性验收要求"), ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
+        0: [VerifyContext("system", "附件中的硬性验收要求"), Content("本轮执行结束，等待监督审查"), Finish()],
         1: [Content("附件要求已满足"), Finish()],
     })
     response = runtime.client.post(f"/api/v1/conversations/{sidebar['id']}/messages/queue", json={
@@ -631,40 +562,79 @@ def test_user_attachments_reach_both_roles_without_cross_conversation_access(htt
         },
     })
     assert response.status_code == 200, response.text
-    assert _wait_value(lambda: _state(runtime, parent)["goal"] and _state(runtime, parent)["goal"]["status"] == "complete")
+    main = _wait_value(lambda: next(iter(_runs(runtime, parent)), None))
+    assert _wait_finished(runtime, main["run_id"])["status"] == "completed"
     assert runtime.mock_state.errors == 0
 
 
-def test_restart_preserves_pair_and_history_but_requires_user_resume(tmp_path, mock_server, monkeypatch):
+def test_restart_preserves_pair_and_history_without_replaying_execution(tmp_path, mock_server, monkeypatch):
     monkeypatch.setitem(SCENARIOS, "test_supervision_restart", {0: [Content("执行中"), Delay(30), Finish()]})
     with _open_http_v3_runtime(tmp_path, mock_server) as runtime:
         parent, sidebar = _pair(runtime)
-        goal = _control(runtime, sidebar, "set_goal", objective="test_supervision_restart")["goal"]
-        _wait_value(lambda: any("执行中" in json.dumps(runtime.run_manager.timeline_snapshot(run["run_id"]), ensure_ascii=False)
-                               for run in runtime.run_manager.list_active(parent["id"]) if run["kind"] == "chat"))
-        current = _state(runtime, parent)["goal"]
-        _control(runtime, sidebar, "pause", goal_id=current["goal_id"], revision=current["revision"])
-        _wait_value(lambda: not runtime.run_manager.list_active(parent["id"]))
-        assert _state(runtime, parent)["goal"]["reason"] == "监督暂停"
+        _dispatch(runtime, sidebar, "test_supervision_restart", monkeypatch)
+        main = _wait_value(lambda: next(iter(_runs(runtime, parent)), None))
+        _wait_value(lambda: "执行中" in json.dumps(runtime.run_manager.timeline_snapshot(main["run_id"]), ensure_ascii=False))
+        service = execution_for_app(runtime.app)
+        runtime.client.portal.call(partial(service.supervision.stop_run, main["run_id"]))
+        assert _wait_finished(runtime, main["run_id"])["status"] == "cancelled"
     with _open_http_v3_runtime(tmp_path, mock_server) as restored:
         service = execution_for_app(restored.app)
         restored.chat_manager.chat_repository.discard_sidebar_conversations()
         restored.client.portal.call(service.restore)
-        saved = _state(restored, parent)["goal"]
-        assert saved["goal_id"] == goal["goal_id"] and saved["status"] == "paused"
-        assert "重启" in saved["reason"]
-        assert restored.client.post(f"/api/v1/conversations/{parent['id']}/sidebar").json()["id"] == sidebar["id"]
+        assert _state(restored, parent)["goal"] is None
+        saved = restored.client.post(f"/api/v1/conversations/{parent['id']}/sidebar").json()
+        assert saved["id"] == sidebar["id"] and saved["model_id"] == "kimi-k2.6"
         assert len(_runs(restored, parent)) == 1
-        with pytest.raises(ValueError, match="用户点击继续"):
-            _control(restored, sidebar, "resume", goal_id=saved["goal_id"], revision=saved["revision"])
         count = restored.mock_state.stream_request_count
         sleep(0.1)
         assert restored.mock_state.stream_request_count == count
-        monkeypatch.setitem(SCENARIOS, "test_supervision_restart", {
-            0: [VerifyContext("assistant", "执行中"), ToolCall("update_goal", '{"status":"complete"}'), Finish("tool_calls")],
-            1: [Content("重启后基于原历史继续完成"), Finish()],
+        monkeypatch.setitem(SCENARIOS, "test_supervision_resumed", {
+            0: [VerifyContext("assistant", "执行中"), Content("按用户新要求基于原历史继续"), Finish()],
         })
-        assert restored.client.patch(f"/api/v1/conversations/{parent['id']}/goal", json={"status": "active"}).status_code == 200
-        assert _wait_value(lambda: _state(restored, parent)["goal"]["status"] == "complete")
-        assert len(_runs(restored, parent)) == 2
+        _dispatch(restored, sidebar, "test_supervision_resumed", monkeypatch, key="resume")
+        main = _wait_value(lambda: rows[-1] if len(rows := _runs(restored, parent)) == 2 else None)
+        assert _wait_finished(restored, main["run_id"])["status"] == "completed"
         assert restored.mock_state.errors == 0
+
+
+@pytest.mark.parametrize("terminal", ["cancelled", "failed"])
+def test_unfinished_supervisor_cannot_release_queued_execution(http_v3_runtime, monkeypatch, terminal):
+    runtime = http_v3_runtime
+    parent, sidebar = _pair(runtime)
+    monkeypatch.setitem(SCENARIOS, "test_dispatch_unfinished", {
+        0: [ToolCall("supervise", '{"action":"dispatch","message":"echo:不能启动"}'), Finish("tool_calls")],
+        1: [Delay(0.5 if terminal == "failed" else 30), Fail(400, '{"error":"监督轮次失败"}')],
+    })
+    run = _start_run(runtime, sidebar, "test_dispatch_unfinished", "unfinished-source", permission_mode=None)
+    _wait_value(lambda: _state(runtime, parent)["queued_messages"])
+    if terminal == "cancelled":
+        assert runtime.client.post(f"/api/v1/runs/{run['run_id']}/stop").status_code == 200
+    assert _wait_finished(runtime, run["run_id"])["status"] == terminal
+    _wait_value(lambda: not _state(runtime, parent)["queued_messages"])
+    assert _runs(runtime, parent) == []
+    assert _state(runtime, parent)["goal"] is None
+    _dispatch(runtime, sidebar, "echo:按用户新要求执行", monkeypatch, key="new-request")
+    main = _wait_value(lambda: next(iter(_runs(runtime, parent)), None))
+    assert _wait_finished(runtime, main["run_id"])["status"] == "completed"
+
+
+def test_dispatch_start_error_returns_to_supervisor_for_correction(http_v3_runtime, monkeypatch):
+    runtime = http_v3_runtime
+    runtime.app.state.config_manager.data["tools"].update(max_result_length=8000, max_round_result_length=16000)
+    parent, sidebar = _pair(runtime)
+    monkeypatch.setitem(SCENARIOS, "test_dispatch_error_review", {
+        0: [ToolCall("supervise", '{"action":"status"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("斜杠命令"), ToolCall("supervise", '{"action":"stop"}'), Finish("tool_calls")],
+        2: [Content("已核对启动失败原因，取消错误派发，等待用户决定"), Finish()],
+    })
+    runtime.mock_state.config["script"] = "test_dispatch_error_review"
+    _dispatch(runtime, sidebar, "/status", monkeypatch, key="invalid-dispatch")
+    review = _wait_value(lambda: rows[-1] if len(rows := _runs(runtime, sidebar)) == 2 else None)
+    assert _wait_finished(runtime, review["run_id"])["status"] == "completed"
+    assert _runs(runtime, parent) == []
+    assert _state(runtime, parent)["queued_messages"] == []
+    runtime.mock_state.config["script"] = "test1"
+    _dispatch(runtime, sidebar, "echo:修正后的执行", monkeypatch, key="corrected-dispatch")
+    main = _wait_value(lambda: next(iter(_runs(runtime, parent)), None))
+    assert _wait_finished(runtime, main["run_id"])["status"] == "completed"
+    assert runtime.mock_state.errors == 0

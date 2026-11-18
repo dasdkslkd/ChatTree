@@ -22,8 +22,6 @@ DEFAULT_MODEL_TRANSPORT = {
 }
 
 DEFAULT_SUPERVISION_CONFIG = {
-    'turn_finished': True,
-    'goal_stopped': True,
     'timed_review': True,
     'review_interval_seconds': 300,
 }
@@ -100,7 +98,8 @@ class Config:
                 self._save_data(data)
             data['model_transport'] = normalize_model_transport(data['model_transport'])
             experimental = data.setdefault('experimental', {})
-            experimental['supervision'] = {**DEFAULT_SUPERVISION_CONFIG, **experimental.get('supervision', {})}
+            experimental['supervision'] = {key: experimental.get('supervision', {}).get(key, default)
+                                         for key, default in DEFAULT_SUPERVISION_CONFIG.items()}
             normalized_projects = normalize_projects_config(data.get('projects'))
             memory = data.get('memory') if isinstance(data.get('memory'), dict) else {}
             normalized_memory = {'enabled': memory.get('enabled', True) is not False}

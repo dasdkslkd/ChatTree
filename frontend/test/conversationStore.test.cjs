@@ -668,7 +668,48 @@ async function testLateTreeDoesNotOverwriteSelectedConversation() {
   } finally { conversationApi.getTree = originalGetTree; }
 }
 
+async function testModelInitializationPrecedesSupervisedSidebarMount() {
+  const modelStore = require(modelStoreModule).useModelStore;
+  const getState = modelStore.getState;
+  const updateModel = conversationApi.updateModel;
+  try {
+    for (const supervised of [true, false]) {
+      for (const thinking of [false, true, null]) {
+        let releaseSave;
+        const savePending = new Promise(resolve => { releaseSave = resolve; });
+        const savedCalls = [];
+        modelStore.getState = () => ({
+          ...getState(), currentProvider: 'selected-provider', currentModel: 'selected-model',
+          currentReasoningEffort: thinking === null ? null : 'high', currentThinkingEnabled: thinking,
+        });
+        conversationApi.updateModel = async (...args) => { savedCalls.push(args); await savePending; };
+        createdConversation = { id: 'new-chat', supervised, model_id: 'default-model', provider_id: 'default-provider' };
+        useConversationStore.setState({ conversations: [], currentConversation: null });
+        const creating = useConversationStore.getState().createConversation({ supervised });
+        await Promise.resolve();
+        assert.equal(savedCalls.length, 1);
+        assert.equal(useConversationStore.getState().currentConversation === null, supervised,
+          '实验模式在配置持久化前不能挂载监督侧栏，普通对话仍立即显示');
+        releaseSave();
+        const result = await creating;
+        await Promise.resolve();
+        const current = useConversationStore.getState().currentConversation;
+        assert.deepEqual(savedCalls[0], ['new-chat', 'selected-model', 'selected-provider', thinking === null ? null : 'high', thinking]);
+        assert.equal(current.model_id, 'selected-model');
+        assert.equal(current.provider_id, 'selected-provider');
+        assert.equal(current.thinking_enabled, thinking);
+        assert.equal(current.reasoning_effort, thinking === null ? null : 'high');
+        if (supervised) assert.deepEqual(result, current);
+      }
+    }
+  } finally {
+    modelStore.getState = getState;
+    conversationApi.updateModel = updateModel;
+  }
+}
+
 async function main() {
+  await testModelInitializationPrecedesSupervisedSidebarMount();
   await testCreateConversationRejectsOnApiFailure();
   await testDeleteConversationRejectsOnApiFailure();
   await testDeleteNodeRefreshesTreeData();

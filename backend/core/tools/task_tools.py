@@ -123,7 +123,7 @@ class CreateTaskTool(ActiveTaskTool):
             "In supervised mode this is the bound executor's plan. Set replace=true to atomically revise an existing plan, "
             "including its completed prefix and resume position. Supply evidence for retained completed or blocked steps; "
             "the first unfinished step is the current position. Read the latest plan first. "
-            "Pause any running bound step before replanning. This changes the plan, not the persistent goal or its budget."
+            "Stop any running bound step before replanning; preserve the user's requirements and verified evidence."
         )
 
     def parameters_schema(self) -> Dict[str, Any]:
