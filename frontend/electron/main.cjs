@@ -638,7 +638,7 @@ function registerIpc() {
 
 // 外链一律交给系统浏览器，应用视图不被导航走
 function isExternalUrl(url) {
-  return /^https?:\/\//i.test(url);
+  return /^(?:https?:\/\/|mailto:)/i.test(url);
 }
 
 app.on("web-contents-created", (_event, contents) => {

@@ -1,6 +1,11 @@
 export const FILE_LINK_PREFIX = '#chattree-file-';
 export const ABSOLUTE_FILE_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/(?!\/)|~[\\/])/;
 
+export function resolveFileLink(path: string, root?: string | null): string {
+  return !root || ABSOLUTE_FILE_PATH.test(path) || path.startsWith('//')
+    ? path : `${root.replace(/[\\/]+$/, '')}/${path}`;
+}
+
 export interface LinkRange {
   start: number;
   end: number;

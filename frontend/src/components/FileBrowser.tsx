@@ -22,6 +22,10 @@ import { Input } from './ui/input';
 import { TextTooltip } from './ui/text-tooltip';
 import { FileContextMenu, type ContextMenuItem } from './FileContextMenu';
 
+import type { SidebarTarget } from './ConversationLinks';
+
+type PreviewTab = SidebarTarget & { name: string };
+
 interface TreeNode {
   name: string;
   path: string;
@@ -108,7 +112,8 @@ function updateNodeInTree(nodes: TreeNode[], path: string, updater: (node: TreeN
 }
 
 /** 只保留实际浏览过的对话；隐藏而不卸载，阅读位置与文件内容留在内存中。 */
-export function ConversationFileBrowser({ conversationId, conversations, roots, visible }: {
+export function ConversationFileBrowser({ conversationId, conversations, roots, visible, request }: {
+  request?: (SidebarTarget & { conversationId: string }) | null;
   conversationId?: string; conversations: readonly { id: string }[]; roots: string[]; visible: boolean;
 }) {
   const [sessions, setSessions] = useState<Record<string, string[]>>({});
@@ -117,8 +122,7 @@ export function ConversationFileBrowser({ conversationId, conversations, roots, 
       const ids = new Set(conversations.map((conversation) => conversation.id));
       const next = Object.fromEntries(Object.entries(current).filter(([id]) => ids.has(id) || id === conversationId));
       if (conversationId && visible) {
-        if (roots.length > 0) next[conversationId] = roots;
-        else delete next[conversationId];
+        next[conversationId] = roots;
       }
       return Object.keys(next).length === Object.keys(current).length
         && Object.entries(next).every(([id, paths]) => paths === current[id]) ? current : next;
@@ -129,25 +133,29 @@ export function ConversationFileBrowser({ conversationId, conversations, roots, 
     {Object.entries(sessions).map(([id, paths]) => {
       const active = visible && id === conversationId;
       return <div key={id} className="min-h-0 flex-1 flex-col" style={{ display: active ? 'flex' : 'none' }}>
-        <FileBrowser roots={paths} visible={active} />
+        <FileBrowser roots={paths} visible={active} request={request?.conversationId === id ? request : undefined} />
       </div>;
     })}
     {!conversationId && roots.length > 0 && <FileBrowser key={JSON.stringify(roots)} roots={roots} visible={visible} />}
-    {roots.length === 0 && <Empty text="暂无可浏览的项目目录。" />}
+    {!conversationId && roots.length === 0 && <Empty text="暂无可浏览的项目目录。" />}
   </>;
 }
 
-export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string[]; visible?: boolean }) {
-  // 去重、去空后的多根目录（森林的顶级节点来源于此）。
-  const roots = useMemo(() => [...new Set(rawRoots.filter(Boolean))], [rawRoots]);
+export function FileBrowser({ roots: rawRoots, visible = true, request }: {
+  roots: string[]; visible?: boolean; request?: SidebarTarget;
+}) {
+  const [openFiles, setOpenFiles] = useState<PreviewTab[]>([]);
+  const [activePath, setActivePath] = useState<string | null>(null);
+  const activeTab = openFiles.find(file => file.path === activePath);
+  const folder = activeTab?.type === 'dir' ? activeTab.path : null;
+  const roots = useMemo(() => folder ? [folder] : [...new Set(rawRoots.filter(Boolean).map(root =>
+    /^(?:[a-z]:[\\/]|\\\\)/i.test(root) ? root.replace(/\\/g, '/') : root))], [rawRoots, folder]);
   const [nodes, setNodes] = useState<TreeNode[] | null>(null);
   const nodesRef = useRef<TreeNode[] | null>(null);
   nodesRef.current = nodes;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [openFiles, setOpenFiles] = useState<{ path: string; name: string }[]>([]);
-  const [activePath, setActivePath] = useState<string | null>(null);
   const [treeOpen, setTreeOpen] = useState(true);
   const [treeWidth, setTreeWidth] = useState(260);
   const [menu, setMenu] = useState<MenuTarget | null>(null);
@@ -203,22 +211,26 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
     setError(failure?.status === 'rejected' ? getApiErrorMessage(failure.reason, '加载目录失败') : null);
     setLoading(false);
   }, [roots]);
-  const reloadTop = useFileRefresh(loadTree, visible && treeOpen);
+  const reloadTop = useFileRefresh(loadTree, visible && (treeOpen || !!folder));
 
-  const openNode = useCallback((node: TreeNode) => {
-    if (node.type === 'dir') return;
-    setOpenFiles((files) =>
-      files.some((f) => f.path === node.path)
-        ? files
-        : [...files, { path: node.path, name: node.name }]
-    );
-    setActivePath(node.path);
+  const openTab = useCallback((target: SidebarTarget) => {
+    setOpenFiles(files => files.some(file => file.path === target.path) ? files
+      : [...files, { ...target, name: target.type === 'web' ? new URL(target.path).host : baseName(target.path) }]);
+    setActivePath(target.path);
+    setSelectedPath(target.type === 'web' ? null : target.path);
   }, []);
 
+  useEffect(() => {
+    if (!request) return;
+    openTab(request);
+    // 从对话打开时把侧栏宽度留给正文；文件树仍可手动展开。
+    if (request.type !== 'dir') setTreeOpen(false);
+  }, [request, openTab]);
+
   const selectNode = useCallback((node: TreeNode) => {
-    setSelectedPath(node.path);
-    openNode(node);
-  }, [openNode]);
+    if (node.type === 'file') openTab({ type: 'file', path: node.path });
+    else setSelectedPath(node.path);
+  }, [openTab]);
 
   const closeFile = useCallback((path: string) => {
     const next = openFiles.filter((f) => f.path !== path);
@@ -287,7 +299,7 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
     setMenu({ x: event.clientX, y: event.clientY, kind: node.type, path: node.path, name: node.name });
   }, []);
 
-  const openTabMenu = useCallback((file: { path: string; name: string }, event: React.MouseEvent) => {
+  const openTabMenu = useCallback((file: PreviewTab, event: React.MouseEvent) => {
     event.preventDefault();
     setMenu({ x: event.clientX, y: event.clientY, kind: 'tab', path: file.path, name: file.name });
   }, []);
@@ -362,8 +374,11 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
     }
   };
 
-  const menuItems: ContextMenuItem[] = menu
-    ? [
+  const menuItems: ContextMenuItem[] = menu?.kind === 'tab' && openFiles.some(file => file.path === menu.path && file.type === 'web')
+    ? [{ key: 'external', label: '用默认外部程序打开', icon: <ExternalLink size={15} />,
+         onSelect: () => { window.open(menu.path, '_blank', 'noopener,noreferrer'); } },
+       { key: 'copy', label: '复制网址', icon: <Copy size={15} />, onSelect: () => void copyText(menu.path) }]
+    : menu ? [
         {
           key: 'reveal',
           label: '在文件资源管理器中显示',
@@ -471,13 +486,13 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
             )}
           </div>
         </div>
-        {activePath && <TextTooltip content="在系统应用中打开">
+        {activePath && activeTab?.type !== 'web' && <TextTooltip content="在系统应用中打开">
           <Button variant="ghost" size="icon-xs" className="mx-1" aria-label="在系统应用中打开"
-            onClick={() => void filesApi.open(activePath).catch((openError) => toast.error(getApiErrorMessage(openError, '打开文件失败')))}>
+            onClick={() => void filesApi.open(activePath).catch(error => toast.error(getApiErrorMessage(error, '打开文件失败')))}>
             <ExternalLink className="h-3.5 w-3.5" />
           </Button>
         </TextTooltip>}
-        <TextTooltip content="切换文件树">
+        {!folder && <TextTooltip content="切换文件树">
           <Button
             variant={treeOpen ? 'secondary' : 'ghost'}
             size="icon-xs"
@@ -487,7 +502,7 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
           >
             <FolderTree className="h-4 w-4" />
           </Button>
-        </TextTooltip>
+        </TextTooltip>}
       </div>
 
       {/* 主体：左侧文件查看 + 右侧文件树，中间分割线可拖动 */}
@@ -496,14 +511,23 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {openFiles.map((file) => (
             <div key={file.path} className="min-h-0 flex-1 flex-col" style={{ display: file.path === activePath ? 'flex' : 'none' }}>
-              <FileViewer path={file.path} name={file.name} visible={visible && file.path === activePath} />
+              {file.type === 'web' ? <>
+                <div className="flex items-center gap-2 border-b px-3 py-1.5 text-xs text-muted-foreground">
+                  <span className="min-w-0 flex-1 truncate">{file.path}</span>
+                  <a href={file.path} target="_blank" rel="noopener noreferrer" className="shrink-0 hover:underline">在浏览器中打开</a>
+                </div>
+                <iframe aria-label={`网页预览：${file.name}`} src={file.path} sandbox="allow-scripts allow-forms"
+                  referrerPolicy="no-referrer" className="min-h-0 w-full flex-1 border-0 bg-white" />
+              </> : file.type === 'dir'
+                ? file.path === activePath && <div className="min-h-0 flex-1 overflow-auto py-1">{treeBody}</div>
+                : <FileViewer path={file.path} name={file.name} visible={visible && file.path === activePath} />}
             </div>
           ))}
-          {!activePath && <Empty text="从文件树中选择文件以查看内容" />}
+          {!activePath && <Empty text={roots.length ? "从文件树中选择文件以查看内容" : "暂无可浏览的项目目录。"} />}
         </div>
 
         {/* 分割线 */}
-        {treeOpen && (
+        {!folder && treeOpen && (
           <div
             role="separator"
             aria-orientation="vertical"
@@ -518,7 +542,7 @@ export function FileBrowser({ roots: rawRoots, visible = true }: { roots: string
         )}
 
         {/* 右：文件树 */}
-        {treeOpen && (
+        {!folder && treeOpen && (
           <div className="flex shrink-0 flex-col" style={{ width: treeWidth }}>
             <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2" style={{ borderColor: 'var(--border)' }}>
               <span className="min-w-0 flex-1 truncate text-xs" style={{ color: 'var(--fg-tertiary)' }}>

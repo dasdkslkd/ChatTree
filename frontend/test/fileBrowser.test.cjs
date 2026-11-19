@@ -11,10 +11,10 @@ const entry = (name, type = 'file', size = 1) => ({ name, type, size });
 function harness(filesApi, extraImports = {}) {
   const slots = [], pending = [], timers = new Map(), listeners = new Set();
   const created = [], revoked = [];
-  const objectUrls = {
-    createObjectURL(blob) { const url = `blob:preview-${created.length}`; created.push({ blob, url }); return url; },
-    revokeObjectURL(url) { revoked.push(url); },
-  };
+  class ObjectUrls extends URL {
+    static createObjectURL(blob) { const url = `blob:preview-${created.length}`; created.push({ blob, url }); return url; }
+    static revokeObjectURL(url) { revoked.push(url); }
+  }
   let cursor = 0, timerId = 0;
   const hooks = {
     ...React,
@@ -65,7 +65,7 @@ function harness(filesApi, extraImports = {}) {
       module, module.exports, document,
       (callback) => { timers.set(++timerId, callback); return timerId; },
       (id) => timers.delete(id),
-      objectUrls,
+      ObjectUrls,
       extraImports.ResizeObserver,
     );
     return module.exports;
@@ -180,6 +180,25 @@ test('切换标签保留文件实例，只刷新可见文件，关闭标签移�
   find(render(), (el) => el.props['aria-label'] === '关闭 first.txt').props.onClick({ stopPropagation() {} });
   assert.equal(viewer(render(), '/repo/first.txt'), null);
   assert.equal(viewer(render(), '/repo/second.pdf').props.visible, true);
+  h.dispose();
+});
+
+test('对话链接与文件树共用标签，目录可浏览，网页不当文件读取', async () => {
+  const h = harness({ list: async () => ({ entries: [entry('notes.txt')] }) });
+  const props = { roots: ['/project'], visible: true };
+  const render = () => h.render(h.FileBrowser, props);
+  const open = (type, path) => { props.request = { type, path }; render(); return render(); };
+  open('dir', '/project/docs'); await settled();
+  const directory = find(render(), el => el.props.node?.path === '/project/docs');
+  directory.props.onSelect(directory.props.node.children[0]);
+  assert.ok(find(render(), el => el.type === h.FileViewer && el.props.path === '/project/docs/notes.txt' && el.props.visible));
+  const uri = 'https://example.com/guide';
+  const web = open('web', uri);
+  assert.ok(find(web, el => el.type === 'iframe' && el.props.src === uri));
+  assert.equal(find(web, el => el.type === h.FileViewer && el.props.path === uri), null);
+  const file = open('file', '/project/docs/notes.txt');
+  find(file, el => el.props['aria-label'] === '关闭 notes.txt').props.onClick({ stopPropagation() {} });
+  assert.equal(find(render(), el => el.type === h.FileViewer && el.props.path === '/project/docs/notes.txt'), null);
   h.dispose();
 });
 

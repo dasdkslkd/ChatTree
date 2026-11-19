@@ -4,7 +4,7 @@ import { toast } from '@/utils/toast';
 import { getApiErrorMessage } from '../../api/errors';
 import { filesApi } from '../../api/files';
 import { useConversationStore } from '../../store/conversationStore';
-import { ABSOLUTE_FILE_PATH, FILE_LINK_PREFIX } from '../../utils/fileLinkDetection';
+import { FILE_LINK_PREFIX, resolveFileLink } from '../../utils/fileLinkDetection';
 
 /* eslint-disable react-refresh/only-export-components */
 
@@ -16,10 +16,7 @@ export function FilePathLink({ path, children, ...rest }: {
     event.preventDefault();
     const workspace = useConversationStore.getState().currentConversation?.workspace;
     const root = workspace?.cwd || workspace?.workspace_roots?.[0];
-    const absolute = !root || ABSOLUTE_FILE_PATH.test(path) || path.startsWith('//')
-      ? path
-      : `${root.replace(/[\\/]+$/, '')}/${path}`;
-    filesApi.open(absolute).catch((error) => {
+    filesApi.open(resolveFileLink(path, root)).catch((error) => {
       toast.error(getApiErrorMessage(error, '打开文件失败'));
     });
   };

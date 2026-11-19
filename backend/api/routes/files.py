@@ -108,6 +108,15 @@ def _resolve_project_path(raw: str, config_manager) -> Path:
     return path
 
 
+@router.get("/files/info")
+def file_info(path: str = Query(...), config_manager=Depends(get_config_manager)) -> dict:
+    """为侧栏导航解析规范路径，目录和文件沿用相同的工作区边界。"""
+    target = _resolve_project_path(path, config_manager)
+    if not target.exists():
+        raise ApiError(404, "file_not_found", "文件或目录不存在", False, {"path": str(target)})
+    return {"path": target.as_posix(), "type": "dir" if target.is_dir() else "file"}
+
+
 @router.get("/files/list")
 async def list_directory(
     path: str = Query(...),

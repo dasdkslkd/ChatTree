@@ -135,6 +135,7 @@ import {
 import { ChatInput } from '../components/ChatInput';
 import { TranscriptList, type TranscriptListHandle, type TranscriptScrollAnchor } from '../components/transcript/TranscriptList';
 import TreeView from './TreeView';
+import { ConversationLinks, type SidebarTarget } from '../components/ConversationLinks';
 import { ConversationFileBrowser } from '../components/FileBrowser';
 import { ReviewPanel } from '../components/ReviewPanel';
 import {
@@ -220,6 +221,7 @@ type QueuedMessage = {
 export default function ChatPage() {
   const [isPageVisible, setIsPageVisible] = useState(() => !document.hidden);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [previewRequest, setPreviewRequest] = useState<(SidebarTarget & { conversationId: string }) | null>(null);
   const [outlineCollapsed, setOutlineCollapsed] = useState(false);
   const [rightPanelView, setRightPanelView] = useState<'outline' | 'side' | 'sidebar' | 'tasks' | 'files' | 'review' | 'terminal'>('outline');
   const [selectedSideRunId, setSelectedSideRunId] = useState<string | null>(null);
@@ -3072,7 +3074,11 @@ export default function ChatPage() {
   };
 
   return (
-    <div
+    <ConversationLinks onPreview={(target, conversationId) => {
+      setPreviewRequest({ ...target, conversationId });
+      setRightPanelView('files');
+      setOutlineCollapsed(false);
+    }}
       className={cn('flex h-full', resizingSidebar && 'is-sidebar-resizing')}
       style={{ background: 'var(--bg-surface)' }}
     >
@@ -3800,7 +3806,7 @@ export default function ChatPage() {
             className="flex min-h-0 flex-1 flex-col"
             style={{ display: outlineCollapsed || rightPanelView !== 'files' ? 'none' : undefined }}
           >
-            <ConversationFileBrowser conversationId={currentConversation?.id} conversations={conversations} roots={fileBrowserRoots}
+            <ConversationFileBrowser request={previewRequest} conversationId={currentConversation?.id} conversations={conversations} roots={fileBrowserRoots}
               visible={activePage === 'chat' && chatViewMode === 'chat' && !outlineCollapsed && rightPanelView === 'files'} />
           </div>
         </aside>
@@ -3913,6 +3919,6 @@ export default function ChatPage() {
           </div>
         </DialogContent>
       </Dialog>
-    </div>
+    </ConversationLinks>
   );
 }

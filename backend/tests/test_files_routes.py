@@ -166,6 +166,20 @@ def test_read_file_content_within_workspace(tmp_path):
     assert body["content"] == "print('hi')"
 
 
+def test_link_target_resolves_workspace_files_and_directories(tmp_path):
+    root = tmp_path / "project"
+    folder = root / "附件"
+    folder.mkdir(parents=True)
+    file = folder / "说明 1.md"
+    file.write_text("内容", encoding="utf-8")
+    client = _project_client([str(root)])
+    for path, kind in ((folder, "dir"), (file, "file")):
+        response = client.get("/api/v1/files/info", params={"path": str(folder / ".." / "附件" / path.relative_to(folder))})
+        assert response.json() == {"path": path.as_posix(), "type": kind}
+    assert client.get("/api/v1/files/info", params={"path": str(root / "missing")}).status_code == 404
+    assert client.get("/api/v1/files/info", params={"path": str(tmp_path)}).status_code == 403
+
+
 def test_read_binary_file_flags_binary(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()

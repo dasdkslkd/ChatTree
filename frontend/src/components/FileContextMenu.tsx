@@ -76,7 +76,7 @@ export function FileContextMenu({ x, y, items, onClose }: FileContextMenuProps) 
               onClose();
               item.onSelect();
             }}
-            className="relative flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 enabled:hover:bg-accent"
+            className="relative flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none disabled:cursor-not-allowed disabled:opacity-50 enabled:hover:bg-accent"
             style={{
               color: item.destructive ? 'var(--accent-red)' : 'var(--fg-85)',
               borderTop: item.separatorBefore ? `1px solid var(--border)` : undefined,

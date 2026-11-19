@@ -30,6 +30,8 @@ export interface WorkspaceDiffResponse {
 }
 
 export const filesApi = {
+  info: async (path: string): Promise<{ path: string; type: FileEntry['type'] }> =>
+    (await apiClient.get('/files/info', { params: { path } })).data,
   preview: async (path: string, etag?: string, signal?: AbortSignal): Promise<{ blob: Blob | null; etag?: string }> => {
     const response = await apiClient.get<ArrayBuffer>('/files/preview', {
       params: { path }, signal, responseType: 'arraybuffer',
