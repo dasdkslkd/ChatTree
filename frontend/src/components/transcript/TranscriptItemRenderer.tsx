@@ -109,6 +109,7 @@ export const TranscriptItemRenderer = memo(
   }: TranscriptItemRendererProps) {
   switch (item.type) {
     case 'user_message':
+    case 'sidebar_notification':
       return (
         <UserMessageItem
           item={item}

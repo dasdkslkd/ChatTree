@@ -4,6 +4,7 @@ export function getItemText(item: TranscriptItem, fallback = ''): string {
   const candidates = (() => {
     switch (item.type) {
       case 'user_message':
+      case 'sidebar_notification':
       case 'assistant_answer':
       case 'task_notification':
       case 'compact':

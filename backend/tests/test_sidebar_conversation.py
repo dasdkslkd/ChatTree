@@ -138,7 +138,7 @@ def test_sidebar_reads_structured_live_history_and_delivers_tool_context(http_v3
     assert "test_sidebar_query" not in json.dumps(main_records, ensure_ascii=False)
     transcript = runtime.client.get(f"/api/v1/conversations/{parent['id']}/transcript", params={"node_id": main["target_node_id"]}).json()
     assert not any(item["type"] == "user_message" and "只核对原始记录" in item["content"] for item in transcript["items"])
-    assert "侧边对话转达" in json.dumps(transcript, ensure_ascii=False)
+    assert [item["content"] for item in transcript["items"] if item["type"] == "sidebar_notification"] == ["只核对原始记录，先不要修改。"]
     assert any(item["type"] == "assistant_answer" and "已按新的方向" in item["content"] for item in transcript["items"])
     if during_tool and focus_main:
         included = json.loads(asyncio.run(tool.execute(includeOutputs=True, _runtime_context=runtime_context)))
@@ -247,7 +247,7 @@ def test_main_starts_reply_when_previous_turn_cannot_receive(http_v3_runtime, mo
     assert messages[1]["content"]["inline"] == "收到，先核对记录。"
     transcript = runtime.client.get(f"/api/v1/conversations/{parent['id']}/transcript").json()
     assert transcript["node_id"] == reply["target_node_id"]
-    assert "侧边对话转达" in json.dumps(transcript["items"], ensure_ascii=False)
+    assert [item["content"] for item in transcript["items"] if item["type"] == "sidebar_notification"] == [message]
     assert runtime.mock_state.errors == 0
 
 

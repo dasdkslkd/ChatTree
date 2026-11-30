@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils';
 import MarkdownContent from '../../MarkdownContent';
 import { conversationApi } from '../../../api/conversation';
 import type {
+  SidebarNotificationItem,
   TranscriptCopyHandler,
   UserMessageItem as UserMessageTranscriptItem,
   TranscriptUserMessageActionHandler,
@@ -24,7 +25,7 @@ export function UserMessageItem({
   onEdit,
   onDelete,
 }: {
-  item: UserMessageTranscriptItem;
+  item: UserMessageTranscriptItem | SidebarNotificationItem;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   onCopy?: TranscriptCopyHandler;
@@ -37,11 +38,17 @@ export function UserMessageItem({
   const textRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
 
+  const userMessage = item.type === 'user_message' ? item : null;
+  const status = userMessage?.input_status;
+  const label = item.type === 'sidebar_notification' ? '侧边对话通知'
+    : status === 'accepted' ? '引导已接收，等待应用'
+    : status === 'applied' ? '已应用引导'
+    : status === 'unapplied' ? '引导未应用，任务已结束' : null;
   const text = getItemText(item);
-  const importFiles = (item.import_files ?? []).filter(file => Boolean(file.filename));
+  const importFiles = (userMessage?.import_files ?? []).filter(file => Boolean(file.filename));
   const imageRefs = useMemo(
-    () => (item.image_refs ?? []).filter((file) => Boolean(file.filename)),
-    [item.image_refs],
+    () => (userMessage?.image_refs ?? []).filter((file) => Boolean(file.filename)),
+    [userMessage?.image_refs],
   );
   const hasAttachments = importFiles.length > 0 || imageRefs.length > 0;
 
@@ -83,21 +90,22 @@ export function UserMessageItem({
   };
 
   const handleEdit = async () => {
-    await onEdit?.(item, text);
+    if (userMessage) await onEdit?.(userMessage, text);
   };
 
   const handleDelete = async () => {
-    await onDelete?.(item);
+    if (userMessage) await onDelete?.(userMessage);
   };
 
-  const hasActions = Boolean(onCopy || onEdit || onDelete);
+  const editable = userMessage && !status;
+  const hasActions = Boolean(onCopy || (editable && (onEdit || onDelete)));
 
   return (
     <div className="w-full flex flex-col group items-end" role="listitem">
       <div className="flex flex-col max-w-full min-w-0 items-end">
-        {item.input_status && (
+        {label && (
           <span className="mb-1 text-xs" style={{ color: 'var(--fg-tertiary)' }}>
-            {item.input_status === 'accepted' ? '引导已接收，等待应用' : item.input_status === 'applied' ? '已应用引导' : '引导未应用，任务已结束'}
+            {label}
           </span>
         )}
         {hasAttachments && (
@@ -176,7 +184,7 @@ export function UserMessageItem({
                 </Button>
               </TextTooltip>
             )}
-            {onEdit && !item.input_status && (
+            {onEdit && editable && (
               <TextTooltip content="编辑">
                 <Button
                   variant="ghost"
@@ -189,7 +197,7 @@ export function UserMessageItem({
                 </Button>
               </TextTooltip>
             )}
-            {onDelete && !item.input_status && (
+            {onDelete && editable && (
               <TextTooltip content="删除">
                 <Button
                   variant="ghost"

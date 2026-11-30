@@ -132,6 +132,9 @@ class ReadMainConversationTool(BaseTool):
                     items.append({"type": "userMessage", "id": item["message_id"], "content": [{
                         "type": "text", "text": text[:2000], "truncated": len(text) > 2000,
                     }]})
+                elif item["type"] == "sidebar_notification":
+                    items.append({"type": "agentMessage", "id": f"content:{item['message_id']}",
+                                  "text": "**侧边对话转达**\n\n" + item["content"], "phase": "commentary"})
                 elif item["type"] == "assistant_answer":
                     items.append({"type": "agentMessage", "id": item["message_id"], "text": item["content"], "phase": "final"})
                 elif item["type"] == "assistant_process":

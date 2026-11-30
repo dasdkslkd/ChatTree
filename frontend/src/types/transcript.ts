@@ -2,6 +2,7 @@ import type { AttachmentReference, GenerationRate, UsageInfo } from './message';
 
 export type TranscriptItemType =
   | 'user_message'
+  | 'sidebar_notification'
   | 'assistant_process'
   | 'assistant_answer'
   | 'plan_question'
@@ -32,6 +33,13 @@ export interface UserMessageItem extends TranscriptItemBase {
   tool_permission_mode?: 'auto_approve' | 'modify_only' | 'ask_always' | 'plan' | null;
   task_context_mode?: 'attached' | 'detached' | null;
   created_at: number;
+}
+
+export interface SidebarNotificationItem extends TranscriptItemBase {
+  type: 'sidebar_notification';
+  node_id: string;
+  message_id: string;
+  content: string;
 }
 
 export type AssistantProcessBlock =
@@ -165,6 +173,7 @@ export interface PruneSummaryItem extends TranscriptItemBase {
 
 export type TranscriptItem =
   | UserMessageItem
+  | SidebarNotificationItem
   | AssistantProcessItem
   | AssistantAnswerItem
   | PlanQuestionItem

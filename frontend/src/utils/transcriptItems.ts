@@ -85,6 +85,7 @@ export type TranscriptPatchResult =
 
 const TRANSCRIPT_ITEM_TYPES = new Set([
   'user_message',
+  'sidebar_notification',
   'assistant_process',
   'assistant_answer',
   'plan_question',

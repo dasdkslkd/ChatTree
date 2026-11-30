@@ -56,6 +56,8 @@ class ItemHistory:
                 if kind in {"user_message", "assistant_answer"}:
                     entries.append({"kind": "user" if kind == "user_message" else "answer",
                                     "text": item["content"], "mutable": item.get("status") == "streaming"})
+                elif kind == "sidebar_notification":
+                    entries.append({"kind": "note", "text": "**侧边对话转达**\n\n" + item["content"], "mutable": False})
                 elif kind == "assistant_process":
                     for block in item["blocks"]:
                         if block["type"] == "content":

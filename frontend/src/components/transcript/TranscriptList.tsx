@@ -138,8 +138,8 @@ function groupTranscriptItems(
   const itemRunId = (item: TranscriptItem) => item.type === 'task_notification'
     ? item.delivery_run_id : 'run_id' in item ? item.run_id : null;
   for (const item of items) {
-    // 压缩与运行中引导属于原节点内的过程，不结束当前分组。
-    if ((item.type === 'compact' || (item.type === 'user_message' && item.input_status))
+    // 压缩、引导和侧边通知都属于原节点，不打断已有过程分组。
+    if ((item.type === 'compact' || item.type === 'sidebar_notification' || (item.type === 'user_message' && item.input_status))
       && pending.length > 0 && item.node_id === pending[0].node_id) {
       pending.push(item);
       continue;

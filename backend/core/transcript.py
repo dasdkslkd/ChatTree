@@ -22,7 +22,6 @@ PLAN_APPROVAL_TOOLS = {"exit_plan_mode"}
 PROCESS_MESSAGE_BLOCKS = {
     "assistant_process_reasoning": "reasoning",
     "assistant_round": "content",
-    "delegation": "content",
 }
 
 
@@ -707,6 +706,8 @@ class TranscriptAssembler:
                     key = ((float("inf"), float("inf"), float(message["created_at"]), 0)
                            if live_message else self._message_sort_key(message, run_time_by_id))
                     timeline.append((key, "user_message", message))
+            if message.get("subtype") == "delegation":
+                timeline.append((self._message_sort_key(message, run_time_by_id), "sidebar_notification", message))
             if has_steering and self._is_visible_assistant_answer(message) and not live_message:
                 timeline.append((self._message_sort_key(message, run_time_by_id), "assistant_answer", message))
             if message.get("subtype") == "compact_summary":
@@ -719,7 +720,7 @@ class TranscriptAssembler:
                     self._compact_item(conversation_id, node, boundary, message),
                 ))
             if (
-                message.get("role") in {"assistant", "tool"}
+                message.get("role") == "assistant"
                 and str(message.get("subtype") or "") in PROCESS_MESSAGE_BLOCKS
                 and str(message.get("content") or "").strip()
             ):
@@ -768,6 +769,12 @@ class TranscriptAssembler:
                 if raw_status not in {"running", "stopping", "finalizing"} and item.get("input_status") == "accepted":
                     item["input_status"] = "unapplied"
                 items.append(item)
+            elif kind == "sidebar_notification":
+                append_process_item()
+                items.append({
+                    "type": kind, "id": f"message:{payload['id']}", "message_id": payload["id"],
+                    "conversation_id": conversation_id, "node_id": node_id, "content": payload["content"],
+                })
             elif kind == "assistant_answer":
                 append_process_item()
                 items.append(self._assistant_answer_item(conversation_id, payload, run_by_id))
@@ -777,7 +784,7 @@ class TranscriptAssembler:
                 append_process_block({
                     "type": block_type,
                     "id": f"{block_type}:{payload['id']}",
-                    "content": ("**侧边对话转达**\n\n" if payload.get("subtype") == "delegation" else "") + (payload.get("content") or ""),
+                    "content": payload.get("content") or "",
                     "streaming": False,
                 }, str(metadata.get("run_id") or "") or None)
             elif kind == "stream_block":
