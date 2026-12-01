@@ -149,6 +149,28 @@ def format_restored_file_context(restored_files: List[Dict[str, Any]]) -> str:
     return "\n".join(parts).strip()
 
 
+def dialogue_history(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """从已应用压缩边界的记录中选出每次用户输入及其最终答复，不带执行状态。"""
+    retained = []
+    seen_assistant = set()
+    for message in reversed(messages):
+        role = message["role"]
+        if role == "user":
+            if message["audience"] in {"both", "model"}:
+                seen_assistant.discard(message["run_id"])
+                retained.append(message)
+        elif role == "assistant":
+            run_id = message["run_id"]
+            if (run_id not in seen_assistant and message["audience"] == "both"
+                    and not message.get("interrupted") and not message.get("tool_calls")
+                    and message["content"].strip()):
+                retained.append({"role": role, "id": message["id"], "content": message["content"], "audience": "both"})
+            seen_assistant.add(run_id)
+        elif message.get("subtype") == "sidebar_context":
+            retained.append(message)
+    return retained[::-1]
+
+
 def get_auto_compact_threshold(context_window: int, max_output_tokens: Optional[int] = None) -> int:
     _ = max_output_tokens
     return max(floor(int(context_window or 0) * AUTO_COMPACT_RATIO), 0)

@@ -111,6 +111,7 @@ class Config:
             data['model_transport'] = normalize_model_transport(data['model_transport'])
             data['model_retries'] = ModelRetryConfig.model_validate(data.get('model_retries', {})).model_dump()
             experimental = data.setdefault('experimental', {})
+            experimental.setdefault('dialogue_history_only', False)
             experimental['supervision'] = {key: experimental.get('supervision', {}).get(key, default)
                                          for key, default in DEFAULT_SUPERVISION_CONFIG.items()}
             normalized_projects = normalize_projects_config(data.get('projects'))
@@ -139,7 +140,7 @@ class Config:
             'default_thinking_enabled': None,
             'context_window': None,
             'subagent': {'provider_id': None, 'model_id': None, 'compact_threshold': None},
-            'experimental': {'supervision': dict(DEFAULT_SUPERVISION_CONFIG)},
+            'experimental': {'supervision': dict(DEFAULT_SUPERVISION_CONFIG), 'dialogue_history_only': False},
             'model_transport': dict(DEFAULT_MODEL_TRANSPORT),
             'model_retries': ModelRetryConfig().model_dump(),
             'dev_environment': {},

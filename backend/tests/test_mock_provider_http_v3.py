@@ -2779,6 +2779,47 @@ def test_http_prune_summary_stop_cancels_provider_and_discards_summary(http_v3_r
     assert any(item.get("content") == "保留原始分支" for item in restored)
 
 
+def test_dialogue_history_switch_changes_next_request_without_losing_tool_records(http_v3_runtime, monkeypatch):
+    from mock_provider.scripts import Content, Finish, Reasoning, SCENARIOS, ToolCall, VerifyToolResult
+
+    runtime = http_v3_runtime
+    url = "/api/v1/config"
+    runtime.app.state.config_manager.save()
+    assert runtime.client.get(url).json()["experimental"]["dialogue_history_only"] is False
+    assert runtime.client.put(url, json={
+        "context_window": 200_000, "experimental": {"dialogue_history_only": True},
+    }).status_code == 200
+    assert Config(runtime.app.state.config_manager.config_path).data["experimental"]["dialogue_history_only"]
+    (runtime.home / "evidence.txt").write_text("仅在工具结果中的证据", encoding="utf-8")
+    scenario = "test_dialogue_history"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [Content("现在开始检查"), ToolCall("read", '{"path":"evidence.txt"}'), Finish("tool_calls")],
+        1: [VerifyToolResult("仅在工具结果中的证据"), Reasoning("不应跨轮的推理"),
+            Content("选择第 2 个方案。"), Finish(prompt_tokens=179_999, completion_tokens=1)],
+    })
+    conversation = _create_conversation(runtime)
+    first = _start_run(runtime, conversation, scenario, "inspect")
+    finished = _wait_finished(runtime, first["run_id"])
+    assert finished["status"] == "completed", finished.get("error")
+    parent = first["target_node_id"]
+    second = _start_run(runtime, conversation, "echo:执行刚才的方案", "apply", parent_node_id=parent)
+    assert _wait_finished(runtime, second["run_id"])["status"] == "completed"
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert len(requests) == 3  # 上轮报告的用量达到阈值，但没有为已舍去的工具历史生成摘要。
+    messages = requests[-1]["messages"]
+    assert any(m["role"] == "user" and scenario in m["content"] for m in messages)
+    assert [m["content"] for m in messages if m["role"] == "assistant"] == ["选择第 2 个方案。"]
+    assert not any(m["role"] == "tool" or m.get("tool_calls") or m.get("reasoning_content") for m in messages)
+
+    assert runtime.client.put(url, json={"experimental": {"dialogue_history_only": False},
+                                         "context_window": None}).status_code == 200
+    third = _start_run(runtime, conversation, "echo:换条思路", "sibling", parent_node_id=parent)
+    assert _wait_finished(runtime, third["run_id"])["status"] == "completed"
+    messages = runtime.mock_state.snapshot()["requests"][-1]["messages"]
+    assert any(m["role"] == "tool" and "仅在工具结果中的证据" in m["content"] for m in messages)
+    assert "执行刚才的方案" not in str(messages)
+
+
 @pytest.mark.parametrize("focus_new_node", [False, True])
 def test_http_auto_compact_uses_reported_usage_and_reparents_reserved_node(http_v3_runtime, focus_new_node):
     runtime = http_v3_runtime

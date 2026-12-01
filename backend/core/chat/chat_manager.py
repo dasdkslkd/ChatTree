@@ -32,6 +32,7 @@ from .compact import (
     COMPACT_MAX_OUTPUT_TOKENS,
     COMPACT_SUMMARY_MAX_TOKENS,
     POST_COMPACT_MAX_CHARS_PER_FILE,
+    dialogue_history,
     extract_mentioned_import_filenames,
     format_restored_file_context,
     get_auto_compact_threshold,
@@ -699,12 +700,15 @@ class ChatManager:
         task_turn_context: Optional[TaskTurnContext] = None,
         model_route: Optional[ModelRoute] = None,
         plan_session: Optional[PlanSession] = None,
+        dialogue_only: bool = False,
     ) -> List[Message]:
         if task_turn_context is None:
             task_turn_context = self._start_task_turn_context(conversation)
         base_messages = self._prepare_messages_for_api_with_conversation(
             conversation,
             model_route=model_route,
+            dialogue_only=dialogue_only,
+            active_turn_id=conversation.current_node_id,
         )
         custom_prompt, custom_mode = selected_system_prompt(conversation)
         is_sidebar = bool(conversation.metadata.get("sidebar_parent_id"))
@@ -753,10 +757,13 @@ class ChatManager:
         eff_thinking: Optional[bool],
         run_id: Optional[str],
         node_id: str,
+        dialogue_only: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         base_messages = self._prepare_messages_for_api_with_conversation(
             conversation,
             model_route=model_route,
+            dialogue_only=dialogue_only,
+            active_turn_id=node_id if node_id in self._active_controllers else None,
         )
         custom_prompt, custom_mode = selected_system_prompt(conversation)
         messages = [
@@ -1012,8 +1019,10 @@ class ChatManager:
                 meta = {}
             context_window = self._effective_context_window(meta.get("context_length"))
 
-        # 固定双代理会话始终保持线性；自动压缩使用下方模型轮内的原位压缩。
-        if not preview.metadata.get("supervised") and not append_to_existing_node and slash_result.kind != SlashDispatchKind.SIDE_QUESTION:
+        # 精简历史改变了输入大小，按组装后的实际请求判断；监督会话同样使用轮内原位压缩。
+        dialogue_only = cfg.data.get("experimental", {}).get("dialogue_history_only", False)
+        if (not dialogue_only and not preview.metadata.get("supervised")
+                and not append_to_existing_node and slash_result.kind != SlashDispatchKind.SIDE_QUESTION):
             with profiler.span(
                 "chat.auto_compact_check",
                 conversation_id=conversation_id,
@@ -1072,6 +1081,7 @@ class ChatManager:
             "meta": meta,
             "eff_effort": eff_effort,
             "eff_thinking": eff_thinking,
+            "dialogue_only": dialogue_only,
         }, None
 
     @staticmethod
@@ -1304,6 +1314,7 @@ class ChatManager:
         meta = preload["meta"]
         eff_effort = preload["eff_effort"]
         eff_thinking = preload["eff_thinking"]
+        dialogue_only = preload["dialogue_only"]
 
         if slash_result.kind == SlashDispatchKind.SIDE_QUESTION:
             async for chunk in self._send_side_question_stream(
@@ -1316,6 +1327,7 @@ class ChatManager:
                 eff_thinking=eff_thinking,
                 run_id=run_id,
                 node_id=requested_parent_node_id,
+                dialogue_only=dialogue_only,
             ):
                 yield chunk
             return
@@ -1416,6 +1428,7 @@ class ChatManager:
                 task_turn_context=task_turn_context,
                 model_route=model_route,
                 plan_session=current_plan,
+                dialogue_only=dialogue_only,
             )
         self._insert_context_before_history(messages, refer_context_messages)
 
@@ -1509,7 +1522,7 @@ class ChatManager:
                             if message["id"] == last_usage["message_id"]
                         )
                         context_estimate += self._rough_token_count_for_messages([last_output])
-            elif append_to_existing_node:
+            elif append_to_existing_node and not dialogue_only:
                 context_usage = (new_node.get("usage") or {}).get("active_context_usage")
             tool_refs = ToolRefRegistry({
                 call["tool_call_id"]: call["ref"]
@@ -1657,10 +1670,10 @@ class ChatManager:
                         if context_estimate is None
                         else usage_total(context_usage) + max(live_context_input_tokens - context_estimate, 0)
                     )
-                fresh_supervised_turn = not model_round_index and not append_to_existing_node and preview.metadata.get("supervised")
+                fresh_turn = not model_round_index and not append_to_existing_node and (dialogue_only or preview.metadata.get("supervised"))
                 current_inputs = []
-                if fresh_supervised_turn:
-                    if not images_replaced:
+                if fresh_turn:
+                    if not dialogue_only and not images_replaced:
                         live_context_input_tokens = max(live_context_input_tokens, self._current_context_tokens(prompt_conversation))
                     prior_messages = _canonical_messages_by_node(self.chat_repository, conversation_id, [current_node_id]).get(current_node_id, [])
                     if prior_messages:
@@ -1668,29 +1681,31 @@ class ChatManager:
                         current_inputs = [message for message in messages if (message.get("metadata") or {}).get("input_source") == "user_input"]
                         last_pre_compact_message_id = prior_messages[-1]["id"]
                 # 每次普通模型请求前都检查，包括首次发送和失败后的恢复。
-                auto_result = await self._auto_compact_if_needed(
-                    conversation_id,
-                    parent_node_id=new_node["id"],
-                    target_model=target_model,
-                    target_provider=target_provider,
-                    context_window=self._effective_context_window(meta.get("context_length")),
-                    created_by_run_id=run_id,
-                    context_tokens=live_context_input_tokens,
-                    stream_controller=controller,
-                    context_messages=[message for message in messages if message not in current_inputs] if fresh_supervised_turn else messages,
-                    tools=tools,
-                    last_pre_compact_message_id=last_pre_compact_message_id,
-                )
-                if auto_result["was_compacted"]:
-                    compact_result = auto_result["result"]
-                    messages = compact_result["messages"]
-                    messages.extend(current_inputs)
-                    usage_info = add_usage(usage_info, {"total_tokens": compact_result["tokens_used"]})
-                    tokens_used = usage_total(usage_info)
-                    context_usage = None
-                    context_estimate = 0
-                    input_breakdown = self._input_token_breakdown(messages, tools)
-                    live_context_input_tokens = sum(input_breakdown.values())
+                if not loop_finished or not dialogue_only:
+                    auto_result = await self._auto_compact_if_needed(
+                        conversation_id,
+                        parent_node_id=new_node["id"],
+                        target_model=target_model,
+                        target_provider=target_provider,
+                        context_window=self._effective_context_window(meta.get("context_length")),
+                        created_by_run_id=run_id,
+                        context_tokens=live_context_input_tokens,
+                        stream_controller=controller,
+                        context_messages=[message for message in messages if message not in current_inputs] if fresh_turn else messages,
+                        tools=tools,
+                        last_pre_compact_message_id=last_pre_compact_message_id,
+                        dialogue_only=dialogue_only,
+                    )
+                    if auto_result["was_compacted"]:
+                        compact_result = auto_result["result"]
+                        messages = compact_result["messages"]
+                        messages.extend(current_inputs)
+                        usage_info = add_usage(usage_info, {"total_tokens": compact_result["tokens_used"]})
+                        tokens_used = usage_total(usage_info)
+                        context_usage = None
+                        context_estimate = 0
+                        input_breakdown = self._input_token_breakdown(messages, tools)
+                        live_context_input_tokens = sum(input_breakdown.values())
                 has_run_input, _ = await self._consume_run_inputs(
                     conversation_id, new_node["id"], run_id, messages, seen_run_inputs,
                     finish=loop_finished,
@@ -3225,6 +3240,7 @@ class ChatManager:
         context_messages: Optional[List[Message]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         last_pre_compact_message_id: Optional[str] = None,
+        dialogue_only: bool = False,
     ) -> Dict[str, Any]:
         if not context_window:
             return {"was_compacted": False}
@@ -3253,6 +3269,7 @@ class ChatManager:
                 context_messages=context_messages,
                 tools=tools,
                 last_pre_compact_message_id=last_pre_compact_message_id,
+                dialogue_only=dialogue_only,
             )
         else:
             result = await self.compact_conversation(
@@ -3413,6 +3430,7 @@ class ChatManager:
         context_messages: Optional[List[Message]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         last_pre_compact_message_id: Optional[str] = None,
+        dialogue_only: bool = False,
     ) -> Dict[str, Any]:
         """流式生成对话摘要，完整结束后提交当前分支的压缩边界。"""
         conversation = self.get_conversation(conversation_id)
@@ -3466,10 +3484,16 @@ class ChatManager:
             while insert_at < len(compact_messages) and compact_messages[insert_at].get("role") == "system":
                 insert_at += 1
             compact_messages.insert(insert_at, {"role": "system", "content": memory_section.content})
-        restored_files = self._restore_import_file_context(
-            conversation_id,
-            self._import_reference_scan_messages(conversation, include_messages_to_keep=False),
-        )
+        if dialogue_only:
+            # 只恢复参与本次摘要的当前轮附件；另行保留的新输入会随原消息附送。
+            references = []
+            if any((m.get("metadata") or {}).get("input_source") == "user_input" for m in messages_to_summarize):
+                references = _canonical_messages_by_node(
+                    self.chat_repository, conversation_id, [requested_parent_node_id],
+                ).get(requested_parent_node_id, [])
+        else:
+            references = self._import_reference_scan_messages(conversation, include_messages_to_keep=False)
+        restored_files = self._restore_import_file_context(conversation_id, references)
         controller = stream_controller or StreamController(reserved_node_id, conversation_id, run_id=run_id)
         self._active_controllers[reserved_node_id] = controller
         try:
@@ -3889,6 +3913,8 @@ class ChatManager:
         *,
         include_messages_to_keep: bool = True,
         model_route: Optional[ModelRoute] = None,
+        dialogue_only: bool = False,
+        active_turn_id: Optional[str] = None,
     ) -> List[Message]:
         """准备API调用的消息列表。历史事实只读 canonical SQLite。"""
         msg_dict = []
@@ -3950,15 +3976,16 @@ class ChatManager:
             include_messages_to_keep=include_messages_to_keep,
         )
         node_ids = [str(node.get("id")) for node in node_chain if node.get("id")]
+        execution_node_ids = [n for n in node_ids if not dialogue_only or n == active_turn_id]
         canonical_messages = _canonical_messages_by_node(self.chat_repository,conversation.metadata["id"], node_ids)
         canonical_model_state = model_state_items_by_node(
             self.chat_repository,
             conversation.metadata["id"],
-            node_ids,
+            execution_node_ids,
         )
         canonical_tool_history = tool_history_by_node(self.chat_repository,
             conversation.metadata["id"],
-            node_ids,
+            execution_node_ids,
         )
         compact_metadata = compact_metadata_by_node(self.chat_repository,
             conversation.metadata["id"],
@@ -3966,6 +3993,7 @@ class ChatManager:
         )
         for node in node_chain:
             node_id = str(node.get("id") or "")
+            only_dialogue = dialogue_only and node_id != active_turn_id
             messages_for_node = canonical_messages.get(node_id, [])
             for index in range(len(messages_for_node) - 1, -1, -1):
                 if messages_for_node[index].get("subtype") == "compact_boundary":
@@ -3980,6 +4008,8 @@ class ChatManager:
                     messages_for_node = messages_for_node[index + 1:]
                     messages_for_node[1:1] = pending_messages
                     break
+            if only_dialogue:
+                messages_for_node = dialogue_history(messages_for_node)
             latest_prune_summary = next(
                 (message for message in reversed(messages_for_node) if message.get("subtype") == "prune_summary"),
                 None,
@@ -4010,7 +4040,7 @@ class ChatManager:
                         "subtype": "compact_summary",
                     }))
                     restored_files = compact_meta.get("restored_files") or []
-                    if restored_files:
+                    if restored_files and not only_dialogue:
                         append_message(Message({
                             "id": f"{node_id}:restored_files",
                             "role": Role.SYSTEM,
@@ -4026,6 +4056,15 @@ class ChatManager:
                     continue
                 if role == Role.USER.value:
                     input_source = "user_input" if node_id == conversation.current_node_id else "history"
+                    if only_dialogue:
+                        append_message({**message, "image_refs": []}, "history")
+                        refs = [*message.get("import_files", []), *message.get("image_refs", [])]
+                        if refs:
+                            msg_dict[-1]["content"] += "\n" + "\n".join(
+                                f"附件 {ref['filename']}：可用 read 的 attachment_id {ref['blob']['blob_id']} 读取。"
+                                for ref in refs
+                            )
+                        continue
                     append_message(message, input_source)
                     import_files = message.get("import_files") or []
                     if import_files:

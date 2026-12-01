@@ -360,6 +360,27 @@ def test_compact_restores_structured_import_file_references_after_summary():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_dialogue_history_compacts_retained_questions_and_keeps_attachment_references(tmp_path, monkeypatch):
+    manager = _manager(str(tmp_path))
+    monkeypatch.setitem(cfg.data, "experimental", {"dialogue_history_only": True})
+    monkeypatch.setitem(cfg.data, "context_window", 200_000)
+    conv = manager.create_conversation("长问答")
+    conv.metadata.update(provider_id="fake", model_id="fake-model")
+    cid = conv.metadata["id"]
+    attachment = manager.storage.save_import_file(cid, "notes.txt", b"only-in-attachment")
+    old = _add_turn(manager, conv, "附件有哪些问题？", "长" * 180_000, import_files=[attachment])
+    asyncio.run(_drain(stream_run(manager, cid, "继续检查", model_id="fake-model", parent_node_id=old["id"])))
+    summaries = manager.model_manager.provider.calls
+    assert len(summaries) == 1
+    summary_input = summaries[0]["messages"]
+    assert any(attachment["blob"]["blob_id"] in m["content"] for m in summary_input)
+    assert all("only-in-attachment" not in m["content"] for m in summary_input)
+    request = manager.model_manager.provider.stream_calls[-1]["messages"]
+    assert any("Current task: continue the current task." in m["content"] for m in request)
+    assert [m["content"] for m in request if m.get("metadata", {}).get("input_source") == "user_input"] == ["继续检查"]
+    assert all("only-in-attachment" not in m["content"] for m in request)
+
+
 def test_messages_to_keep_preserves_latest_original_turn_after_summary():
     tmp = tempfile.mkdtemp(prefix="chattree_compact_keep_")
     try:

@@ -285,7 +285,7 @@ export interface ConfigData {
   projects?: Record<string, ProjectCapabilityConfig>;
   memory: MemoryConfig;
   subagent?: SubagentConfig;
-  experimental?: { supervision: SupervisionConfig };
+  experimental?: { supervision: SupervisionConfig; dialogue_history_only: boolean };
 }
 
 // 配置更新请求
@@ -303,7 +303,7 @@ export interface ConfigUpdateRequest {
   projects?: Record<string, ProjectCapabilityConfig>;
   memory?: MemoryConfig;
   subagent?: SubagentConfig;
-  experimental?: { supervision: Partial<SupervisionConfig> };
+  experimental?: { supervision?: Partial<SupervisionConfig>; dialogue_history_only?: boolean };
 }
 
 export interface SupervisionConfig {

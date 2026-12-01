@@ -61,7 +61,8 @@ class SupervisionConfigUpdateRequest(BaseModel):
 class ExperimentalConfigUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    supervision: SupervisionConfigUpdateRequest
+    supervision: SupervisionConfigUpdateRequest = Field(default_factory=SupervisionConfigUpdateRequest)
+    dialogue_history_only: bool = Field(default=False, strict=True)
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -414,10 +415,12 @@ async def update_config(
             config_manager.data['subagent'] = request.subagent.model_dump()
         if request.experimental is not None:
             experimental = config_manager.data.setdefault('experimental', {})
-            experimental['supervision'] = {
-                **experimental.get('supervision', {}),
-                **request.experimental.supervision.model_dump(exclude_unset=True),
-            }
+            if 'dialogue_history_only' in request.experimental.model_fields_set:
+                experimental['dialogue_history_only'] = request.experimental.dialogue_history_only
+            if 'supervision' in request.experimental.model_fields_set:
+                experimental.setdefault('supervision', {}).update(
+                    request.experimental.supervision.model_dump(exclude_unset=True)
+                )
         if request.model_transport is not None:
             config_manager.data['model_transport'] = normalize_model_transport({
                 **config_manager.data['model_transport'],
@@ -443,7 +446,7 @@ async def update_config(
         config_manager.data = config_manager._load_config()
         cfg.data = config_manager.data
 
-        if request.experimental is not None:
+        if request.experimental is not None and 'supervision' in request.experimental.model_fields_set:
             execution = getattr(http_request.app.state, 'conversation_execution', None)
             if execution is not None and execution.supervision is not None:
                 for conversation_id in {run['conversation_id'] for run in execution.run_manager.list_active()} | set(execution.supervision._watches):

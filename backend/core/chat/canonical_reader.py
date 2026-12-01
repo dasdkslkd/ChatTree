@@ -111,6 +111,8 @@ def messages_by_node(
                     if field_name in record:
                         message[field_name] = record[field_name]
                 if role == Role.ASSISTANT:
+                    if record.get("interrupted"):
+                        message["interrupted"] = True
                     # 停止时的最后一段正文仍单独展示；中断标记只阻止把它当作已完成回答续跑。
                     if record.get("interrupted") and record is not stopped_output:
                         message["subtype"] = "assistant_round"
