@@ -21,6 +21,7 @@ export interface Conversation {
   sidebar_parent_id?: string | null;
   supervised?: boolean;
   supervision_locked?: boolean;
+  dialogue_history_only?: boolean;
   workspace?: WorkspaceContext;
   total_tokens: {
     prompt_tokens: number;

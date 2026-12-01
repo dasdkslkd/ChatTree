@@ -446,7 +446,7 @@ export default function ServerSessionApp({
                       fontWeight: 600,
                     }}
                   >
-                    <span>上下文用量</span>
+                    <span>上下文用量{currentConversation?.dialogue_history_only ? '（跨轮只保留问答）' : ''}</span>
                     {!contextLoading && !treeError && (
                       <span
                         style={{

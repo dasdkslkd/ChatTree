@@ -2779,7 +2779,7 @@ def test_http_prune_summary_stop_cancels_provider_and_discards_summary(http_v3_r
     assert any(item.get("content") == "保留原始分支" for item in restored)
 
 
-def test_dialogue_history_switch_changes_next_request_without_losing_tool_records(http_v3_runtime, monkeypatch):
+def test_dialogue_history_is_fixed_for_conversation_and_its_branches(http_v3_runtime, monkeypatch):
     from mock_provider.scripts import Content, Finish, Reasoning, SCENARIOS, ToolCall, VerifyToolResult
 
     runtime = http_v3_runtime
@@ -2798,6 +2798,7 @@ def test_dialogue_history_switch_changes_next_request_without_losing_tool_record
             Content("选择第 2 个方案。"), Finish(prompt_tokens=179_999, completion_tokens=1)],
     })
     conversation = _create_conversation(runtime)
+    assert conversation["dialogue_history_only"] is True
     first = _start_run(runtime, conversation, scenario, "inspect")
     finished = _wait_finished(runtime, first["run_id"])
     assert finished["status"] == "completed", finished.get("error")
@@ -2811,13 +2812,17 @@ def test_dialogue_history_switch_changes_next_request_without_losing_tool_record
     assert [m["content"] for m in messages if m["role"] == "assistant"] == ["选择第 2 个方案。"]
     assert not any(m["role"] == "tool" or m.get("tool_calls") or m.get("reasoning_content") for m in messages)
 
-    assert runtime.client.put(url, json={"experimental": {"dialogue_history_only": False},
-                                         "context_window": None}).status_code == 200
+    assert runtime.client.put(url, json={"experimental": {"dialogue_history_only": False}}).status_code == 200
     third = _start_run(runtime, conversation, "echo:换条思路", "sibling", parent_node_id=parent)
     assert _wait_finished(runtime, third["run_id"])["status"] == "completed"
     messages = runtime.mock_state.snapshot()["requests"][-1]["messages"]
-    assert any(m["role"] == "tool" and "仅在工具结果中的证据" in m["content"] for m in messages)
+    assert [m["content"] for m in messages if m["role"] == "assistant"] == ["选择第 2 个方案。"]
+    assert not any(m["role"] == "tool" or m.get("tool_calls") for m in messages)
     assert "执行刚才的方案" not in str(messages)
+    path = f"/api/v1/conversations/{conversation['id']}"
+    assert runtime.client.get(path).json()["dialogue_history_only"] is True
+    assert runtime.client.post(path + "/sidebar").json()["dialogue_history_only"] is True
+    assert _create_conversation(runtime)["dialogue_history_only"] is False
 
 
 @pytest.mark.parametrize("focus_new_node", [False, True])
@@ -2827,9 +2832,15 @@ def test_http_auto_compact_uses_reported_usage_and_reparents_reserved_node(http_
     conversation = _create_conversation(runtime, "真实上游用量触发压缩")
     first = _start_run(runtime, conversation, "test_auto_compact", "compact-first")
     assert _wait_finished(runtime, first["run_id"])["status"] == "completed"
-    # 首轮后再启用阈值，专门覆盖新消息开始前的压缩与预留节点重挂。
-    response = runtime.client.put("/api/v1/config", json={"context_window": 200_000})
+    # 升级前的记录没有模式标记；启用实验默认值后，仍按普通模式在新消息前压缩、重挂。
+    with runtime.persistence.connect() as conn:
+        conn.execute("UPDATE conversations SET settings_json=json_remove(settings_json, '$.dialogue_history_only') WHERE id=?",
+                     (conversation["id"],))
+    response = runtime.client.put("/api/v1/config", json={
+        "context_window": 200_000, "experimental": {"dialogue_history_only": True},
+    })
     assert response.status_code == 200
+    assert runtime.client.get(f"/api/v1/conversations/{conversation['id']}").json()["dialogue_history_only"] is False
     other = _start_run(runtime, conversation, "echo:无关分支", "compact-other")
     assert _wait_finished(runtime, other["run_id"])["status"] == "completed"
     second = _start_run(runtime, conversation, "test_after_compact", "compact-second",

@@ -283,6 +283,7 @@ class ChatManager:
     def _conversation_from_repository(self, row: Dict[str, Any]) -> Conversation:
         conversation_id = str(row["id"])
         nodes = self.chat_repository.list_nodes(conversation_id) if self.chat_repository is not None else []
+        settings = _tool_result_payload(row.get("settings_json"))
         workspace = row.get("workspace")
         if workspace is None and row.get("workspace_json"):
             workspace = _tool_result_payload(row.get("workspace_json"))
@@ -304,9 +305,10 @@ class ChatManager:
                 ),
                 "multi_agent_mode": row.get("multi_agent_mode") or "explicit_request_only",
                 "workspace": workspace,
-                "sidebar_parent_id": _tool_result_payload(row.get("settings_json")).get("sidebar_parent_id"),
-                "supervised": bool(_tool_result_payload(row.get("settings_json")).get("supervised")),
-                "supervision_locked": bool(_tool_result_payload(row.get("settings_json")).get("supervision_locked")),
+                "sidebar_parent_id": settings.get("sidebar_parent_id"),
+                "supervised": bool(settings.get("supervised")),
+                "supervision_locked": bool(settings.get("supervision_locked")),
+                "dialogue_history_only": bool(settings.get("dialogue_history_only")),
             },
             "nodes": nodes,
             "root_node_id": row.get("root_node_id"),
@@ -397,6 +399,11 @@ class ChatManager:
         conversation.metadata["supervised"] = supervised
         if sidebar_parent_id is not None:
             conversation.metadata["sidebar_parent_id"] = sidebar_parent_id
+            parent = self.chat_repository.get_conversation(sidebar_parent_id)
+            history_settings = _tool_result_payload(parent.get("settings_json"))
+        else:
+            history_settings = cfg.data.get("experimental", {})
+        conversation.metadata["dialogue_history_only"] = bool(history_settings.get("dialogue_history_only"))
         conversation.metadata["multi_agent_mode"] = self._normalize_multi_agent_mode(
             multi_agent_mode or _configured_default_multi_agent_mode()
         )
@@ -700,14 +707,12 @@ class ChatManager:
         task_turn_context: Optional[TaskTurnContext] = None,
         model_route: Optional[ModelRoute] = None,
         plan_session: Optional[PlanSession] = None,
-        dialogue_only: bool = False,
     ) -> List[Message]:
         if task_turn_context is None:
             task_turn_context = self._start_task_turn_context(conversation)
         base_messages = self._prepare_messages_for_api_with_conversation(
             conversation,
             model_route=model_route,
-            dialogue_only=dialogue_only,
             active_turn_id=conversation.current_node_id,
         )
         custom_prompt, custom_mode = selected_system_prompt(conversation)
@@ -757,12 +762,10 @@ class ChatManager:
         eff_thinking: Optional[bool],
         run_id: Optional[str],
         node_id: str,
-        dialogue_only: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         base_messages = self._prepare_messages_for_api_with_conversation(
             conversation,
             model_route=model_route,
-            dialogue_only=dialogue_only,
             active_turn_id=node_id if node_id in self._active_controllers else None,
         )
         custom_prompt, custom_mode = selected_system_prompt(conversation)
@@ -1020,8 +1023,7 @@ class ChatManager:
             context_window = self._effective_context_window(meta.get("context_length"))
 
         # 精简历史改变了输入大小，按组装后的实际请求判断；监督会话同样使用轮内原位压缩。
-        dialogue_only = cfg.data.get("experimental", {}).get("dialogue_history_only", False)
-        if (not dialogue_only and not preview.metadata.get("supervised")
+        if (not preview.metadata.get("dialogue_history_only") and not preview.metadata.get("supervised")
                 and not append_to_existing_node and slash_result.kind != SlashDispatchKind.SIDE_QUESTION):
             with profiler.span(
                 "chat.auto_compact_check",
@@ -1081,7 +1083,6 @@ class ChatManager:
             "meta": meta,
             "eff_effort": eff_effort,
             "eff_thinking": eff_thinking,
-            "dialogue_only": dialogue_only,
         }, None
 
     @staticmethod
@@ -1314,7 +1315,7 @@ class ChatManager:
         meta = preload["meta"]
         eff_effort = preload["eff_effort"]
         eff_thinking = preload["eff_thinking"]
-        dialogue_only = preload["dialogue_only"]
+        dialogue_only = preview.metadata.get("dialogue_history_only", False)
 
         if slash_result.kind == SlashDispatchKind.SIDE_QUESTION:
             async for chunk in self._send_side_question_stream(
@@ -1327,7 +1328,6 @@ class ChatManager:
                 eff_thinking=eff_thinking,
                 run_id=run_id,
                 node_id=requested_parent_node_id,
-                dialogue_only=dialogue_only,
             ):
                 yield chunk
             return
@@ -1428,7 +1428,6 @@ class ChatManager:
                 task_turn_context=task_turn_context,
                 model_route=model_route,
                 plan_session=current_plan,
-                dialogue_only=dialogue_only,
             )
         self._insert_context_before_history(messages, refer_context_messages)
 
@@ -1694,7 +1693,6 @@ class ChatManager:
                         context_messages=[message for message in messages if message not in current_inputs] if fresh_turn else messages,
                         tools=tools,
                         last_pre_compact_message_id=last_pre_compact_message_id,
-                        dialogue_only=dialogue_only,
                     )
                     if auto_result["was_compacted"]:
                         compact_result = auto_result["result"]
@@ -3240,7 +3238,6 @@ class ChatManager:
         context_messages: Optional[List[Message]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         last_pre_compact_message_id: Optional[str] = None,
-        dialogue_only: bool = False,
     ) -> Dict[str, Any]:
         if not context_window:
             return {"was_compacted": False}
@@ -3269,7 +3266,6 @@ class ChatManager:
                 context_messages=context_messages,
                 tools=tools,
                 last_pre_compact_message_id=last_pre_compact_message_id,
-                dialogue_only=dialogue_only,
             )
         else:
             result = await self.compact_conversation(
@@ -3430,7 +3426,6 @@ class ChatManager:
         context_messages: Optional[List[Message]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         last_pre_compact_message_id: Optional[str] = None,
-        dialogue_only: bool = False,
     ) -> Dict[str, Any]:
         """流式生成对话摘要，完整结束后提交当前分支的压缩边界。"""
         conversation = self.get_conversation(conversation_id)
@@ -3484,7 +3479,7 @@ class ChatManager:
             while insert_at < len(compact_messages) and compact_messages[insert_at].get("role") == "system":
                 insert_at += 1
             compact_messages.insert(insert_at, {"role": "system", "content": memory_section.content})
-        if dialogue_only:
+        if conversation.metadata.get("dialogue_history_only"):
             # 只恢复参与本次摘要的当前轮附件；另行保留的新输入会随原消息附送。
             references = []
             if any((m.get("metadata") or {}).get("input_source") == "user_input" for m in messages_to_summarize):
@@ -3913,7 +3908,6 @@ class ChatManager:
         *,
         include_messages_to_keep: bool = True,
         model_route: Optional[ModelRoute] = None,
-        dialogue_only: bool = False,
         active_turn_id: Optional[str] = None,
     ) -> List[Message]:
         """准备API调用的消息列表。历史事实只读 canonical SQLite。"""
@@ -3976,6 +3970,7 @@ class ChatManager:
             include_messages_to_keep=include_messages_to_keep,
         )
         node_ids = [str(node.get("id")) for node in node_chain if node.get("id")]
+        dialogue_only = conversation.metadata.get("dialogue_history_only", False)
         execution_node_ids = [n for n in node_ids if not dialogue_only or n == active_turn_id]
         canonical_messages = _canonical_messages_by_node(self.chat_repository,conversation.metadata["id"], node_ids)
         canonical_model_state = model_state_items_by_node(

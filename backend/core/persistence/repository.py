@@ -74,6 +74,7 @@ class ChatRepository:
         multi_agent_mode: str | None = None,
         sidebar_parent_id: str | None = None,
         supervised: bool = False,
+        dialogue_history_only: bool = False,
     ) -> str:
         with self.persistence.connect() as conn:
             cursor = conn.execute(
@@ -95,7 +96,8 @@ class ChatRepository:
                   thinking_enabled = excluded.thinking_enabled,
                   multi_agent_mode = COALESCE(excluded.multi_agent_mode, conversations.multi_agent_mode),
                   workspace_json = COALESCE(excluded.workspace_json, conversations.workspace_json),
-                  settings_json = json_patch(COALESCE(conversations.settings_json, '{}'), excluded.settings_json),
+                  settings_json = json_patch(COALESCE(conversations.settings_json, '{}'),
+                                             json_remove(excluded.settings_json, '$.dialogue_history_only')),
                   updated_at = strftime('%s', 'now')
                 WHERE conversations.deleted_at IS NULL
                 """,
@@ -108,7 +110,8 @@ class ChatRepository:
                     None if thinking_enabled is None else int(bool(thinking_enabled)),
                     multi_agent_mode,
                     self._json_field(workspace),
-                    self._json_field({"sidebar_parent_id": sidebar_parent_id, "supervised": supervised}),
+                    self._json_field({"sidebar_parent_id": sidebar_parent_id, "supervised": supervised,
+                                      "dialogue_history_only": dialogue_history_only}),
                 ),
             )
         if not cursor.rowcount:
@@ -145,6 +148,7 @@ class ChatRepository:
             settings = self._json_object(item.pop("settings_json", None)) or {}
             item["supervised"] = bool(settings.get("supervised"))
             item["supervision_locked"] = bool(settings.get("supervision_locked"))
+            item["dialogue_history_only"] = bool(settings.get("dialogue_history_only"))
             result.append(item)
         return result
 
@@ -512,6 +516,7 @@ class ChatRepository:
             multi_agent_mode=metadata.get("multi_agent_mode"),
             sidebar_parent_id=metadata.get("sidebar_parent_id"),
             supervised=bool(metadata.get("supervised")),
+            dialogue_history_only=bool(metadata.get("dialogue_history_only")),
             workspace=(
                 metadata.get("workspace")
                 if isinstance(metadata.get("workspace"), dict)
@@ -556,6 +561,7 @@ class ChatRepository:
             multi_agent_mode=metadata.get("multi_agent_mode"),
             sidebar_parent_id=metadata.get("sidebar_parent_id"),
             supervised=bool(metadata.get("supervised")),
+            dialogue_history_only=bool(metadata.get("dialogue_history_only")),
             workspace=(
                 metadata.get("workspace")
                 if isinstance(metadata.get("workspace"), dict)

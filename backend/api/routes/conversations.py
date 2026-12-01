@@ -109,6 +109,7 @@ def _conversation_response(conversation) -> Dict[str, Any]:
         "sidebar_parent_id": conversation.metadata.get("sidebar_parent_id"),
         "supervised": bool(conversation.metadata.get("supervised")),
         "supervision_locked": bool(conversation.metadata.get("supervision_locked")),
+        "dialogue_history_only": bool(conversation.metadata.get("dialogue_history_only")),
         "workspace": conversation.metadata.get("workspace"),
         "total_tokens": conversation.metadata.get("total_tokens", {}),
     }

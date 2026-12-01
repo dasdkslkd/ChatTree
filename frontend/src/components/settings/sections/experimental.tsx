@@ -66,7 +66,7 @@ export function ExperimentalSection() {
             <label className="flex items-center justify-between gap-6">
               <span>
                 <span className="block text-base font-medium" style={{ color: 'var(--fg-85)' }}>跨轮只保留问答</span>
-                <span className="mt-1 block text-sm leading-5" style={{ color: 'var(--fg-secondary)' }}>从下一轮开始，历史只发送用户输入和助手最终回答。本轮工具调用照常，完整记录仍可查看。</span>
+                <span className="mt-1 block text-sm leading-5" style={{ color: 'var(--fg-secondary)' }}>仅影响新建对话。开启后，跨轮只发送用户输入和助手最终回答，本轮工具调用照常。已有对话及其分支始终沿用原模式。</span>
               </span>
               <Switch aria-label="跨轮只保留问答" checked={config.dialogue_history_only} disabled={saving}
                 onCheckedChange={enabled => void save({ dialogue_history_only: enabled })} />
