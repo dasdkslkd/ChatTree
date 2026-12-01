@@ -24,8 +24,9 @@ from ..run_start import (
     run_start_openapi_responses,
     run_start_response,
 )
+from ...core.config.config import cfg
 from ...core.config.types import StreamChunk
-from ...core.model.providers.retry import classify_retry_error
+from ...core.model.providers.retry import RetryBudget, classify_retry_error
 from ...core.perf import get_profiler
 from ...core.runs import (
     ProducerRegistry,
@@ -331,12 +332,12 @@ async def _consume_chat_stream(
     chat_manager: ChatManager,
     run_manager: RunManager,
     stream_kwargs: Dict[str, Any],
-) -> tuple[RunStatus, Optional[str], bool, Optional[str], int]:
+) -> tuple[RunStatus, Optional[str], Optional[str], Optional[str], int]:
     """消费 send_message_stream 并把 chunk 写入 run 事件流。
-    返回 (终态, 错误信息, 是否可恢复网络错误, 已绑定节点, 已重试次数)。"""
+    返回 (终态, 错误信息, 可重试错误类别, 已绑定节点, 已重试次数)。"""
     final_status = RunStatus.COMPLETED
     final_error: str | None = None
-    final_retryable = False
+    retry_category = None
     bound_node_id: str | None = None
     retry_count = int(stream_kwargs.get("initial_retry_count", 0))
     event_batcher = RunEventBatcher(run_manager, run.run_id)
@@ -361,7 +362,8 @@ async def _consume_chat_stream(
                 if chunk_status == "error":
                     final_status = RunStatus.FAILED
                     final_error = chunk.get("error") or "unknown error"
-                    final_retryable = bool((chunk.get("metadata") or {}).get("retryable"))
+                    metadata = chunk.get("metadata") or {}
+                    retry_category = metadata.get("error_category", "unknown") if metadata.get("retryable") else None
                 elif chunk_status == "stopped":
                     final_status = RunStatus.CANCELLED
     except asyncio.CancelledError:
@@ -374,11 +376,12 @@ async def _consume_chat_stream(
         )
         final_status = RunStatus.FAILED
         final_error = str(exc) or exc.__class__.__name__
-        final_retryable = classify_retry_error(exc).retryable
+        decision = classify_retry_error(exc)
+        retry_category = decision.category if decision.retryable else None
         await event_batcher.flush()
     finally:
         await event_batcher.flush()
-    return final_status, final_error, final_retryable, bound_node_id, retry_count
+    return final_status, final_error, retry_category, bound_node_id, retry_count
 
 
 async def _produce_chat_run(
@@ -393,6 +396,7 @@ async def _produce_chat_run(
 ) -> None:
     profiler = get_profiler()
     tool_permission_mode = str(run.metadata["permission_mode"])
+    retry_budget = RetryBudget(cfg.data.get("model_retries", {}).get("continuation", {}), default_limit=1)
     with profiler.span(
         "message.run.produce",
         conversation_id=conversation_id,
@@ -401,7 +405,7 @@ async def _produce_chat_run(
         provider_id=request.provider_id,
         model_id=request.model_id,
     ):
-        final_status, final_error, final_retryable, bound_node_id, retry_count = await _consume_chat_stream(
+        final_status, final_error, retry_category, bound_node_id, retry_count = await _consume_chat_stream(
             run=run,
             conversation_id=conversation_id,
             chat_manager=chat_manager,
@@ -426,13 +430,18 @@ async def _produce_chat_run(
                 "initial_retry_count": initial_retry_count,
             },
         )
-    if final_status == RunStatus.FAILED and bound_node_id and final_retryable:
+    while final_status == RunStatus.FAILED and bound_node_id and retry_category:
+        if not retry_budget.try_retry(retry_category):
+            break
+        if await run_manager.is_stop_requested(run.run_id):
+            final_status, final_error = RunStatus.CANCELLED, None
+            break
         logger.info("Retrying failed run %s from committed history: %s", run.run_id, final_error)
         await run_manager.append_event(run.run_id, canonical_run_event("provider_status", {
             "phase": "retrying", "started_at": time(),
             "retry_count": retry_count + 1, "error_code": None,
         }))
-        final_status, final_error, _retryable, _node_id, _retry_count = await _consume_chat_stream(
+        final_status, final_error, retry_category, _, retry_count = await _consume_chat_stream(
             run=run,
             conversation_id=conversation_id,
             chat_manager=chat_manager,

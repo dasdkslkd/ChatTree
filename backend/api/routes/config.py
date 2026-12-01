@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from ...core.capabilities.bootstrap import build_runtime_config_with_plugin_mcp
 from ...core.agents import AgentMailbox, AgentRuntime
 from ...core.auth import subscription as sub_mod
-from ...core.config.config import Config, cfg, DEFAULT_SUBAGENT_CONCURRENCY_LIMIT, normalize_model_transport
+from ...core.config.config import Config, ModelRetryConfig, cfg, DEFAULT_SUBAGENT_CONCURRENCY_LIMIT, normalize_model_transport
 from ...core.model.model_manager import ModelManager
 from ...core.projects import detect_tool_path, normalize_dev_environment, normalize_projects_config
 from ...core.persistence import SQLitePersistence, SQLitePlanRepository, SQLiteTaskRepository
@@ -71,6 +71,7 @@ class ConfigUpdateRequest(BaseModel):
     default_thinking_enabled: Optional[bool] = None
     context_window: Optional[Literal[200_000, 400_000, 600_000]] = None
     model_transport: Optional[Dict[str, float]] = None
+    model_retries: Optional[ModelRetryConfig] = None
     provider_configs: Optional[Dict[str, Dict[str, Any]]] = None
     tools: Optional[Dict[str, Any]] = None
     projects: Optional[Dict[str, Dict[str, Any]]] = None
@@ -422,6 +423,10 @@ async def update_config(
                 **config_manager.data['model_transport'],
                 **request.model_transport,
             })
+        if request.model_retries is not None:
+            retries = config_manager.data.setdefault('model_retries', {})
+            for stage, limits in request.model_retries.model_dump(exclude_unset=True).items():
+                retries[stage] = {**retries.get(stage, {}), **limits}
         if request.default_provider is not None:
             config_manager.data['default_provider'] = request.default_provider
         if request.default_model is not None:

@@ -3,7 +3,8 @@ import os
 import json
 import tempfile
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Annotated, Dict, Any, Literal, Optional, List
+from pydantic import BaseModel, ConfigDict, Field
 from backend.core.home import resolve_chattree_home
 from backend.core.projects import normalize_projects_config
 from .types import ModelProviderConfig, DEFAULT_SUBAGENT_CONCURRENCY_LIMIT
@@ -25,6 +26,17 @@ DEFAULT_SUPERVISION_CONFIG = {
     'timed_review': True,
     'review_interval_seconds': 300,
 }
+
+
+RetryCategory = Literal["network", "timeout", "rate_limit", "server_error"]
+RetryLimits = dict[RetryCategory, Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)] | None]
+
+
+class ModelRetryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request: RetryLimits = Field(default_factory=dict)
+    continuation: RetryLimits = Field(default_factory=dict)
 
 
 def normalize_model_transport(value: Dict[str, Any]) -> Dict[str, float | int]:
@@ -97,6 +109,7 @@ class Config:
                 data = self._fresh_config()
                 self._save_data(data)
             data['model_transport'] = normalize_model_transport(data['model_transport'])
+            data['model_retries'] = ModelRetryConfig.model_validate(data.get('model_retries', {})).model_dump()
             experimental = data.setdefault('experimental', {})
             experimental['supervision'] = {key: experimental.get('supervision', {}).get(key, default)
                                          for key, default in DEFAULT_SUPERVISION_CONFIG.items()}
@@ -128,6 +141,7 @@ class Config:
             'subagent': {'provider_id': None, 'model_id': None, 'compact_threshold': None},
             'experimental': {'supervision': dict(DEFAULT_SUPERVISION_CONFIG)},
             'model_transport': dict(DEFAULT_MODEL_TRANSPORT),
+            'model_retries': ModelRetryConfig().model_dump(),
             'dev_environment': {},
             'projects': {},
             'memory': {'enabled': True},

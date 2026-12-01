@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 
 type ChatViewMode = 'chat' | 'tree';
-export type SettingsSection = 'appearance' | 'providers' | 'projects' | 'memory' | 'prompts' | 'ssh' | 'builtin_tools' | 'dev_environment' | 'skills' | 'mcp' | 'agents' | 'plugins' | 'storage' | 'usage_stats' | 'experimental';
+export type SettingsSection = 'appearance' | 'providers' | 'model_retries' | 'projects' | 'memory' | 'prompts' | 'ssh' | 'builtin_tools' | 'dev_environment' | 'skills' | 'mcp' | 'agents' | 'plugins' | 'storage' | 'usage_stats' | 'experimental';
 type AppPage = 'chat' | 'settings';
 
 interface NavigationState {

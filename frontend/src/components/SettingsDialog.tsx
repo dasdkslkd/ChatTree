@@ -7,12 +7,13 @@ import {
 } from '@/components/ui/dialog';
 import {
   Settings, StickyNote, Server, Wrench, Link2,
-  Sparkles, Bot, Package, MessageSquare, FolderOpen, Terminal, HardDrive, Coins, Brain, Palette, FlaskConical,
+  Sparkles, Bot, Package, MessageSquare, FolderOpen, Terminal, HardDrive, Coins, Brain, Palette, FlaskConical, RotateCw,
 } from 'lucide-react';
 import { useNavigationStore, type SettingsSection } from '../store/navigationStore';
 import { AppearanceSection } from './settings/sections/appearance';
 import { SshHostsSection } from './settings/sections/ssh';
 import { ProvidersSection } from './settings/sections/providers';
+import { ModelRetriesSection } from './settings/sections/model_retries';
 import { ProjectsSection } from './settings/sections/projects';
 import { CapabilitiesSection } from './settings/sections/capabilities';
 import { BuiltinToolsSection } from './settings/sections/builtin_tools';
@@ -27,6 +28,7 @@ import { ExperimentalSection } from './settings/sections/experimental';
 const SETTINGS_NAV: { key: SettingsSection; label: string; icon: typeof Settings; group: string }[] = [
   { key: 'appearance', label: '外观', icon: Palette, group: '应用' },
   { key: 'providers', label: '供应商', icon: Server, group: '应用' },
+  { key: 'model_retries', label: '自动重试', icon: RotateCw, group: '应用' },
   { key: 'projects', label: '项目', icon: FolderOpen, group: '应用' },
   { key: 'memory', label: '记忆', icon: Brain, group: '应用' },
   { key: 'ssh', label: 'SSH Hosts', icon: Link2, group: '应用' },
@@ -124,6 +126,7 @@ export function SettingsPageView({ defaultSection = 'providers' }: { defaultSect
       <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
         {section === 'appearance' && <AppearanceSection />}
         {section === 'providers' && <ProvidersSection />}
+        {section === 'model_retries' && <ModelRetriesSection />}
         {section === 'projects' && <ProjectsSection />}
         {section === 'memory' && <MemorySection />}
         {section === 'ssh' && <SshHostsSection />}

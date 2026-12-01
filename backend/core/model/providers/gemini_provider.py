@@ -345,7 +345,7 @@ class GeminiProvider(BaseProvider):
             )
 
             stream_policy = RetryPolicy.from_config(self.config)
-            retry_failures = 0
+            retry_budget = stream_policy.request_budget(stream=True)
             while True:
                 attempt_had_output = False
                 native_parts = []
@@ -468,16 +468,11 @@ class GeminiProvider(BaseProvider):
                             usage_info=usage_info,
                         )
                         return
-                    decision = classify_retry_error(exc, stream_policy)
-                    if (
-                        attempt_had_output
-                        or not decision.retryable
-                        or retry_failures >= stream_policy.max_retries(stream=True)
-                    ):
+                    decision = classify_retry_error(exc)
+                    if attempt_had_output or not decision.retryable or not retry_budget.try_retry(decision.category):
                         raise
-                    retry_failures += 1
                     async for retry_chunk in sleep_before_retry(
-                        retry_failures, stream_policy, decision,
+                        retry_budget.total, stream_policy, decision,
                         label=f"{self.route['provider_id']} {model}",
                     ):
                         yield retry_chunk
@@ -557,6 +552,7 @@ class GeminiProvider(BaseProvider):
                 usage_info=usage_info,
                 metadata={
                     "retryable": decision.retryable,
+                    "error_category": decision.category,
                     "error_code": decision.code,
                 },
             )

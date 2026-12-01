@@ -278,6 +278,7 @@ export interface ConfigData {
   default_thinking_enabled?: boolean | null;
   context_window: ContextWindowLimit;
   model_transport: ModelTransportConfig;
+  model_retries: ModelRetryConfig;
   provider: Record<string, ModelProviderConfig>;
   tools?: ToolsConfig;
   dev_environment?: DevEnvironmentConfig;
@@ -295,6 +296,7 @@ export interface ConfigUpdateRequest {
   default_thinking_enabled?: boolean | null;
   context_window?: ContextWindowLimit;
   model_transport?: Partial<ModelTransportConfig>;
+  model_retries?: Partial<ModelRetryConfig>;
   provider_configs?: Record<string, Partial<ModelProviderConfig>>;
   tools?: ToolsConfig;
   dev_environment?: DevEnvironmentConfig;
@@ -350,6 +352,10 @@ export interface ModelTransportConfig {
   retry_max_delay_seconds: number;
   retry_jitter_fraction: number;
 }
+
+export type ModelRetryCategory = 'network' | 'timeout' | 'rate_limit' | 'server_error';
+
+export type ModelRetryConfig = Record<'request' | 'continuation', Partial<Record<ModelRetryCategory, number | null>>>;
 
 // 添加提供商请求
 export interface AddProviderRequest {

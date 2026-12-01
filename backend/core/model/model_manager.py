@@ -106,6 +106,7 @@ class ModelManager:
                 if resolved_base:
                     cached.config["base_url"] = resolved_base
                 cached.config["model_transport"] = dict(cfg.data["model_transport"])
+                cached.config["model_retries"] = cfg.data.get("model_retries", {})
                 cached.config["is_async"] = is_async
                 cached.route = route
                 return cached
@@ -354,6 +355,7 @@ class ModelManager:
         if resolved_base:
             config["base_url"] = resolved_base
         config["model_transport"] = dict(cfg.data["model_transport"])
+        config["model_retries"] = cfg.data.get("model_retries", {})
         config["is_async"] = is_async
         instance = provider_class(config, route)
         instance._route_probe = lambda current_route, model_name: self._probe_route(

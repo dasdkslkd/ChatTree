@@ -3033,6 +3033,44 @@ def test_http_upstream_rejection_before_output_does_not_create_an_assistant(http
     assert runtime.mock_state.errors == runtime.mock_state.stream_request_count == 3
 
 
+@pytest.mark.parametrize("request_limit,continuation_limit", [(0, 0), (2, 0), (0, 2)])
+def test_http_retry_limits_apply_without_restarting_and_preserve_partial_updates(
+    http_v3_runtime, request_limit, continuation_limit,
+):
+    runtime = http_v3_runtime
+    conversation = _create_conversation(runtime, "按错误类型重试")
+    warmup = _start_run(runtime, conversation, "test1", "warmup")
+    assert _wait_finished(runtime, warmup["run_id"])["status"] == "completed"
+    previous_requests = runtime.mock_state.stream_request_count
+
+    endpoint = "/api/v1/config"
+    assert runtime.client.get(endpoint).json()["model_retries"] == {"request": {}, "continuation": {}}
+    for stage, limit in (("request", request_limit), ("continuation", continuation_limit)):
+        response = runtime.client.put(endpoint, json={"model_retries": {stage: {"rate_limit": limit}}})
+        assert response.status_code == 200
+    assert runtime.client.get(endpoint).json()["model_retries"] == {
+        "request": {"rate_limit": request_limit}, "continuation": {"rate_limit": continuation_limit},
+    }
+
+    runtime.mock_state.config.update(script="test6", fail_first=100)
+    run = _start_run(runtime, conversation, "test6", "rate-limit")
+    assert _wait_finished(runtime, run["run_id"])["status"] == "failed"
+    expected_retries = request_limit + continuation_limit
+    assert runtime.mock_state.stream_request_count - previous_requests == 1 + expected_retries
+    records = _records(runtime, run["run_id"])
+    assert [
+        record["retry_count"] for record in records
+        if record["record_type"] == "provider_status" and record["phase"] == "retrying"
+    ] == list(range(1, expected_retries + 1))
+    assert [record["role"] for record in records if record["record_type"] == "message_committed"] == ["user"]
+
+    response = runtime.client.put(endpoint, json={"model_retries": {"request": {"rate_limit": None}}})
+    assert response.status_code == 200
+    assert runtime.client.get(endpoint).json()["model_retries"] == {
+        "request": {"rate_limit": None}, "continuation": {"rate_limit": continuation_limit},
+    }
+
+
 def test_http_idle_timeout_retries_last_complete_loop_in_same_run(http_v3_runtime):
     runtime = http_v3_runtime
     response = runtime.client.put("/api/v1/config", json={

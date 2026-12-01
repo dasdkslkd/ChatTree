@@ -391,8 +391,8 @@ class OpenAICompatibleProvider(BaseProvider):
             tool_call_accumulator: Dict[int, Dict[str, Any]] = {}
             finish_reason: Optional[str] = None
             stream_policy = RetryPolicy.from_config(self.config)
+            retry_budget = stream_policy.request_budget(stream=True)
             for attempt_index, current_kwargs in enumerate(attempts):
-                retry_failures = 0
                 fallback_to_next_params = False
                 while True:
                     attempt_had_output = False
@@ -489,16 +489,11 @@ class OpenAICompatibleProvider(BaseProvider):
                             logger.warning(f"Chat completions request rejected, retrying with fewer params: {exc}")
                             fallback_to_next_params = True
                             break
-                        decision = classify_retry_error(exc, stream_policy)
-                        if (
-                            not decision.retryable
-                            or retry_failures >= stream_policy.max_retries(stream=True)
-                            or attempt_had_output
-                        ):
+                        decision = classify_retry_error(exc)
+                        if attempt_had_output or not decision.retryable or not retry_budget.try_retry(decision.category):
                             raise
-                        retry_failures += 1
                         async for retry_chunk in sleep_before_retry(
-                            retry_failures, stream_policy, decision,
+                            retry_budget.total, stream_policy, decision,
                             label=f"{self.route['provider_id']} {model}",
                         ):
                             yield retry_chunk
@@ -515,16 +510,11 @@ class OpenAICompatibleProvider(BaseProvider):
                                 usage_info=usage_info,
                             )
                             return
-                        decision = classify_retry_error(exc, stream_policy)
-                        if (
-                            not decision.retryable
-                            or retry_failures >= stream_policy.max_retries(stream=True)
-                            or attempt_had_output
-                        ):
+                        decision = classify_retry_error(exc)
+                        if attempt_had_output or not decision.retryable or not retry_budget.try_retry(decision.category):
                             raise
-                        retry_failures += 1
                         async for retry_chunk in sleep_before_retry(
-                            retry_failures, stream_policy, decision,
+                            retry_budget.total, stream_policy, decision,
                             label=f"{self.route['provider_id']} {model}",
                         ):
                             yield retry_chunk
@@ -610,6 +600,7 @@ class OpenAICompatibleProvider(BaseProvider):
                 usage_info=usage_info,
                 metadata={
                     "retryable": decision.retryable,
+                    "error_category": decision.category,
                     "error_code": decision.code,
                 },
             )
@@ -654,8 +645,8 @@ class OpenAICompatibleProvider(BaseProvider):
         function_calls: Dict[str, Dict[str, Any]] = {}
         last_emitted_tool_calls = ""
         stream_policy = RetryPolicy.from_config(self.config)
+        retry_budget = stream_policy.request_budget(stream=True)
         for attempt_index, current_kwargs in enumerate(attempts):
-            retry_failures = 0
             fallback_to_next_params = False
             while True:
                 total_content = ""
@@ -904,16 +895,11 @@ class OpenAICompatibleProvider(BaseProvider):
                         logger.warning(f"Responses stream rejected temperature, retrying without it: {exc}")
                         fallback_to_next_params = True
                         break
-                    decision = classify_retry_error(exc, stream_policy)
-                    if (
-                        not decision.retryable
-                        or retry_failures >= stream_policy.max_retries(stream=True)
-                        or attempt_had_output
-                    ):
+                    decision = classify_retry_error(exc)
+                    if attempt_had_output or not decision.retryable or not retry_budget.try_retry(decision.category):
                         raise
-                    retry_failures += 1
                     async for retry_chunk in sleep_before_retry(
-                        retry_failures, stream_policy, decision,
+                        retry_budget.total, stream_policy, decision,
                         label=f"{self.route['provider_id']} {model}",
                     ):
                         yield retry_chunk
@@ -930,16 +916,11 @@ class OpenAICompatibleProvider(BaseProvider):
                             usage_info=usage_info,
                         )
                         return
-                    decision = classify_retry_error(exc, stream_policy)
-                    if (
-                        not decision.retryable
-                        or retry_failures >= stream_policy.max_retries(stream=True)
-                        or attempt_had_output
-                    ):
+                    decision = classify_retry_error(exc)
+                    if attempt_had_output or not decision.retryable or not retry_budget.try_retry(decision.category):
                         raise
-                    retry_failures += 1
                     async for retry_chunk in sleep_before_retry(
-                        retry_failures, stream_policy, decision,
+                        retry_budget.total, stream_policy, decision,
                         label=f"{self.route['provider_id']} {model}",
                     ):
                         yield retry_chunk

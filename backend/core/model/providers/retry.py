@@ -4,7 +4,8 @@ import random
 import socket
 import time
 import urllib.error
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from contextlib import suppress
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -40,6 +41,7 @@ class RetryPolicy:
     base_delay_seconds: float
     max_delay_seconds: float
     jitter_fraction: float
+    request_limits: dict[str, int | None] = field(default_factory=dict)
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "RetryPolicy":
@@ -50,10 +52,34 @@ class RetryPolicy:
             base_delay_seconds=float(transport["retry_base_delay_seconds"]),
             max_delay_seconds=float(transport["retry_max_delay_seconds"]),
             jitter_fraction=float(transport["retry_jitter_fraction"]),
+            request_limits=config.get("model_retries", {}).get("request", {}),
         )
 
-    def max_retries(self, *, stream: bool = False) -> int:
-        return self.max_stream_retries if stream else self.max_request_retries
+    def request_budget(self, *, stream: bool = False) -> "RetryBudget":
+        return RetryBudget(
+            self.request_limits,
+            self.max_stream_retries if stream else self.max_request_retries,
+        )
+
+
+@dataclass
+class RetryBudget:
+    limits: dict[str, int | None]
+    default_limit: int
+    counts: Counter[str] = field(default_factory=Counter, init=False)
+
+    @property
+    def total(self) -> int:
+        return self.counts.total()
+
+    def try_retry(self, category: str) -> bool:
+        limit = self.limits.get(category)
+        # 单独设置的错误按类别计数；未设置的错误沿用该阶段的总次数限制。
+        used, limit = (self.total, self.default_limit) if limit is None else (self.counts[category], limit)
+        if used >= limit:
+            return False
+        self.counts[category] += 1
+        return True
 
 
 @dataclass(frozen=True)
@@ -139,7 +165,7 @@ def report_provider_status(generate):
     return stream
 
 
-def classify_retry_error(error: BaseException, policy: RetryPolicy | None = None) -> RetryDecision:
+def classify_retry_error(error: BaseException) -> RetryDecision:
     status = getattr(error, "status", None)
     if isinstance(status, int):
         retry_after = _retry_after_seconds(getattr(error, "headers", None))
@@ -148,6 +174,8 @@ def classify_retry_error(error: BaseException, policy: RetryPolicy | None = None
         if status in RETRYABLE_HTTP_STATUSES:
             if status == 429 or status == 529:
                 category = "rate_limit"
+            elif status in {408, 504}:
+                category = "timeout"
             else:
                 category = "server_error"
             return RetryDecision(True, category, status, retry_after)
@@ -160,6 +188,8 @@ def classify_retry_error(error: BaseException, policy: RetryPolicy | None = None
     if isinstance(error, (TimeoutError, socket.timeout)):
         return RetryDecision(True, "timeout")
     if isinstance(error, urllib.error.URLError):
+        if isinstance(error.reason, TimeoutError):
+            return RetryDecision(True, "timeout")
         return RetryDecision(True, "network")
     if isinstance(error, (ConnectionError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
         return RetryDecision(True, "network")
@@ -179,7 +209,7 @@ def retry_delay_seconds(
     if decision and decision.retry_after_seconds is not None:
         base = decision.retry_after_seconds
     else:
-        base = policy.base_delay_seconds * (2 ** max(attempt - 1, 0))
+        base = policy.base_delay_seconds * (2 ** min(max(attempt - 1, 0), 1023))
     delay = min(max(base, 0), policy.max_delay_seconds)
     if policy.jitter_fraction <= 0 or delay <= 0:
         return delay
@@ -195,20 +225,19 @@ def run_with_retries(
     label: str = "provider request",
     logger: Any = None,
 ) -> T:
-    failures = 0
+    budget = policy.request_budget(stream=stream)
     while True:
         try:
             return operation()
         except Exception as exc:
-            decision = classify_retry_error(exc, policy)
-            if not decision.retryable or failures >= policy.max_retries(stream=stream):
+            decision = classify_retry_error(exc)
+            if not decision.retryable or not budget.try_retry(decision.category):
                 raise
-            failures += 1
-            delay = retry_delay_seconds(failures, policy, decision)
+            delay = retry_delay_seconds(budget.total, policy, decision)
             if logger:
                 logger.warning(
                     f"{label} failed with retryable {decision.category}; "
-                    f"retrying {failures}/{policy.max_retries(stream=stream)} in {delay:.2f}s: {exc}"
+                    f"retry {budget.total} in {delay:.2f}s: {exc}"
                 )
             if delay > 0:
                 time.sleep(delay)
@@ -223,8 +252,8 @@ async def sleep_before_retry(
 ) -> AsyncIterator[StreamChunk]:
     delay = retry_delay_seconds(failures, policy, decision)
     provider_logger.warning(
-        "%s failed [%s]; retry %s/%s in %.2fs",
-        label, decision.code, failures, policy.max_retries(stream=True), delay,
+        "%s failed [%s]; retry %s in %.2fs",
+        label, decision.code, failures, delay,
     )
     yield StreamChunk(
         status=StreamStatus.CONTENT,

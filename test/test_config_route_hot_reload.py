@@ -266,3 +266,15 @@ def test_global_subagent_settings_persist_and_hot_reload_without_rebuilding(tmp_
 def test_subagent_settings_reject_incomplete_model_or_invalid_threshold(settings):
     with pytest.raises(ValidationError):
         config_route.ConfigUpdateRequest(subagent=settings)
+
+
+@pytest.mark.parametrize("settings", [
+    {"request": {"timeout": -1}},
+    {"request": {"timeout": 1.5}},
+    {"request": {"timeout": False}},
+    {"request": {"authentication_failed": 3}},
+    {"unexpected_stage": {"network": 1}},
+])
+def test_model_retry_settings_reject_invalid_categories_or_counts(settings):
+    with pytest.raises(ValidationError):
+        config_route.ConfigUpdateRequest(model_retries=settings)
