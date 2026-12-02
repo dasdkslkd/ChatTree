@@ -11,8 +11,7 @@ const assistantAnswer = fs.readFileSync(
 );
 
 function testMainTranscriptUsesSnapshotPlusPatchesOnly() {
-  assert.match(mainPage, /items=\{displayTranscriptItems\}/);
-  assert.match(mainPage, /const displayTranscriptItems = transcriptItems/);
+  assert.match(mainPage, /items=\{transcriptItems\}/);
   assert.match(mainPage, /streamManager\.onTranscriptPatch/);
 }
 

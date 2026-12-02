@@ -218,7 +218,15 @@ type QueuedMessage = {
 };
 
 /* ---------- Component ---------- */
+const EMPTY_TRANSCRIPT_ITEMS: TranscriptItem[] = [];
+
 export default function ChatPage() {
+  const {
+    conversations, currentConversation,
+    currentNodeId, treeData, pendingScrollNodeId, clearPendingScroll,
+    createConversation, selectConversation, deleteConversation, deleteNode, switchNode, loadConversations, loadTree,
+    clearCurrentConversation, updateConversationTitle, refreshMessages,
+  } = useConversationStore();
   const [isPageVisible, setIsPageVisible] = useState(() => !document.hidden);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [previewRequest, setPreviewRequest] = useState<(SidebarTarget & { conversationId: string }) | null>(null);
@@ -273,10 +281,20 @@ export default function ChatPage() {
   const [taskNotifications, setTaskNotifications] = useState<TaskNotificationRecord[]>([]);
   const [activeTask, setActiveTask] = useState<ActiveTaskRecord | null>(null);
   const [taskContextMode, setTaskContextMode] = useState<TaskContextMode>('attached');
-  const [transcriptItems, setTranscriptItems] = useState<TranscriptItem[]>([]);
-  const [transcriptLoading, setTranscriptLoading] = useState(false);
-  const [transcriptHasOlder, setTranscriptHasOlder] = useState(false);
-  const [transcriptError, setTranscriptError] = useState<string | null>(null);
+  const selectedBranchTipId = currentNodeId || currentConversation?.current_node_id || null;
+  const [renderedTranscript, setRenderedTranscript] = useState<TranscriptState | null>(null);
+  const [requestLoading, setRequestLoading] = useState<ReturnType<typeof getCurrentVisibleTranscriptTip>>(null);
+  const [requestError, setRequestError] = useState<ReturnType<typeof getCurrentVisibleTranscriptTip>>(null);
+  const visibleTranscript = renderedTranscript?.conversationId === currentConversation?.id
+    && renderedTranscript?.nodeId === selectedBranchTipId ? renderedTranscript : null;
+  const transcriptItems = visibleTranscript?.items ?? EMPTY_TRANSCRIPT_ITEMS;
+  const transcriptHasOlder = Boolean(visibleTranscript?.window?.nextCursor);
+  const transcriptError = requestError?.conversationId === currentConversation?.id
+    && requestError?.tipNodeId === selectedBranchTipId ? '加载对话失败' : null;
+  const transcriptLoading = Boolean(selectedBranchTipId && (
+    (requestLoading?.conversationId === currentConversation?.id && requestLoading?.tipNodeId === selectedBranchTipId)
+    || (!visibleTranscript && !transcriptError)
+  ));
   const [planActionPending, setPlanActionPending] = useState<string | null>(null);
   const [planError, setPlanError] = useState<Record<string, string>>({});
   const [toolApprovalPending, setToolApprovalPending] = useState<string | null>(null);
@@ -354,17 +372,14 @@ export default function ChatPage() {
     transcriptRequestCoordinatorRef.current = createTranscriptRequestCoordinator({
       fetchSnapshot: transcriptService.fetchBranchSnapshot,
       getVisibleTarget: getCurrentVisibleTranscriptTip,
-      onLoadingChange: setTranscriptLoading,
+      onLoadingChange: (loading) => setRequestLoading(loading ? getCurrentVisibleTranscriptTip() : null),
       onSnapshot: (snapshot, older) => {
         if (older) prependAnchorRef.current = historyListRef.current?.getAnchor() ?? null;
         const next = mergeTranscriptPage(transcriptStateRef.current, snapshot, older);
         transcriptStateRef.current = next;
-        setTranscriptHasOlder(Boolean(next.window?.nextCursor));
-        setTranscriptItems(normalizeTranscriptItems(next.items));
+        setRenderedTranscript({ ...next, items: normalizeTranscriptItems(next.items) });
       },
-      onErrorChange: (error) => setTranscriptError(
-        error ? '对话 transcript 刷新失败，已保留当前内容' : null,
-      ),
+      onErrorChange: (error) => setRequestError(error ? getCurrentVisibleTranscriptTip() : null),
     });
   }
 
@@ -536,13 +551,6 @@ export default function ChatPage() {
     if (scrollTimeoutRef.current) clearTimeout(scrollTimeoutRef.current);
     scrollTimeoutRef.current = window.setTimeout(() => setIsScrolling(false), 1000);
   }, [isAtBottom, loadOlderTranscript]);
-
-  const {
-    conversations, currentConversation,
-    currentNodeId, treeData, pendingScrollNodeId, clearPendingScroll,
-    createConversation, selectConversation, deleteConversation, deleteNode, switchNode, loadConversations, loadTree,
-    clearCurrentConversation, updateConversationTitle, refreshMessages,
-  } = useConversationStore();
 
   // 新对话页（无对话时）跟随全局默认设置变更：默认提供商/模型/思考/推理强度改变后，
   // 立即重新推导，避免停留在旧的默认值。仅当当前仍展示旧的默认值时重算，不覆盖手动改选。
@@ -752,16 +760,15 @@ export default function ChatPage() {
     conversationId: string | null | undefined,
     tipNodeId?: string | null,
   ) => {
-    if (document.hidden) return;
     if (!conversationId || !tipNodeId) {
       transcriptRequestCoordinatorRef.current?.cancelActive();
       transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, runRevisions: {}, items: [] };
-      setTranscriptHasOlder(false);
-      setTranscriptItems([]);
-      setTranscriptError(null);
-      setTranscriptLoading(false);
+      setRenderedTranscript(null);
+      setRequestError(null);
+      setRequestLoading(null);
       return;
     }
+    if (document.hidden) return;
     return transcriptRequestCoordinatorRef.current?.request({
       conversationId,
       tipNodeId,
@@ -895,7 +902,6 @@ export default function ChatPage() {
   const projectGroupRefs = useRef(new Map<string, HTMLDivElement>());
   const projectFlipFirstRef = useRef<Map<string, number> | null>(null);
 
-  const selectedBranchTipId = currentNodeId || currentConversation?.current_node_id || null;
   const refreshTaskNotifications = useCallback(async (conversationId: string | null | undefined) => {
     if (!conversationId) {
       setTaskNotifications([]);
@@ -1114,7 +1120,6 @@ export default function ChatPage() {
   }, [currentSteerRunId, updateToolPermissionDraft]);
   const taskPanelItem = useMemo(() => createTaskPanelItem(activeTask), [activeTask]);
   const taskPanelOpenCount = taskPanelItem ? 1 : 0;
-  const displayTranscriptItems = transcriptItems;
   const pendingUserItems = useMemo(() => {
     if (!currentConversation) return [];
     const landedNodeIds = new Set(
@@ -1147,12 +1152,7 @@ export default function ChatPage() {
   useEffect(() => {
     const conversationId = currentConversation?.id;
     if (!conversationId || !selectedBranchTipId) {
-      transcriptRequestCoordinatorRef.current?.cancelActive();
-      transcriptStateRef.current = { conversationId: null, nodeId: null, revision: 0, runRevisions: {}, items: [] };
-      setTranscriptHasOlder(false);
-      setTranscriptItems([]);
-      setTranscriptError(null);
-      setTranscriptLoading(false);
+      void loadTranscriptSnapshot(conversationId, selectedBranchTipId);
       return;
     }
     const transcriptState = transcriptStateRef.current;
@@ -1662,7 +1662,8 @@ export default function ChatPage() {
     let flushFrame: number | null = null;
     const flushTranscript = () => {
       flushFrame = null;
-      startTransition(() => setTranscriptItems(transcriptStateRef.current.items));
+      const state = transcriptStateRef.current;
+      startTransition(() => setRenderedTranscript(state));
     };
     const applyPatch = (patch: TranscriptPatch) => {
       const state = transcriptStateRef.current;
@@ -1717,7 +1718,7 @@ export default function ChatPage() {
           const result = applyTranscriptPatch(transcriptStateRef.current, patch);
           if (result.status !== 'ignored') {
             transcriptStateRef.current = result.state;
-            setTranscriptItems(result.state.items);
+            setRenderedTranscript(result.state);
           }
           if (result.status === 'snapshot_needed') {
             void scheduleConversationSync(patch.conversation_id, {
@@ -1915,9 +1916,7 @@ export default function ChatPage() {
       await deleteNode(nodeId);
     } catch (error) {
       toast.error(getApiErrorMessage(error, '删除消息失败'));
-      return;
     }
-    await refreshVisibleTranscriptSnapshot(currentConversation.id);
   };
 
   const handleStopStreaming = useCallback(() => {
@@ -3452,7 +3451,7 @@ export default function ChatPage() {
                     scrollParent={historyElement ?? undefined}
                     followOutput={() => autoScrollRef.current}
                     bottomPadding={Math.max(composerHeight + 40, 140)}
-                    items={displayTranscriptItems}
+                    items={transcriptItems}
                     pendingUserItems={pendingUserItems}
                     isLoading={transcriptLoading}
                     transcriptError={transcriptError}
@@ -3703,7 +3702,7 @@ export default function ChatPage() {
               ) : rightPanelView === 'sidebar' ? (
                 currentConversation && <SidebarConversation key={currentConversation.id} parentConversationId={currentConversation.id} supervised={currentConversation.supervised} />
               ) : rightPanelView === 'review' ? (
-                <ReviewPanel conversationId={currentConversation?.id} items={displayTranscriptItems} roots={fileBrowserRoots} />
+                <ReviewPanel conversationId={currentConversation?.id} items={transcriptItems} roots={fileBrowserRoots} />
               ) : rightPanelView === 'tasks' ? (
                 renderTaskPanel()
               ) : rightPanelView === 'files' || rightPanelView === 'terminal' ? null : selectedSideRunItem ? (

@@ -70,3 +70,5 @@ api_v1_router = APIRouter(
 )
 api_v1_router.include_router(server_routes.router, tags=["Server"])
 api_v1_router.include_router(_build_business_router())
+# 重复删除已隐藏的对话仍应成功；其余入口继续受可见性检查保护。
+api_v1_router.include_router(conversations.deletion_router, tags=["对话"])

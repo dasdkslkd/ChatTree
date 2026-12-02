@@ -177,7 +177,7 @@ class SQLitePersistence:
         return backup_path
 
     def purge_deleted_conversation_batch(self, *, batch_size: int = 32768) -> bool:
-        """准入锁内且无活动运行时，定向清理一批；删除标记本身是持久化待办。"""
+        """准入锁内且无活动运行时，定向清理一批已删除的对话或分支附件。"""
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conversation = conn.execute(
@@ -185,7 +185,15 @@ class SQLitePersistence:
                 "ORDER BY deleted_at, id LIMIT 1"
             ).fetchone()
             if conversation is None:
-                return False
+                blob_ids = [str(row[0]) for row in conn.execute(
+                    "SELECT blob_id FROM pending_blob_reclaims LIMIT ?", (batch_size,),
+                )]
+                self._reclaim_blob_ids(conn, blob_ids)
+                conn.executemany(
+                    "DELETE FROM pending_blob_reclaims WHERE blob_id = ?",
+                    [(blob_id,) for blob_id in blob_ids],
+                )
+                return len(blob_ids) == batch_size
             conversation_id = str(conversation["id"])
             remaining = batch_size
             # 先移除指向运行和节点的业务引用，避免每删一条历史都更新同一批引用。

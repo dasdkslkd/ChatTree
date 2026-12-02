@@ -524,30 +524,6 @@ class SQLiteRunRepository:
         with self.persistence.connect() as conn:
             conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
 
-    def delete_runs_for_deleted_nodes(
-        self, conversation_id: str, node_ids: list[str]
-    ) -> int:
-        if not node_ids:
-            return 0
-        placeholders = ",".join("?" for _ in node_ids)
-        with self.persistence.connect() as conn:
-            cursor = conn.execute(
-                f"""
-                DELETE FROM runs
-                WHERE committed_at IS NOT NULL
-                  AND id IN (
-                    SELECT run_id
-                    FROM node_runs
-                    WHERE conversation_id = ?
-                      AND node_id IN ({placeholders})
-                  )
-                """,
-                (conversation_id, *node_ids),
-            )
-        if cursor.rowcount:
-            self.persistence.reclaim_blobs()
-        return int(cursor.rowcount)
-
     def _materialize_row(self, row: Any) -> dict[str, Any]:
         data = dict(row)
         if data["committed_at"] is None:

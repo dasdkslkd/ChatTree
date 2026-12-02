@@ -67,6 +67,7 @@ def _app(persistence, chat, manager):
     chat_manager = ChatManager.__new__(ChatManager)
     chat_manager.chat_repository = chat
     chat_manager.current_conversation = None
+    chat_manager._conv_locks = {}
     app.state.chat_manager = chat_manager
     app.state.persistence = persistence
     app.state.run_manager = manager
@@ -118,8 +119,10 @@ def test_delete_does_not_load_or_delete_history(tmp_path, monkeypatch, record_co
             yield conn
 
     monkeypatch.setattr(persistence, "connect", metadata_only)
-    response = TestClient(app).delete(f"/api/v1/conversations/{conversation_id}")
-    assert response.status_code == 200
+    with TestClient(app) as client:
+        url = f"/api/v1/conversations/{conversation_id}"
+        assert client.delete(url).status_code == 200
+        assert client.delete(url).status_code == 200
     assert scheduled == [app]
     assert sum(statement.startswith("UPDATE conversations SET deleted_at") for statement in statements) == 1
     monkeypatch.setattr(persistence, "connect", original)
@@ -132,6 +135,62 @@ def test_delete_does_not_load_or_delete_history(tmp_path, monkeypatch, record_co
         chat.create_node(conversation_id, node_id)
     with pytest.raises(KeyError):
         TranscriptAssembler(persistence).snapshot(conversation_id)
+
+
+def test_branch_delete_is_repeatable_and_reclaims_only_removed_references(tmp_path, monkeypatch):
+    persistence, chat, manager = _runtime(tmp_path)
+    conversation_id, root, _ = asyncio.run(_completed(chat, manager))
+    survivor = chat.create_node(conversation_id, root, focus=False)
+    branch = chat.create_node(conversation_id, root)
+    tip = chat.create_node(conversation_id, branch)
+
+    async def finish(node_id, text):
+        content = manager.blob_reference(text)
+        run = await manager.create_run(
+            conversation_id=conversation_id, kind="chat", target_node_id=node_id,
+            metadata=CONTEXT,
+            initial_records=[canonical_run_record("message_committed", {
+                "message_id": f"user-{node_id}", "role": "user", "content": {"blob": content, "preview": text},
+                "audience": "both", "created_at": 1.0,
+            })],
+        )
+        await manager.append_event(run.run_id, canonical_run_record("message_committed", {
+            "message_id": f"answer-{node_id}", "role": "assistant", "content": {"inline": "完成"},
+            "audience": "both", "created_at": 2.0,
+        }))
+        await manager.finish_run(run.run_id, RunStatus.COMPLETED)
+        return run.run_id, content["blob_id"]
+
+    removed_run, removed_blob = asyncio.run(finish(tip, "只被删除分支引用"))
+    _, shared_blob = asyncio.run(finish(branch, "多个分支共享"))
+    surviving_run, _ = asyncio.run(finish(survivor, "多个分支共享"))
+    unrelated_blob = manager.blob_reference("与本次删除无关")["blob_id"]
+    app = _app(persistence, chat, manager)
+    scheduled = []
+    monkeypatch.setattr(conversations_route, "schedule_conversation_cleanup", scheduled.append)
+    with TestClient(app) as client:
+        url = f"/api/v1/conversations/{conversation_id}/nodes/{branch}"
+        first = client.delete(url)
+        assert first.status_code == 200, first.text
+        assert first.json()["new_current_node_id"] == root
+        assert {row["id"] for row in chat.list_nodes(conversation_id)} == {root, survivor}
+        assert manager.get_run(removed_run) is None
+        assert manager.get_run(surviving_run) is not None
+        chat.update_conversation(conversation_id, current_node_id=survivor)
+        repeated = client.delete(url)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["new_current_node_id"] == survivor
+        assert chat.get_conversation(conversation_id)["current_node_id"] == survivor
+    assert scheduled == [app, app]
+
+    def blob_path(blob_id):
+        return persistence.blobs_dir / blob_id[:2] / f"{blob_id}.gz"
+
+    assert blob_path(removed_blob).exists()
+    _purge(persistence)
+    assert not blob_path(removed_blob).exists()
+    assert blob_path(shared_blob).exists()
+    assert blob_path(unrelated_blob).exists()
 
 
 def test_deleting_last_conversation_keeps_empty_project_visible(http_v3_runtime):
@@ -377,10 +436,10 @@ def test_cancelled_cleanup_keeps_admission_until_disk_batch_finishes(tmp_path, m
         entered, release = threading.Event(), threading.Event()
         original = persistence.purge_deleted_conversation_batch
 
-        def held_batch():
+        def held_batch(*, batch_size):
             entered.set()
             assert release.wait(3)
-            return original()
+            return original(batch_size=batch_size)
 
         monkeypatch.setattr(persistence, "purge_deleted_conversation_batch", held_batch)
         schedule_conversation_cleanup(app)

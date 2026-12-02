@@ -45,7 +45,10 @@ async def _cleanup_deleted_conversations(app) -> None:
                 return
             pending = app.state.producer_registry.pending_producers()
             if not pending:
-                batch = asyncio.create_task(asyncio.to_thread(persistence.purge_deleted_conversation_batch))
+                # 每批释放写入准入锁，让用户请求不必等一大批历史清完。
+                batch = asyncio.create_task(asyncio.to_thread(
+                    persistence.purge_deleted_conversation_batch, batch_size=1024,
+                ))
                 try:
                     more = await asyncio.shield(batch)
                 except asyncio.CancelledError:

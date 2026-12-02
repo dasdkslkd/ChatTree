@@ -157,7 +157,7 @@ require.cache[require.resolve(modelStoreModule)] = {
 
 const { useConversationStore } = require(storeModule);
 
-async function testDeleteNodeRefreshesTreeData() {
+async function testDeleteNodeUpdatesTreeWithoutRefetching() {
   getTreeCalls = 0;
   deleteNodeCalls = [];
   deleteNodeHandler = async () => ({
@@ -183,28 +183,30 @@ async function testDeleteNodeRefreshesTreeData() {
     treeData: {
       root_node_id: 'root',
       current_node_id: 'node-2',
-      nodes: [...refreshedTree.nodes, {
+      nodes: [refreshedTree.nodes[0], { ...refreshedTree.nodes[1], children_ids: ['node-2'] }, {
         id: 'node-2',
         parent_id: 'node-1',
-        children_ids: [],
+        children_ids: ['node-3'],
         user_content: '待删除',
         assistant_content: '待删除回答',
         model_id: 'model-a',
         timestamp: 3,
         is_current: true,
         is_root: false,
-      }],
+      }, { id: 'node-3', parent_id: 'node-2', children_ids: [] }],
     },
     currentNodeId: 'node-2',
     loading: false,
     error: null,
   });
 
-  await useConversationStore.getState().deleteNode('node-2');
+  const { deleteNode } = useConversationStore.getState();
+  await Promise.all([deleteNode('node-2'), deleteNode('node-2')]);
 
   const state = useConversationStore.getState();
   assert.deepEqual(deleteNodeCalls, [['conv-1', 'node-2']]);
-  assert.equal(getTreeCalls, 1);
+  assert.equal(getTreeCalls, 0);
+  assert.deepEqual(state.treeData.nodes[1].children_ids, []);
   assert.equal(state.currentNodeId, 'node-1');
   assert.equal(state.currentConversation.current_node_id, 'node-1');
   assert.equal(state.treeData.current_node_id, 'node-1');
@@ -649,6 +651,29 @@ async function testDeleteConversationRejectsOnApiFailure() {
   }
 }
 
+async function testDeleteConversationCoalescesAndKeepsNewSelection() {
+  let calls = 0;
+  let complete;
+  const pending = new Promise((resolve) => { complete = resolve; });
+  conversationApi.delete = async () => { calls += 1; await pending; };
+  const first = { id: 'first', current_node_id: 'first-node' };
+  const second = { id: 'second', current_node_id: 'second-node' };
+  try {
+    useConversationStore.setState({ conversations: [first, second], currentConversation: first, currentNodeId: first.current_node_id });
+    const { deleteConversation, selectConversation } = useConversationStore.getState();
+    const removing = [deleteConversation('first'), deleteConversation('first')];
+    await selectConversation('second');
+    complete();
+    await Promise.all(removing);
+    assert.equal(calls, 1);
+    assert.deepEqual(useConversationStore.getState().conversations, [second]);
+    assert.equal(useConversationStore.getState().currentConversation.id, 'second');
+    assert.equal(useConversationStore.getState().currentNodeId, second.current_node_id);
+  } finally {
+    delete conversationApi.delete;
+  }
+}
+
 async function testLateTreeDoesNotOverwriteSelectedConversation() {
   const originalGetTree = conversationApi.getTree;
   let release;
@@ -712,7 +737,8 @@ async function main() {
   await testModelInitializationPrecedesSupervisedSidebarMount();
   await testCreateConversationRejectsOnApiFailure();
   await testDeleteConversationRejectsOnApiFailure();
-  await testDeleteNodeRefreshesTreeData();
+  await testDeleteConversationCoalescesAndKeepsNewSelection();
+  await testDeleteNodeUpdatesTreeWithoutRefetching();
   await testDeleteNodeRetriesForceWhenActiveRunBlocksDeletion();
   await testRefreshMessagesUsesTranscriptTipInsteadOfMessageHistory();
   await testRefreshMessagesReturnsFalseUntilAwaitedUserLands();

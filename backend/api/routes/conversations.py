@@ -31,6 +31,7 @@ from backend.core.workspace import build_default_workspace, normalize_workspace
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+deletion_router = APIRouter()
 
 class ConversationCreateRequest(BaseModel):
     title: str = ""
@@ -150,10 +151,12 @@ def _remember_workspace_project(config_manager: Config, workspace: Dict[str, Any
         "label": str(current.get("label") or (workspace or {}).get("label") or Path(path).name),
         "roots": current.get("roots") or [path],
     }
-    config_manager.data["projects"] = normalize_projects_config(projects)
-    workspace["project_id"] = config_manager.data["projects"][project_path]["id"]
-    config_manager.save()
-    cfg.data = config_manager.data
+    projects = normalize_projects_config(projects)
+    workspace["project_id"] = projects[project_path]["id"]
+    if projects != config_manager.data.get("projects"):
+        config_manager.data["projects"] = projects
+        config_manager.save()
+        cfg.data = config_manager.data
 
 
 @router.get("/projects", response_model=Dict[str, Any])
@@ -516,7 +519,7 @@ async def get_conversation(conversation_id: str, chat_manager: ChatManager = Dep
     return _conversation_response(conversation)
 
 
-@router.delete("/conversations/{conversation_id}")
+@deletion_router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
     http_request: Request,
@@ -730,21 +733,22 @@ async def prune_summary(
 async def delete_node(
     conversation_id: str,
     node_id: str,
+    http_request: Request,
     force: bool = False,
     chat_manager: ChatManager = Depends(get_chat_manager),
     run_manager: RunManager = Depends(get_run_manager),
 ):
-    """删除节点及其子节点"""
+    """删除节点及其子节点。重复请求已删除的节点不改变当前分支。"""
     try:
-        conv = chat_manager.get_conversation(conversation_id)
-        if not conv:
-            raise HTTPException(status_code=404, detail="对话不存在")
-        if conv.metadata.get("supervised"):
+        try:
+            row = chat_manager.chat_repository.get_conversation(conversation_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="对话不存在") from exc
+        if json.loads(row["settings_json"] or "{}").get("supervised"):
             raise HTTPException(409, "实验模式不能删除或重写历史节点；可以删除整个主对话")
-        subtree_node_ids = [str(node) for node in conv.get_descendant_node_ids(node_id)]
         active_runs = run_manager.active_runs_for_targets(
             conversation_id=conversation_id,
-            target_node_ids=subtree_node_ids,
+            target_node_ids=chat_manager.chat_repository.descendant_node_ids(conversation_id, node_id),
         )
     except HTTPException:
         raise
@@ -763,38 +767,23 @@ async def delete_node(
         )
 
     try:
-        if active_runs and force:
+        if active_runs:
             for run in active_runs:
                 await run_manager.request_stop(str(run["run_id"]))
                 if run.get("target_node_id"):
                     await chat_manager.stop_stream(str(run["target_node_id"]))
-            # 等待被停止的 run 落入终态，确保下方清理能一并删除；
-            # 超时不阻塞删除，残留的悬空 run 会在下次删除分支时被清扫。
-            for run in active_runs:
-                try:
-                    await asyncio.wait_for(
-                        run_manager.wait_for_terminal_result(
-                            str(run["run_id"]),
-                        ),
-                        timeout=10,
-                    )
-                except Exception:
-                    logger.warning(
-                        "Timed out waiting for run %s to terminate before node deletion",
-                        run["run_id"],
-                    )
+            # 终态先落盘，再移除节点与运行，避免让仍在写入的任务失去绑定。
+            try:
+                await asyncio.wait_for(asyncio.gather(*(
+                    run_manager.wait_for_terminal_result(str(run["run_id"])) for run in active_runs
+                )), timeout=10)
+            except TimeoutError as exc:
+                raise HTTPException(409, "分支任务尚未停止，请稍后再删除") from exc
         result = await chat_manager.delete_node(conversation_id, node_id)
         if result is None:
             raise HTTPException(status_code=404, detail="对话不存在")
-        run_manager.repository.delete_runs_for_deleted_nodes(
-            conversation_id, subtree_node_ids,
-        )
-        return {
-            "message": "节点已删除",
-            "deleted_node_id": result["deleted_node_id"],
-            "new_current_node_id": result["new_current_node_id"],
-            "parent_node_id": result["parent_node_id"],
-        }
+        schedule_conversation_cleanup(http_request.app)
+        return {"message": "节点已删除", **result}
     except HTTPException:
         raise
     except Exception as e:

@@ -199,7 +199,7 @@ function harness(run, tip = 'node-old') {
     currentConversationIdRef: { current: 'conv-1' },
     transcriptStateRef, shouldPatchRunIntoMainConversation, isPruneSummaryRun, getBranchNodeIds, applyTranscriptPatch,
     shouldRenderRunDraft: () => false,
-    setTranscriptItems(items) { renders.push(items); },
+    setRenderedTranscript(state) { renders.push(state.items); },
     requestAnimationFrame(callback) { frame = callback; return 1; },
     cancelAnimationFrame() { frame = null; },
     async loadTranscriptSnapshot(conversationId, nodeId) {
@@ -553,12 +553,14 @@ test('创建确认较晚或明确不聚焦时，不覆盖节点或对话选择',
 test('离开对话或清空节点选择时取消等待中的历史校准', () => {
   for (const currentConversation of [null, { id: 'conv-1' }]) {
     let cancelled = 0;
-    loadHook('useEffect', 'const transcriptState = transcriptStateRef.current;', {
-      currentConversation,
-      selectedBranchTipId: null,
+    const transcriptStateRef = { current: {} };
+    const loadTranscriptSnapshot = loadHook('useCallback', 'setRenderedTranscript(null);', {
       transcriptRequestCoordinatorRef: { current: { cancelActive() { cancelled += 1; } } },
-      transcriptStateRef: { current: {} },
-      setTranscriptItems() {}, setTranscriptError() {}, setTranscriptLoading() {}, setTranscriptHasOlder() {},
+      transcriptStateRef,
+      setRenderedTranscript() {}, setRequestError() {}, setRequestLoading() {},
+    });
+    loadHook('useEffect', 'const transcriptState = transcriptStateRef.current;', {
+      currentConversation, selectedBranchTipId: null, transcriptStateRef, loadTranscriptSnapshot,
     })();
     assert.equal(cancelled, 1);
   }

@@ -533,25 +533,9 @@ class ChatManager:
             return conversation.current_node_id
 
     async def delete_node(self, conversation_id: str, node_id: str) -> Optional[Dict[str, Optional[str]]]:
-        """删除节点及其子树（锁内 load-modify-save）。对话不存在返回 None。"""
+        """删除分支及关联历史，不加载消息内容。"""
         async with self._lock_for(conversation_id):
-            conversation = self.get_conversation(conversation_id)
-            if not conversation:
-                return None
-            node = conversation.nodes.get(node_id)
-            parent_id = node.get("parent_id") if node else None
-            conversation.del_node(node_id)
-            if self.chat_repository is not None:
-                self.chat_repository.delete_node(
-                    conversation_id,
-                    node_id,
-                    new_current_node_id=conversation.current_node_id,
-                )
-            return {
-                "deleted_node_id": node_id,
-                "new_current_node_id": conversation.current_node_id,
-                "parent_node_id": parent_id,
-            }
+            return self.chat_repository.delete_node(conversation_id, node_id)
 
     def _provider_for_model(self, model_id: Optional[str]) -> Optional[str]:
         if not model_id:

@@ -23,6 +23,15 @@ const conversationStorageKey = profileStorageKey(
 
 // loadTree 同 conversation 并发去重：in-flight Promise 共享，完成后清理（失败也清理以便重试）
 const loadTreeInFlight = new Map<string, Promise<void>>();
+const deleteInFlight = new Map<string, Promise<void>>();
+
+function deleteOnce(target: string, remove: () => Promise<void>): Promise<void> {
+  const pending = deleteInFlight.get(target);
+  if (pending) return pending;
+  const request = remove().finally(() => deleteInFlight.delete(target));
+  deleteInFlight.set(target, request);
+  return request;
+}
 
 interface ConversationState {
   conversations: Conversation[];
@@ -168,9 +177,10 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
           );
         },
 
-        deleteConversation: async (id) => {
-          const isCurrent = get().currentConversation?.id === id;
+        deleteConversation: (id) => deleteOnce(id, async () => {
           await conversationApi.delete(id);
+          const isCurrent = get().currentConversation?.id === id;
+          loadTreeInFlight.delete(id);
           set((state) => ({
             conversations: state.conversations.filter((c) => c.id !== id),
             currentConversation: isCurrent ? null : state.currentConversation,
@@ -178,10 +188,8 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
             currentNodeId: isCurrent ? null : state.currentNodeId,
             pendingScrollNodeId: isCurrent ? null : state.pendingScrollNodeId,
           }));
-          if (isCurrent) {
-            await useModelStore.getState().resetToDefault();
-          }
-        },
+          if (isCurrent) await useModelStore.getState().resetToDefault();
+        }),
 
         updateConversationTitle: async (id, title) => {
           await conversationApi.updateTitle(id, title);
@@ -259,11 +267,9 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
           set({ loading: true });
           try {
             await conversationApi.switchNode(currentConversation.id, nodeId);
-            const treeData = await conversationApi.getTree(currentConversation.id);
             if (get().currentConversation?.id !== currentConversation.id) return;
 
             set((state) => ({
-              treeData,
               currentNodeId: nodeId,
               currentConversation: state.currentConversation
                 ? { ...state.currentConversation, current_node_id: nodeId }
@@ -275,6 +281,8 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
               ),
               pendingScrollNodeId: nodeId,
             }));
+            loadTreeInFlight.delete(currentConversation.id);
+            await get().loadTree(currentConversation.id);
           } finally {
             set({ loading: false });
           }
@@ -361,45 +369,57 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
         },
 
         deleteNode: async (nodeId) => {
-          const { currentConversation } = get();
-          if (!currentConversation) return;
-          set({ loading: true });
-          try {
-            const result = await deleteNodeAllowingActiveRuns(currentConversation.id, nodeId);
-            const treeData = await conversationApi.getTree(currentConversation.id);
-            // await 期间用户可能已切走，避免把旧对话的删除结果写入新对话。
-            if (get().currentConversation?.id !== currentConversation.id) return;
-            const newCurrentNodeId = treeData.current_node_id || result.new_current_node_id;
+          const id = get().currentConversation?.id;
+          if (!id) return;
+          return deleteOnce(`${id}/${nodeId}`, async () => {
+            const { deleted_node_id, new_current_node_id } = await deleteNodeAllowingActiveRuns(id, nodeId);
+            // 删除成功前发出的树请求不能重新写回已删除的分支。
+            const invalidatedTree = loadTreeInFlight.delete(id);
+            const selected = get().currentConversation?.id === id;
+            const tree = selected ? get().treeData : null;
+            const removed = new Set([deleted_node_id]);
+            if (tree) {
+              const byId = new Map(tree.nodes.map((node) => [node.id, node]));
+              for (const removedId of removed) {
+                for (const childId of byId.get(removedId)?.children_ids ?? []) removed.add(childId);
+              }
+            }
             set((state) => ({
-              treeData,
-              currentNodeId: newCurrentNodeId,
-              currentConversation: state.currentConversation
-                ? { ...state.currentConversation, current_node_id: newCurrentNodeId }
-                : state.currentConversation,
               conversations: state.conversations.map((conversation) =>
-                conversation.id === currentConversation.id
-                  ? { ...conversation, current_node_id: newCurrentNodeId }
-                  : conversation
+                conversation.id === id ? { ...conversation, current_node_id: new_current_node_id } : conversation
               ),
+              ...(selected && state.currentConversation ? {
+                currentConversation: { ...state.currentConversation, current_node_id: new_current_node_id },
+                currentNodeId: new_current_node_id,
+                pendingScrollNodeId: state.pendingScrollNodeId && removed.has(state.pendingScrollNodeId)
+                  ? null : state.pendingScrollNodeId,
+                treeData: tree && !removed.has(tree.root_node_id) ? {
+                  ...tree,
+                  current_node_id: new_current_node_id,
+                  nodes: tree.nodes.filter((node) => !removed.has(node.id)).map((node) => ({
+                    ...node,
+                    children_ids: node.children_ids.filter((childId) => !removed.has(childId)),
+                    is_current: node.id === new_current_node_id,
+                  })),
+                } : null,
+              } : {}),
             }));
-          } finally {
-            set({ loading: false });
-          }
+            if (selected && new_current_node_id && (!tree || invalidatedTree)) {
+              void get().loadTree(id).catch(() => {});
+            }
+          });
         },
 
         loadTree: async (conversationId: string) => {
           const inFlight = loadTreeInFlight.get(conversationId);
           if (inFlight) return inFlight;
-          const request = (async () => {
-            try {
-              const data = await conversationApi.getTree(conversationId);
-              if (get().currentConversation?.id === conversationId) {
-                set({ treeData: data });
-              }
-            } finally {
-              loadTreeInFlight.delete(conversationId);
+          const request = conversationApi.getTree(conversationId).then((data) => {
+            if (loadTreeInFlight.get(conversationId) === request && get().currentConversation?.id === conversationId) {
+              set({ treeData: data });
             }
-          })();
+          }).finally(() => {
+            if (loadTreeInFlight.get(conversationId) === request) loadTreeInFlight.delete(conversationId);
+          });
           loadTreeInFlight.set(conversationId, request);
           return request;
         },

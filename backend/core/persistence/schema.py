@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS blobs (
   last_accessed_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS pending_blob_reclaims (
+  blob_id TEXT PRIMARY KEY REFERENCES blobs(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,

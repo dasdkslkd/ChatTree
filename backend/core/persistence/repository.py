@@ -11,6 +11,14 @@ from .database import SQLitePersistence
 
 
 _UNSET = object()
+_SUBTREE = """
+    WITH RECURSIVE subtree(id, parent_id, depth) AS (
+        SELECT id, parent_id, depth FROM nodes WHERE conversation_id = ? AND id = ?
+        UNION ALL
+        SELECT n.id, n.parent_id, n.depth FROM nodes AS n
+        JOIN subtree AS s ON n.parent_id = s.id WHERE n.conversation_id = ?
+    )
+"""
 
 
 class ChatRepository:
@@ -465,36 +473,65 @@ class ChatRepository:
             projected[node_id] = item
         return list(projected.values())
 
-    def delete_node(
-        self,
-        conversation_id: str,
-        node_id: str,
-        *,
-        new_current_node_id: str | None = None,
-    ) -> bool:
+    def descendant_node_ids(self, conversation_id: str, node_id: str) -> list[str]:
         with self.persistence.connect() as conn:
-            existing = conn.execute(
-                "SELECT id FROM nodes WHERE conversation_id = ? AND id = ?",
-                (conversation_id, node_id),
-            ).fetchone()
-            if existing is None:
-                return False
-            conn.execute(
+            return [str(row[0]) for row in conn.execute(
+                _SUBTREE + "SELECT id FROM subtree", (conversation_id, node_id, conversation_id),
+            )]
+
+    def delete_node(self, conversation_id: str, node_id: str) -> dict[str, str | None] | None:
+        with self.persistence.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conversation = conn.execute(
                 """
-                UPDATE conversations
-                SET current_node_id = ?,
-                    root_node_id = CASE WHEN root_node_id = ? THEN NULL ELSE root_node_id END,
-                    updated_at = strftime('%s', 'now')
-                WHERE id = ?
-                """,
-                (new_current_node_id, node_id, conversation_id),
-            )
-            conn.execute(
-                "DELETE FROM nodes WHERE conversation_id = ? AND id = ?",
-                (conversation_id, node_id),
-            )
-        self.persistence.reclaim_blobs()
-        return True
+                SELECT COALESCE(n.id, c.root_node_id) AS current_node_id
+                FROM conversations AS c
+                LEFT JOIN nodes AS n ON n.conversation_id = c.id AND n.id = c.current_node_id
+                WHERE c.id = ? AND c.deleted_at IS NULL
+                """, (conversation_id,),
+            ).fetchone()
+            if conversation is None:
+                return None
+            params = (conversation_id, node_id, conversation_id)
+            subtree = conn.execute(
+                _SUBTREE + "SELECT id, parent_id FROM subtree ORDER BY depth DESC", params,
+            ).fetchall()
+            current_node_id = conversation["current_node_id"]
+            parent_id = subtree[-1]["parent_id"] if subtree else None
+            if subtree:
+                # 节点被删除后，节点与运行的绑定会级联消失；必须先处理运行和附件引用。
+                bound_runs = """
+                    SELECT nr.run_id FROM subtree AS s
+                    JOIN node_runs AS nr ON nr.conversation_id = ? AND nr.node_id = s.id
+                    JOIN runs AS r ON r.id = nr.run_id AND r.committed_at IS NOT NULL
+                """
+                conn.execute(
+                    _SUBTREE + f"""
+                    INSERT OR IGNORE INTO pending_blob_reclaims (blob_id)
+                    SELECT blob_id FROM run_blob_refs WHERE run_id IN ({bound_runs})
+                    """, (*params, conversation_id),
+                )
+                conn.execute(
+                    _SUBTREE + f"DELETE FROM runs WHERE id IN ({bound_runs})",
+                    (*params, conversation_id),
+                )
+                if any(row["id"] == current_node_id for row in subtree):
+                    current_node_id = parent_id
+                conn.execute(
+                    """
+                    UPDATE conversations
+                    SET current_node_id = ?,
+                        root_node_id = CASE WHEN root_node_id = ? THEN NULL ELSE root_node_id END,
+                        updated_at = strftime('%s', 'now')
+                    WHERE id = ?
+                    """, (current_node_id, node_id, conversation_id),
+                )
+                conn.executemany("DELETE FROM nodes WHERE id = ?", [(row["id"],) for row in subtree])
+            return {
+                "deleted_node_id": node_id,
+                "new_current_node_id": current_node_id,
+                "parent_node_id": parent_id,
+            }
 
     def ensure_branch(
         self,
