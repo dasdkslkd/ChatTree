@@ -1,12 +1,96 @@
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from pathlib import Path
 from typing import Literal, Optional
 
 
 CommandBehavior = Literal["allow", "ask", "deny"]
+
+
+# Recognize simple PowerShell statements without evaluating model-supplied code.
+_POWERSHELL_TOKEN = re.compile(
+    r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|<\#|\r\n"""
+    r"""|[\r\n;=(){}\[\]&|<>"'#]|[^\s;=(){}\[\]&|<>"'#]+"""
+)
+
+
+def without_windows_launch_paths(command: str) -> str:
+    """Mask installed executables used as command heads, not as file operands."""
+    if os.name != "nt" or ".exe" not in command.lower():
+        return command
+    if re.search(r"""[`\x00\u2018-\u201f]|--%|@['"]|\$\(""", command):
+        return command
+
+    tokens = list(_POWERSHELL_TOKEN.finditer(command))
+    statement_starts = []
+    closing = []
+    at_start = True
+    separators = {";", "\n", "\r", "\r\n"}
+    for index, token in enumerate(tokens):
+        value = token[0]
+        if value in {"#", "<#", "'", '"'}:
+            return command
+        if not closing and value in separators:
+            at_start = True
+        elif at_start:
+            statement_starts.append(index)
+            at_start = False
+        if value in {"(", "[", "{"}:
+            closing.append({"(": ")", "[": "]", "{": "}"}[value])
+        elif value in {")", "]", "}"} and (not closing or closing.pop() != value):
+            return command
+    if closing or not statement_starts:
+        return command
+
+    launch_heads = []
+    for index in statement_starts:
+        explicit_call = tokens[index][0] == "&"
+        head_index = index + int(explicit_call)
+        if head_index < len(tokens):
+            head = tokens[head_index]
+            if (explicit_call or not head[0].startswith(("'", '"', "$"))) and (
+                head.end() == len(command) or command[head.end()].isspace() or command[head.end()] == ";"
+            ):
+                launch_heads.append(head)
+
+    candidates = list(launch_heads)
+    first = statement_starts[0]
+    if len(tokens) > first + 3 and (variable := re.fullmatch(r"\$(\w+)", tokens[first][0])):
+        equals, literal, end = tokens[first + 1:first + 4]
+        if equals[0] == "=" and literal[0].startswith(("'", '"')) and end[0] in separators:
+            name = variable[1]
+            launches = {head.start() + 1 for head in launch_heads if head[0].casefold() == variable[0].casefold()}
+            # Any other reference (even inside an expandable string) may use the path as data.
+            references = {
+                match.start() for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", command, re.IGNORECASE)
+                if not literal.start() <= match.start() < literal.end()
+            }
+            if launches and references == launches | {tokens[first].start() + 1}:
+                candidates.append(literal)
+
+    program_dirs = tuple(
+        Path(directory).resolve()
+        for key in ("ProgramFiles", "ProgramFiles(x86)")
+        if (directory := os.environ.get(key))
+    )
+    for token in sorted(candidates, key=lambda item: item.start(), reverse=True):
+        value = token[0]
+        if value.startswith(("'", '"')):
+            quote = value[0]
+            value = value[1:-1].replace(quote * 2, quote)
+            if quote == '"' and "$" in value:
+                continue
+        path = Path(value)
+        if path.is_absolute() and path.suffix.lower() == ".exe":
+            resolved = path.resolve()
+            if any(root in resolved.parents for root in program_dirs) and resolved.is_file():
+                start, end = token.span()
+                command = command[:start] + " " * (end - start) + command[end:]
+    return command
 
 
 @dataclass(frozen=True)

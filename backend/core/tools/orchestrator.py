@@ -16,7 +16,7 @@ from backend.core.config.types import Message, Role
 from backend.core.runs import RunManager
 from backend.core.runs.events import canonical_run_event
 from backend.core.tools.security.approval import ApprovalManager, ApprovalRequest
-from backend.core.tools.security.command_policy import CommandPolicy
+from backend.core.tools.security.command_policy import CommandPolicy, without_windows_launch_paths
 from backend.core.tools.security.logical_sandbox import LogicalSandbox, SandboxViolation, is_system_sensitive_path
 from backend.core.tools.security.permissions import (
     PermissionContext,
@@ -456,6 +456,8 @@ def _direct_operation_targets(
     arguments: Dict[str, Any],
     workspace: Optional[Dict[str, Any]],
 ) -> list[Path]:
+    if tool_name == "shell" and isinstance(command := arguments.get("command"), str):
+        arguments = {**arguments, "command": without_windows_launch_paths(command)}
     base = Path(_resolve_workspace_target(arguments.get("cwd") or ".", workspace)).resolve()
     targets = [base] if "cwd" in arguments else []
 

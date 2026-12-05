@@ -1,6 +1,8 @@
 """运行中的权限选择同时影响工具审批、后续调用和持久化结果。"""
 import json
 import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -88,6 +90,49 @@ def test_mode_change_keeps_system_sensitive_approval(http_v3_runtime, monkeypatc
     runtime.client.post(f"/api/v1/runs/{run['run_id']}/stop")
     _wait_finished(runtime, run["run_id"])
     assert not any(item["record_type"] == "tool_execution_started" for item in _records(runtime, run["run_id"]))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows PowerShell")
+def test_mode_change_distinguishes_installed_program_from_file_target(http_v3_runtime, monkeypatch):
+    runtime = http_v3_runtime
+    executable = Path(sys.executable).resolve()
+    monkeypatch.setenv("ProgramFiles", str(executable.parent))
+    literal = "'" + str(executable).replace("'", "''") + "'"
+    launch = f"$app = {literal}; & $app --version"
+    direct_launch = f"& {literal} --version"
+    use_as_file = f"{launch}; Get-Item -LiteralPath $app"
+    scenario = "test_live_installed_program"
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("shell", json.dumps({"command": launch})), Finish("tool_calls")],
+        1: [ToolCall("shell", json.dumps({"command": direct_launch})), Finish("tool_calls")],
+        2: [ToolCall("shell", json.dumps({"command": use_as_file})), Finish("tool_calls")],
+    })
+    conversation = _create_conversation(runtime)
+    run = _start_run(runtime, conversation, scenario, scenario, permission_mode="ask_always")
+    run_id = run["run_id"]
+    pending = _wait_value(lambda: runtime.approval_manager.list_pending(conversation["id"]))[0]
+    response = runtime.client.patch(f"/api/v1/runs/{run_id}/permission-mode", json={"permission_mode": "full_allow"})
+    assert response.status_code == 200
+
+    def records_after_file_approval():
+        records = _records(runtime, run_id)
+        if any(item["record_type"] == "tool_approval" and item["phase"] == "requested"
+               and item["approval_id"] != pending["id"] for item in records):
+            return records
+
+    records = _wait_value(records_after_file_approval)
+    approvals = [item for item in records if item["record_type"] == "tool_approval"]
+    assert [item["phase"] for item in approvals] == ["requested", "resolved", "requested"]
+    assert approvals[1]["decision"] == "approved"
+    calls = [call for item in records for call in item.get("tool_calls", [])]
+    assert [item["ref"] for item in records if item["record_type"] == "tool_execution_started"] == [
+        calls[0]["ref"], calls[1]["ref"],
+    ]
+    assert approvals[2]["ref"] == calls[2]["ref"]
+    results = [json.loads(item["output"]) for item in records if item["record_type"] == "tool_result_committed"]
+    assert len(results) == 2 and all(result["stdout"].startswith("Python ") for result in results)
+    assert runtime.client.post(f"/api/v1/runs/{run_id}/stop").status_code == 200
+    _wait_finished(runtime, run_id)
 
 
 def test_goal_continuations_keep_changed_permission(http_v3_runtime, monkeypatch):
