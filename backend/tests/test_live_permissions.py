@@ -98,14 +98,21 @@ def test_mode_change_distinguishes_installed_program_from_file_target(http_v3_ru
     executable = Path(sys.executable).resolve()
     monkeypatch.setenv("ProgramFiles", str(executable.parent))
     literal = "'" + str(executable).replace("'", "''") + "'"
-    launch = f"$app = {literal}; & $app --version"
+    binding = f"$app = {literal}"
+    launch = f"{binding}; $label = 'sample-app-profile'; & $app --version"
     direct_launch = f"& {literal} --version"
+    start_process = (
+        f"{binding}\n$argsText = @'\n--version\n'@\n"
+        "$proc = Start-Process -NoNewWindow -FilePath $app -ArgumentList $argsText -Wait -PassThru\n"
+        "exit $proc.ExitCode"
+    )
     use_as_file = f"{launch}; Get-Item -LiteralPath $app"
     scenario = "test_live_installed_program"
     monkeypatch.setitem(SCENARIOS, scenario, {
         0: [ToolCall("shell", json.dumps({"command": launch})), Finish("tool_calls")],
         1: [ToolCall("shell", json.dumps({"command": direct_launch})), Finish("tool_calls")],
-        2: [ToolCall("shell", json.dumps({"command": use_as_file})), Finish("tool_calls")],
+        2: [ToolCall("shell", json.dumps({"command": start_process})), Finish("tool_calls")],
+        3: [ToolCall("shell", json.dumps({"command": use_as_file})), Finish("tool_calls")],
     })
     conversation = _create_conversation(runtime)
     run = _start_run(runtime, conversation, scenario, scenario, permission_mode="ask_always")
@@ -125,12 +132,13 @@ def test_mode_change_distinguishes_installed_program_from_file_target(http_v3_ru
     assert [item["phase"] for item in approvals] == ["requested", "resolved", "requested"]
     assert approvals[1]["decision"] == "approved"
     calls = [call for item in records for call in item.get("tool_calls", [])]
+    assert len(calls) == 4
     assert [item["ref"] for item in records if item["record_type"] == "tool_execution_started"] == [
-        calls[0]["ref"], calls[1]["ref"],
+        call["ref"] for call in calls[:-1]
     ]
-    assert approvals[2]["ref"] == calls[2]["ref"]
+    assert approvals[2]["ref"] == calls[-1]["ref"]
     results = [json.loads(item["output"]) for item in records if item["record_type"] == "tool_result_committed"]
-    assert len(results) == 2 and all(result["stdout"].startswith("Python ") for result in results)
+    assert len(results) == 3 and all(result["stdout"].startswith("Python ") for result in results)
     assert runtime.client.post(f"/api/v1/runs/{run_id}/stop").status_code == 200
     _wait_finished(runtime, run_id)
 

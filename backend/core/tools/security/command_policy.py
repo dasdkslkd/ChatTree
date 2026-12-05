@@ -13,27 +13,32 @@ CommandBehavior = Literal["allow", "ask", "deny"]
 
 # Recognize simple PowerShell statements without evaluating model-supplied code.
 _POWERSHELL_TOKEN = re.compile(
-    r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|<\#|\r\n"""
+    r"""(?m:@(?P<quote>['"])[ \t]*\r?\n[\s\S]*?^(?P=quote)@)|@['"]"""
+    r"""|'(?:[^']|'')*'|"(?:[^"]|"")*"|<\#|\r\n"""
     r"""|[\r\n;=(){}\[\]&|<>"'#]|[^\s;=(){}\[\]&|<>"'#]+"""
 )
+_POWERSHELL_VARIABLE = re.compile(r"\$(\w+)")
 
 
 def without_windows_launch_paths(command: str) -> str:
-    """Mask installed executables used as command heads, not as file operands."""
+    """Mask installed executables used to launch processes, not as file operands."""
     if os.name != "nt" or ".exe" not in command.lower():
         return command
-    if re.search(r"""[`\x00\u2018-\u201f]|--%|@['"]|\$\(""", command):
+    if re.search(r"""[`\x00\u2018-\u201f]|--%|\$\(""", command):
         return command
 
     tokens = list(_POWERSHELL_TOKEN.finditer(command))
     statement_starts = []
+    top_level = set()
     closing = []
     at_start = True
     separators = {";", "\n", "\r", "\r\n"}
     for index, token in enumerate(tokens):
         value = token[0]
-        if value in {"#", "<#", "'", '"'}:
+        if value in {"#", "<#", "'", '"', "@'", '@"'}:
             return command
+        if not closing:
+            top_level.add(index)
         if not closing and value in separators:
             at_start = True
         elif at_start:
@@ -46,30 +51,53 @@ def without_windows_launch_paths(command: str) -> str:
     if closing or not statement_starts:
         return command
 
-    launch_heads = []
+    launch_operands = []
     for index in statement_starts:
-        explicit_call = tokens[index][0] == "&"
-        head_index = index + int(explicit_call)
-        if head_index < len(tokens):
-            head = tokens[head_index]
-            if (explicit_call or not head[0].startswith(("'", '"', "$"))) and (
-                head.end() == len(command) or command[head.end()].isspace() or command[head.end()] == ";"
-            ):
-                launch_heads.append(head)
+        head = tokens[index][0]
+        # A process launch may be a statement or the right-hand side of an assignment.
+        assigned = _POWERSHELL_VARIABLE.fullmatch(head) and index + 1 < len(tokens) and tokens[index + 1][0] == "="
+        head_index = index + (2 if assigned else 0)
+        if head_index >= len(tokens):
+            continue
+        head = tokens[head_index][0]
+        if head.casefold() in {"start-process", r"microsoft.powershell.management\start-process"}:
+            file_operands = []
+            for offset in range(head_index + 1, len(tokens)):
+                if offset not in top_level:
+                    continue
+                value = tokens[offset][0]
+                if value in separators or value in {"|", "&", "<", ">"}:
+                    break
+                if value.casefold() == "-filepath":
+                    file_operands.append(offset + 1)
+            if len(file_operands) != 1:
+                continue
+            operand_index = file_operands[0]
+        elif head == "&":
+            operand_index = head_index + 1
+        elif not assigned and not head.startswith(("'", '"', "$")):
+            operand_index = head_index
+        else:
+            continue
+        if operand_index < len(tokens):
+            operand = tokens[operand_index]
+            if operand.end() == len(command) or command[operand.end()].isspace() or command[operand.end()] == ";":
+                launch_operands.append(operand)
 
-    candidates = list(launch_heads)
+    candidates = list(launch_operands)
     first = statement_starts[0]
-    if len(tokens) > first + 3 and (variable := re.fullmatch(r"\$(\w+)", tokens[first][0])):
+    if len(tokens) > first + 3 and (variable := _POWERSHELL_VARIABLE.fullmatch(tokens[first][0])):
         equals, literal, end = tokens[first + 1:first + 4]
         if equals[0] == "=" and literal[0].startswith(("'", '"')) and end[0] in separators:
             name = variable[1]
-            launches = {head.start() + 1 for head in launch_heads if head[0].casefold() == variable[0].casefold()}
-            # Any other reference (even inside an expandable string) may use the path as data.
-            references = {
-                match.start() for match in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", command, re.IGNORECASE)
-                if not literal.start() <= match.start() < literal.end()
-            }
-            if launches and references == launches | {tokens[first].start() + 1}:
+            launches = {token.start() for token in launch_operands if token[0].casefold() == variable[0].casefold()}
+            # Match variable syntax, not incidental words in arguments such as profile names.
+            reference = re.compile(rf"(?:[$@]\{{?(?:\w+:)?|variable:){re.escape(name)}(?!\w)", re.IGNORECASE)
+            if launches and not any(
+                token.start() not in launches
+                and (reference.search(token[0]) or token[0].strip("'\"").casefold() == name.casefold())
+                for token in tokens[first + 3:]
+            ):
                 candidates.append(literal)
 
     program_dirs = tuple(
