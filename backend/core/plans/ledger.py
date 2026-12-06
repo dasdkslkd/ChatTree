@@ -194,6 +194,12 @@ class PlanLedger:
             record = self._repository.get_plan(conversation_id, plan_id)
             return self._session_from_record(record) if record else None
 
+    async def cancel_pending_approval(self, conversation_id: str, node_id: str) -> None:
+        async with self._lock:
+            record = self._repository.get_active_or_awaiting(conversation_id, node_id)
+            if record is not None and record["status"] == PlanStatus.AWAITING_APPROVAL.value:
+                self._repository.cancel_pending_approval(conversation_id, record["plan_id"])
+
     async def get_active_or_awaiting(
         self, conversation_id: str, node_id: Optional[str] = None,
     ) -> Optional[PlanSession]:

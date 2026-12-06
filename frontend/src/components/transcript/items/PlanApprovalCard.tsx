@@ -6,6 +6,7 @@ import type { PlanApprovalItem, TranscriptPlanActionHandler, TranscriptPlanRejec
 function statusLabel(status: string | null | undefined, pending: string | null): string {
   if (status === 'approved') return '已批准';
   if (status === 'rejected') return '已要求修改';
+  if (status === 'cancelled') return '已取消';
   if (status === 'superseded') return '已被替代';
   if (pending === 'approve') return '实现中';
   if (pending === 'reject') return '修改中';

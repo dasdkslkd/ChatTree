@@ -13,7 +13,6 @@ import { ToolCallCard } from './items/ToolCallRenderer';
 const PROCESS_ITEM_TYPES = new Set<TranscriptItem['type']>([
   'assistant_process',
   'plan_question',
-  'plan_approval',
   'tool_approval',
   'task_notification',
 ]);

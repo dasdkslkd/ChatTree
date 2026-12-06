@@ -173,6 +173,13 @@ function testPruneSummaryHasItsOwnExpandableMarkerOutsideProcessFold() {
   assert.equal(list.transcriptRows(running, {})[1].item.id, 'live', '尚无过程块时继续复用思考中状态');
   running[0].items[0].status = 'complete';
   assert.equal(list.transcriptRows(running, {})[0].expanded, false);
+  const plan = { id: 'plan', type: 'plan_approval', node_id: 'n', run_id: 'r', status: 'awaiting_approval' };
+  for (const status of ['running', 'complete']) {
+    const process = { id: 'with-plan', type: 'assistant_process', node_id: 'n', run_id: 'r', status };
+    const groups = list.groupTranscriptItems([process, plan], []);
+    const collapsed = list.transcriptRows(groups, { [`fold:with-plan:${status === 'running'}`]: false });
+    assert.deepEqual(collapsed.map(row => row.key), ['fold:with-plan', plan.id], '待审批的计划不随处理过程收起');
+  }
   const distinctRuns = list.groupTranscriptItems([
     ...compactGroups[0].items,
     { id: 'next-run-process', type: 'assistant_process', node_id: item.node_id, run_id: 'another-run' },

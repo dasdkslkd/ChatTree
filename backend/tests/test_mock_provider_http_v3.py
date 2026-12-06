@@ -725,6 +725,48 @@ def test_plan_feedback_pauses_revises_and_approves_current_submission(http_v3_ru
     assert runtime.mock_state.errors == 0
 
 
+def test_explicit_permission_change_cancels_pending_plan_and_persists_mode(http_v3_runtime, monkeypatch):
+    from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall
+    from backend.core.tools.plan_tools import register_plan_tools
+
+    runtime = http_v3_runtime
+    register_plan_tools(runtime.tool_manager, runtime.app.state.plan_ledger)
+    scenario = "test_plan_permission_change"
+    runtime.mock_state.config["script"] = scenario
+    monkeypatch.setitem(SCENARIOS, scenario, {
+        0: [ToolCall("enter_plan_mode"), Finish("tool_calls")],
+        1: [ToolCall("exit_plan_mode", json.dumps({"plan": "先实现批量导出"})), Finish("tool_calls")],
+    })
+    conversation = _create_conversation(runtime, "切换权限后继续对话")
+    cid = conversation["id"]
+    plan_url = f"/api/v1/conversations/{cid}/plans"
+    submitted = _start_run(runtime, conversation, "先拟方案", "submit-plan", permission_mode="auto_approve")
+    assert _wait_finished(runtime, submitted["run_id"])["status"] == "completed"
+    pending = runtime.client.get(f"{plan_url}/current").json()["plan"]
+    assert pending["status"] == "awaiting_approval"
+
+    monkeypatch.setitem(SCENARIOS, scenario, {0: [Content("回复当前问题。"), Finish("stop")]})
+    parent_id = submitted["target_node_id"]
+    for key, mode in [("switch-mode", "modify_only"), ("inherit-mode", None)]:
+        run = _start_run(runtime, conversation, "继续讨论用法", key, parent_node_id=parent_id, permission_mode=mode)
+        finished = _wait_finished(runtime, run["run_id"])
+        parent_id = run["target_node_id"]
+        assert finished["status"] == "completed"
+        assert finished["metadata"]["permission_mode"] == "modify_only"
+        assert _records(runtime, run["run_id"])[0]["context"]["permission_mode"] == "modify_only"
+        request = runtime.mock_state.requests[-1]
+        assert "Plan mode is waiting for user input" not in str(request["messages"])
+        assert {"edit", "shell"} <= {tool["function"]["name"] for tool in request["tools"]}
+        assert runtime.client.get(f"{plan_url}/current").json()["plan"] is None
+
+    items = TranscriptAssembler(runtime.persistence).snapshot(cid, parent_id)["items"]
+    card = next(item for item in items if item["type"] == "plan_approval")
+    assert (card["plan_id"], card["status"], card["plan"]) == (pending["plan_id"], "cancelled", "先实现批量导出")
+    stale = runtime.client.post(f"{plan_url}/{card['plan_id']}/approve", json={"tool_call_id": card["tool_call_id"]})
+    assert stale.status_code == 400
+    assert runtime.mock_state.stream_request_count == 4
+
+
 @pytest.mark.parametrize("pause_tool", ["ask_user_question", "exit_plan_mode"])
 def test_pending_plan_is_scoped_to_its_branch(http_v3_runtime, monkeypatch, pause_tool):
     from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall

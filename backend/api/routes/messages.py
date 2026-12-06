@@ -826,6 +826,14 @@ async def _start_message_run(
         )
 
         async def bootstrap(run: RunRecord) -> asyncio.Task[Any]:
+            if (
+                run.kind == RunKind.CHAT
+                and body.tool_permission_mode not in (None, "")
+                and tool_permission_mode not in {"default", "plan"}
+                and not (metadata or {}).get("trigger")
+                and chat_manager.plan_ledger is not None
+            ):
+                await chat_manager.plan_ledger.cancel_pending_approval(conversation_id, body.parent_node_id)
             if slash_result.kind == SlashDispatchKind.DIRECT_RESPONSE:
                 producer = (
                     _produce_prune_summary(

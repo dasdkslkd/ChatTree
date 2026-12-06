@@ -231,6 +231,17 @@ class SQLitePlanRepository:
             ).fetchone()
         return self._plan_from_row(row) if row is not None else None
 
+    def cancel_pending_approval(self, conversation_id: str, plan_id: str) -> None:
+        with self.persistence.connect() as conn:
+            conn.execute(
+                """
+                UPDATE plans
+                SET status = 'cancelled', updated_at = ?
+                WHERE conversation_id = ? AND id = ? AND status = 'awaiting_approval'
+                """,
+                (time(), conversation_id, plan_id),
+            )
+
     def get_active_or_awaiting(self, conversation_id: str, node_id: str | None = None) -> dict[str, Any] | None:
         placeholders = ",".join("?" for _ in ACTIVE_PLAN_STATUS_VALUES)
         with self.persistence.connect() as conn:

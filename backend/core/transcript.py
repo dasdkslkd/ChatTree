@@ -1267,8 +1267,8 @@ class TranscriptAssembler:
         if status == "awaiting_approval" and plan is not None:
             if plan.get("exit_tool_call_id") != call["id"]:
                 status = "superseded"
-            elif plan.get("status") == "approved":
-                status = "approved"
+            elif plan.get("status") in {"approved", "cancelled"}:
+                status = plan["status"]
         return {
             "type": "plan_approval",
             "id": f"plan-approval:{call['id']}",

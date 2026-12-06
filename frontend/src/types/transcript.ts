@@ -104,7 +104,7 @@ export interface PlanApprovalItem extends TranscriptItemBase {
   run_id: NullableId;
   plan_id: string;
   tool_call_id: string;
-  status: 'awaiting_approval' | 'approved' | 'rejected' | 'superseded';
+  status: 'awaiting_approval' | 'approved' | 'rejected' | 'cancelled' | 'superseded';
   plan: string;
   feedback: string | null;
 }

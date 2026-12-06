@@ -86,10 +86,13 @@ test('计划卡片直接提交批注，等待期间禁用操作，历史卡片�
   tree = render({ planActionPending: 'reject' });
   assert.equal(find(tree, element => element.type === 'textarea').props.disabled, true);
   assert.equal(button(tree, '提交修改意见').props.disabled, true);
-  for (const status of ['rejected', 'approved', 'superseded']) {
+  for (const status of ['rejected', 'approved', 'cancelled', 'superseded']) {
     tree = render({ item: { ...item, status, feedback: '只保留最小实现' } });
     assert.equal(find(tree, element => element.type === 'textarea'), null);
     assert.equal(button(tree, '接受计划'), null);
     assert.equal(button(tree, '提交修改意见'), null);
+    if (status === 'cancelled') {
+      assert.ok(find(tree, element => element.type === 'span' && element.props.children[1] === '已取消'));
+    }
   }
 });
