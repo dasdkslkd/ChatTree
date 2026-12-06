@@ -635,11 +635,12 @@ def test_generated_conversation_title_is_independent_and_only_fills_an_untitled_
     client = runtime.client
     # 独立的标题供应商可使用本地接口和非智谱模型，无需密钥。
     provider_id = "local-titles"
-    model_id = "kimi-k2.6" if change == "rename" else "small-title-model"
+    model_id = {"rename": "kimi-k2.6", "delete": "gpt-5.4"}.get(change, "small-title-model")
     cfg.data["provider"][provider_id] = {
         **cfg.data["provider"]["mock"], "name": "标题模型", "models": [model_id], "api_key": "",
+        "api_format": "openai_chat_completions",
     }
-    selection = {"provider_id": provider_id, "model_id": model_id}
+    selection = {"enabled": True, "provider_id": provider_id, "model_id": model_id}
     response = client.put("/api/v1/config", json={"conversation_title_model": selection})
     assert response.status_code == 200
     assert client.get("/api/v1/config").json()["conversation_title_model"] == selection
@@ -654,6 +655,7 @@ def test_generated_conversation_title_is_independent_and_only_fills_an_untitled_
 
     async def gate_title(*args, **kwargs):
         assert kwargs["thinking_enabled"] is (False if model_id == "kimi-k2.6" else None)
+        assert kwargs["reasoning_effort"] == ("low" if model_id == "gpt-5.4" else None)
         async with aclosing(generate_stream(*args, **kwargs)) as stream:
             async for chunk in stream:
                 if chunk["status"] == StreamStatus.COMPLETE or (
@@ -695,13 +697,20 @@ def test_generated_conversation_title_is_independent_and_only_fills_an_untitled_
     else:
         assert response.json()["title"] == ("用户命名" if change == "rename" else expected)
 
-    # 切换为不存在的模型不能破坏已保存的组合；关闭则一并清除两项。
+    # 切换为不存在的模型不能破坏已保存的组合；关闭后仍保留两项，且不请求上游。
     if change == "none" and source == "test1":
         invalid = {"provider_id": provider_id, "model_id": "unconfigured-model"}
         assert client.put("/api/v1/config", json={"conversation_title_model": invalid}).status_code == 400
         assert client.get("/api/v1/config").json()["conversation_title_model"] == selection
-        assert client.put("/api/v1/config", json={"conversation_title_model": None}).status_code == 200
-        assert Config(runtime.app.state.config_manager.config_path).data["conversation_title_model"] is None
+        disabled = {**selection, "enabled": False}
+        assert client.put("/api/v1/config", json={"conversation_title_model": disabled}).status_code == 200
+        assert Config(runtime.app.state.config_manager.config_path).data["conversation_title_model"] == disabled
+        unnamed = _create_conversation(runtime, title="")
+        response = client.post(f"/api/v1/conversations/{unnamed['id']}/title/generate", json={"content": "仅保存输入开头"})
+        assert response.json() == {"title": "仅保存输入开头"}
+        assert len([call for call in runtime.mock_state.snapshot()["requests"] if call["model"] == model_id]) == 1
+        assert client.put("/api/v1/config", json={"conversation_title_model": selection}).status_code == 200
+        assert client.get("/api/v1/config").json()["conversation_title_model"] == selection
 
 
 def _stream_events(runtime, run_id: str, *, from_revision: int = 0) -> list[dict]:

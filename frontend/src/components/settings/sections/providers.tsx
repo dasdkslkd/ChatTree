@@ -7,10 +7,7 @@ import { TextTooltip } from '@/components/ui/text-tooltip';
 import {
   Select,
   SelectContent,
-  SelectGroup,
   SelectItem,
-  SelectLabel,
-  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
@@ -28,7 +25,6 @@ import { toast } from '@/utils/toast';
 import { configApi, type SubscriptionLoginHandle } from '@/api/config';
 import { getApiErrorMessage } from '@/api/errors';
 import { useModelStore } from '@/store/modelStore';
-import { getConversationTitleModel } from '@/types/model';
 import type {
   ConfigData,
   ContextWindowLimit,
@@ -175,12 +171,7 @@ export function ProvidersSection() {
     }
   };
 
-  const handleTitleModelChange = async (value: string) => {
-    let selection: ConversationTitleModel | null = null;
-    if (value !== 'off') {
-      const [provider_id, model_id] = JSON.parse(value) as [string, string];
-      selection = { provider_id, model_id };
-    }
+  const handleTitleModelChange = async (selection: ConversationTitleModel) => {
     setSavingTitleModel(true);
     try {
       await configApi.update({ conversation_title_model: selection });
@@ -351,7 +342,7 @@ export function ProvidersSection() {
     if (!config || editSaving) return;
     const provider = config.provider?.[providerId];
     if (!provider) return;
-    const titleModel = getConversationTitleModel(config);
+    const titleModel = config.conversation_title_model;
     const snapshot = {
       id: providerId,
       config: {
@@ -363,7 +354,8 @@ export function ProvidersSection() {
         ...(config.default_provider === providerId
           ? { default_provider: config.default_provider, default_model: config.default_model }
           : {}),
-        ...(titleModel?.provider_id === providerId
+        ...(titleModel?.provider_id === providerId && provider.enabled
+          && (!titleModel.model_id || provider.models?.includes(titleModel.model_id))
           ? { conversation_title_model: titleModel }
           : {}),
       },
@@ -590,8 +582,11 @@ export function ProvidersSection() {
 
   const enabledProviders = getEnabledProviders();
   const titleProviders = enabledProviders.filter((id) => config?.provider[id]?.models?.length);
-  const titleModel = getConversationTitleModel(config);
-  const titleModelUnavailable = Boolean(config?.conversation_title_model && !titleModel);
+  const titleSettings = config?.conversation_title_model ?? { enabled: false, provider_id: null, model_id: null };
+  const titleProviderId = titleSettings.provider_id && titleProviders.includes(titleSettings.provider_id)
+    ? titleSettings.provider_id : '';
+  const titleModels = titleProviderId ? config?.provider[titleProviderId].models ?? [] : [];
+  const titleModelId = titleSettings.model_id && titleModels.includes(titleSettings.model_id) ? titleSettings.model_id : '';
   const providerIds = config ? Object.keys(config.provider) : [];
   const defaultProviderModels = config?.default_provider ? getVisibleProviderModels(config.default_provider) : [];
   const defaultMeta = config?.default_provider
@@ -724,41 +719,61 @@ export function ProvidersSection() {
             </div>
           )}
           <div className="grid gap-3 border-t border-[var(--border)] pt-3 md:grid-cols-3">
-            <div className="min-w-0 space-y-2 md:col-span-2">
-              <Label htmlFor="conversation-title-model" className="text-sm" style={{ color: 'var(--fg-85)' }}>自动生成对话标题</Label>
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="conversation-title-enabled" className="text-sm">自动生成对话标题</Label>
               <Select
-                value={titleModel ? JSON.stringify([titleModel.provider_id, titleModel.model_id])
-                  : titleModelUnavailable ? 'unavailable' : 'off'}
+                value={titleSettings.enabled ? 'on' : 'off'}
                 disabled={savingTitleModel || !config}
-                onValueChange={handleTitleModelChange}
+                onValueChange={value => handleTitleModelChange({ ...titleSettings, enabled: value === 'on' })}
               >
-                <SelectTrigger id="conversation-title-model" className="w-full">
-                  <SelectValue>
-                    {titleModel ? `${getProviderDisplayName(titleModel.provider_id)} / ${titleModel.model_id}`
-                      : titleModelUnavailable ? '已选模型不可用' : '关闭 · 使用输入开头'}
-                  </SelectValue>
+                <SelectTrigger id="conversation-title-enabled" className="w-full">
+                  <SelectValue />
                 </SelectTrigger>
                 <SelectContent position="popper" align="start">
-                  <SelectItem value="off">关闭 · 使用输入开头</SelectItem>
-                  {titleModelUnavailable && <SelectItem value="unavailable" disabled>已选模型不可用</SelectItem>}
-                  {titleProviders.length > 0 && <SelectSeparator />}
+                  <SelectItem value="on">开启</SelectItem>
+                  <SelectItem value="off">关闭</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="conversation-title-provider" className="text-sm">标题供应商</Label>
+              <Select
+                value={titleProviderId}
+                disabled={savingTitleModel || titleProviders.length === 0}
+                onValueChange={provider_id => handleTitleModelChange({ ...titleSettings, provider_id, model_id: null })}
+              >
+                <SelectTrigger id="conversation-title-provider" className="w-full">
+                  <SelectValue placeholder={titleSettings.provider_id ? '原供应商不可用' : '选择供应商'} />
+                </SelectTrigger>
+                <SelectContent position="popper" align="start">
                   {titleProviders.map((id) => (
-                    <SelectGroup key={id}>
-                      <SelectLabel>{getProviderDisplayName(id)}</SelectLabel>
-                      {config?.provider[id].models.map((model) => (
-                        <SelectItem key={model} value={JSON.stringify([id, model])}>{model}</SelectItem>
-                      ))}
-                    </SelectGroup>
+                    <SelectItem key={id} value={id}>{getProviderDisplayName(id)}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
-            <p className="self-end text-xs leading-relaxed" style={{ color: 'var(--fg-tertiary)' }}>
-              {titleProviders.length > 0
-                ? (titleModelUnavailable
-                  ? '已选标题模型不可用，请重新选择。'
-                  : '只向所选模型发送首条任务文本，不发送附件或历史。')
-                : '请先启用一个已配置模型的供应商。'}
+            <div className="min-w-0 space-y-2">
+              <Label htmlFor="conversation-title-model" className="text-sm">标题模型</Label>
+              <Select
+                value={titleModelId}
+                disabled={savingTitleModel || titleModels.length === 0}
+                onValueChange={model_id => handleTitleModelChange({ ...titleSettings, model_id })}
+              >
+                <SelectTrigger id="conversation-title-model" className="w-full">
+                  <SelectValue placeholder={!titleProviderId ? '先选择供应商' : titleSettings.model_id ? '原模型不可用' : '选择模型'} />
+                </SelectTrigger>
+                <SelectContent position="popper" align="start">
+                  {titleModels.map((model) => (
+                    <SelectItem key={model} value={model}>{model}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <p className="text-xs leading-relaxed md:col-span-3" style={{ color: 'var(--fg-tertiary)' }}>
+              {titleProviders.length === 0 ? '请先启用一个已配置模型的供应商。'
+                : !titleSettings.enabled ? '关闭时使用输入开头，保留已选供应商和模型。'
+                : !titleModelId ? '选定供应商和模型后生效；选好前使用输入开头。'
+                : '只发送首条任务文本。优先关闭思考，不支持关闭时使用最低可用强度。'}
             </p>
           </div>
         </div>

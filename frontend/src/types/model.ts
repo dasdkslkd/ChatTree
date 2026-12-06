@@ -269,15 +269,16 @@ export interface ProjectSettingsResponse {
 }
 
 export interface ConversationTitleModel {
-  provider_id: string;
-  model_id: string;
+  enabled: boolean;
+  provider_id: string | null;
+  model_id: string | null;
 }
 
-export function getConversationTitleModel(config: ConfigData | null): ConversationTitleModel | null {
+export function canGenerateConversationTitle(config: ConfigData | null): boolean {
   const selection = config?.conversation_title_model;
-  if (!selection) return null;
+  if (!selection?.enabled || !selection.provider_id || !selection.model_id) return false;
   const provider = config?.provider[selection.provider_id];
-  return provider?.enabled && provider.models?.includes(selection.model_id) ? selection : null;
+  return Boolean(provider?.enabled && provider.models?.includes(selection.model_id));
 }
 
 // 完整配置数据

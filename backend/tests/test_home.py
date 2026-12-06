@@ -55,17 +55,21 @@ def test_default_config_uses_chattree_home(monkeypatch, tmp_path):
     assert Path(config.config_path) == configured_home / "config.json"
 
 
-def test_existing_title_provider_migrates_to_its_original_model(tmp_path):
+@pytest.mark.parametrize("legacy_settings", [
+    {"conversation_title_provider": "my-previous-title-provider"},
+    {"conversation_title_model": {"provider_id": "my-previous-title-provider", "model_id": "glm-4.7-flash"}},
+])
+def test_existing_title_selection_keeps_automatic_generation_enabled(tmp_path, legacy_settings):
     from backend.core.config.config import Config
 
     path = tmp_path / "config.json"
     original = Config(str(path), load_from_disk=False)
     original.data.pop("conversation_title_model")
-    original.data["conversation_title_provider"] = "my-previous-title-provider"
+    original.data.update(legacy_settings)
     original.save()
 
     loaded = Config(str(path))
-    expected = {"provider_id": "my-previous-title-provider", "model_id": "glm-4.7-flash"}
+    expected = {"enabled": True, "provider_id": "my-previous-title-provider", "model_id": "glm-4.7-flash"}
     assert loaded.data["conversation_title_model"] == expected
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["conversation_title_model"] == expected

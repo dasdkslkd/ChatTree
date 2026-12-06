@@ -492,9 +492,9 @@ class ChatManager:
 
         selection = cfg.data.get("conversation_title_model")
         generated = None
-        if selection:
+        if selection and selection["enabled"]:
             provider_id, model_id = selection["provider_id"], selection["model_id"]
-            if is_configured_model(cfg.get_provider_config(provider_id), model_id):
+            if provider_id and model_id and is_configured_model(cfg.get_provider_config(provider_id), model_id):
                 generated = await self._request_conversation_title(provider_id, model_id, source)
         title = generated or source[:20]
         return title if await self.update_conversation_title(conversation_id, title, require_untitled=True) else None
@@ -516,9 +516,11 @@ class ChatManager:
                 metadata = resolve_metadata(provider.route)
                 thinking = normalize_thinking(False, metadata)
                 levels = (metadata.get("reasoning_effort") or {}).get("levels", [])
-                effort = levels[0] if thinking is None and levels else None
+                effort = next((level for level in levels if level != "dynamic"), None) if thinking is None else None
                 # 不可关闭思考的模型也需要为可见标题留出输出空间。
-                reasoning = thinking is None and (effort or (metadata.get("thinking") or {}).get("default_enabled"))
+                reasoning = thinking is None and effort != "none" and (
+                    effort or (metadata.get("thinking") or {}).get("default_enabled")
+                )
                 budget = 1024 if reasoning else 64
                 async with aclosing(provider.generate_response_stream(
                     model_id, messages, max_tokens=budget, temperature=None,

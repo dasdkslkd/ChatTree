@@ -43,8 +43,15 @@ class MemoryConfigUpdateRequest(BaseModel):
 class ConversationTitleModelSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider_id: str = Field(min_length=1)
-    model_id: str = Field(min_length=1)
+    enabled: bool = True
+    provider_id: Optional[str] = Field(default=None, min_length=1)
+    model_id: Optional[str] = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_model_selection(self):
+        if self.model_id is not None and self.provider_id is None:
+            raise ValueError("选择标题模型前请先指定供应商")
+        return self
 
 
 class SubagentConfigUpdateRequest(BaseModel):
@@ -406,10 +413,15 @@ async def update_config(
 ):
     """更新配置"""
     title_model = request.conversation_title_model
-    if title_model is not None:
-        provider_id = title_model.provider_id
+    previous_title_model = config_manager.data.get("conversation_title_model") or {}
+    if title_model is not None and (provider_id := title_model.provider_id) and (
+        provider_id != previous_title_model.get("provider_id")
+        or title_model.model_id != previous_title_model.get("model_id")
+    ):
         provider = (request.provider_configs or {}).get(provider_id, config_manager.get_provider_config(provider_id))
-        if not is_configured_model(provider, title_model.model_id):
+        if not provider or not provider.get("enabled") or (
+            title_model.model_id and not is_configured_model(provider, title_model.model_id)
+        ):
             raise HTTPException(status_code=400, detail="请从已启用的供应商中选择已配置的标题模型")
     try:
         rebuild_runtime = (

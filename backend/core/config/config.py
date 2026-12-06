@@ -126,6 +126,10 @@ class Config:
                 data.setdefault('conversation_title_model', (
                     {'provider_id': legacy_provider, 'model_id': 'glm-4.7-flash'} if legacy_provider else None
                 ))
+            title_model = data.get('conversation_title_model')
+            if title_model is not None and 'enabled' not in title_model:
+                title_model['enabled'] = True
+                migrate_title_selection = True
             if migrate_title_selection or data.get('projects') != normalized_projects or data.get('memory') != normalized_memory:
                 data['projects'] = normalized_projects
                 data['memory'] = normalized_memory
@@ -203,8 +207,9 @@ class Config:
             providers = list(self.data['provider'].keys())
             self.data['default_provider'] = providers[0] if providers else ''
             self.data['default_model'] = ''
-        if (self.data.get('conversation_title_model') or {}).get('provider_id') == provider_id:
-            self.data['conversation_title_model'] = None
+        title_model = self.data.get('conversation_title_model')
+        if title_model and title_model.get('provider_id') == provider_id:
+            title_model.update(provider_id=None, model_id=None)
         self.save()
         return True
 
