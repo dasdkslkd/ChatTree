@@ -179,8 +179,8 @@ class OpenAICompatibleProvider(BaseProvider):
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
             headers.update(extra)
-        else:
-            headers["Authorization"] = f"Bearer {self.config.get('api_key', 'ollama')}"
+        elif api_key := self.config.get("api_key"):
+            headers["Authorization"] = f"Bearer {api_key}"
         if stream:
             headers["Accept"] = "text/event-stream"
         if (organization := self.config.get("organization")) and (self.config.get("auth") or {}).get("subscription") != "chatgpt":

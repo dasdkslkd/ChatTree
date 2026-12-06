@@ -268,11 +268,16 @@ export interface ProjectSettingsResponse {
   config: Record<string, ProjectCapabilityConfig>;
 }
 
-export const CONVERSATION_TITLE_MODEL = 'glm-4.7-flash';
+export interface ConversationTitleModel {
+  provider_id: string;
+  model_id: string;
+}
 
-export function supportsConversationTitles(provider?: ModelProviderConfig): boolean {
-  return Boolean(provider?.enabled && provider.base_url?.trim() && provider.api_key?.trim()
-    && !provider.auth?.subscription && provider.models?.includes(CONVERSATION_TITLE_MODEL));
+export function getConversationTitleModel(config: ConfigData | null): ConversationTitleModel | null {
+  const selection = config?.conversation_title_model;
+  if (!selection) return null;
+  const provider = config?.provider[selection.provider_id];
+  return provider?.enabled && provider.models?.includes(selection.model_id) ? selection : null;
 }
 
 // 完整配置数据
@@ -283,7 +288,7 @@ export interface ConfigData {
   default_reasoning_effort?: string | null;
   /** 默认模型的思考模式开关（null=未配置，按模型元数据默认） */
   default_thinking_enabled?: boolean | null;
-  conversation_title_provider?: string | null;
+  conversation_title_model?: ConversationTitleModel | null;
   context_window: ContextWindowLimit;
   model_transport: ModelTransportConfig;
   model_retries: ModelRetryConfig;
@@ -302,7 +307,7 @@ export interface ConfigUpdateRequest {
   default_model?: string;
   default_reasoning_effort?: string | null;
   default_thinking_enabled?: boolean | null;
-  conversation_title_provider?: string | null;
+  conversation_title_model?: ConversationTitleModel | null;
   context_window?: ContextWindowLimit;
   model_transport?: Partial<ModelTransportConfig>;
   model_retries?: Partial<ModelRetryConfig>;

@@ -27,17 +27,8 @@ DEFAULT_SUPERVISION_CONFIG = {
     'review_interval_seconds': 300,
 }
 
-CONVERSATION_TITLE_MODEL = "glm-4.7-flash"
-
-
-def supports_conversation_titles(provider: ModelProviderConfig | None) -> bool:
-    return bool(
-        provider and provider.get("enabled")
-        and (provider.get("base_url") or "").strip()
-        and (provider.get("api_key") or "").strip()
-        and not (provider.get("auth") or {}).get("subscription")
-        and CONVERSATION_TITLE_MODEL in (provider.get("models") or [])
-    )
+def is_configured_model(provider: ModelProviderConfig | None, model_id: str) -> bool:
+    return bool(provider and provider.get("enabled") and model_id in (provider.get("models") or []))
 
 
 RetryCategory = Literal["network", "timeout", "rate_limit", "server_error"]
@@ -129,7 +120,13 @@ class Config:
             normalized_projects = normalize_projects_config(data.get('projects'))
             memory = data.get('memory') if isinstance(data.get('memory'), dict) else {}
             normalized_memory = {'enabled': memory.get('enabled', True) is not False}
-            if data.get('projects') != normalized_projects or data.get('memory') != normalized_memory:
+            migrate_title_selection = 'conversation_title_provider' in data
+            if migrate_title_selection:
+                legacy_provider = data.pop('conversation_title_provider')
+                data.setdefault('conversation_title_model', (
+                    {'provider_id': legacy_provider, 'model_id': 'glm-4.7-flash'} if legacy_provider else None
+                ))
+            if migrate_title_selection or data.get('projects') != normalized_projects or data.get('memory') != normalized_memory:
                 data['projects'] = normalized_projects
                 data['memory'] = normalized_memory
                 self._save_data(data)
@@ -150,7 +147,7 @@ class Config:
             'default_model': '',
             'default_reasoning_effort': None,
             'default_thinking_enabled': None,
-            'conversation_title_provider': None,
+            'conversation_title_model': None,
             'context_window': None,
             'subagent': {'provider_id': None, 'model_id': None, 'compact_threshold': None},
             'experimental': {'supervision': dict(DEFAULT_SUPERVISION_CONFIG), 'dialogue_history_only': False},
@@ -206,8 +203,8 @@ class Config:
             providers = list(self.data['provider'].keys())
             self.data['default_provider'] = providers[0] if providers else ''
             self.data['default_model'] = ''
-        if self.data.get('conversation_title_provider') == provider_id:
-            self.data['conversation_title_provider'] = None
+        if (self.data.get('conversation_title_model') or {}).get('provider_id') == provider_id:
+            self.data['conversation_title_model'] = None
         self.save()
         return True
 

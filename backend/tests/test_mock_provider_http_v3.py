@@ -28,7 +28,7 @@ from backend.core.capabilities.types import AgentDefinition, CapabilitySource
 from backend.core.chat.canonical_reader import prune_summaries_by_node, tool_history_by_node
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.command_runtime import CommandExecutor
-from backend.core.config.config import CONVERSATION_TITLE_MODEL, Config, DEFAULT_MODEL_TRANSPORT, cfg
+from backend.core.config.config import Config, DEFAULT_MODEL_TRANSPORT, cfg
 from backend.core.config.types import StreamStatus
 from backend.core.model.model_manager import ModelManager
 from backend.core.persistence import (
@@ -633,20 +633,27 @@ def test_generated_conversation_title_is_independent_and_only_fills_an_untitled_
 ):
     runtime = http_v3_runtime
     client = runtime.client
-    cfg.data["provider"]["mock"]["models"].append(CONVERSATION_TITLE_MODEL)
-    assert client.put("/api/v1/config", json={"conversation_title_provider": "mock"}).status_code == 200
-    assert client.get("/api/v1/config").json()["conversation_title_provider"] == "mock"
+    # 独立的标题供应商可使用本地接口和非智谱模型，无需密钥。
+    provider_id = "local-titles"
+    model_id = "kimi-k2.6" if change == "rename" else "small-title-model"
+    cfg.data["provider"][provider_id] = {
+        **cfg.data["provider"]["mock"], "name": "标题模型", "models": [model_id], "api_key": "",
+    }
+    selection = {"provider_id": provider_id, "model_id": model_id}
+    response = client.put("/api/v1/config", json={"conversation_title_model": selection})
+    assert response.status_code == 200
+    assert client.get("/api/v1/config").json()["conversation_title_model"] == selection
     conversation = _create_conversation(runtime, title="")
     conversation_id = conversation["id"]
     path = f"/api/v1/conversations/{conversation_id}"
     repository = runtime.chat_manager.chat_repository
-    provider = runtime.chat_manager.model_manager.get_model("mock", CONVERSATION_TITLE_MODEL, is_async=True)
+    provider = runtime.chat_manager.model_manager.get_model(provider_id, model_id, is_async=True)
     generate_stream = provider.generate_response_stream
     title_ready = threading.Event()
     release_title = threading.Event()
 
     async def gate_title(*args, **kwargs):
-        assert kwargs["thinking_enabled"] is False
+        assert kwargs["thinking_enabled"] is (False if model_id == "kimi-k2.6" else None)
         async with aclosing(generate_stream(*args, **kwargs)) as stream:
             async for chunk in stream:
                 if chunk["status"] == StreamStatus.COMPLETE or (
@@ -677,7 +684,7 @@ def test_generated_conversation_title_is_independent_and_only_fills_an_untitled_
         response = title_request.result(timeout=5)
     assert response.status_code == 200
     assert response.json() == {"title": expected}
-    title_calls = [call for call in runtime.mock_state.snapshot()["requests"] if call["model"] == CONVERSATION_TITLE_MODEL]
+    title_calls = [call for call in runtime.mock_state.snapshot()["requests"] if call["model"] == model_id]
     assert len(title_calls) == 1
     assert [message["role"] for message in title_calls[0]["messages"]] == ["system", "user"]
     assert title_calls[0]["messages"][-1]["content"] == source
@@ -687,6 +694,14 @@ def test_generated_conversation_title_is_independent_and_only_fills_an_untitled_
         assert response.status_code == 404
     else:
         assert response.json()["title"] == ("用户命名" if change == "rename" else expected)
+
+    # 切换为不存在的模型不能破坏已保存的组合；关闭则一并清除两项。
+    if change == "none" and source == "test1":
+        invalid = {"provider_id": provider_id, "model_id": "unconfigured-model"}
+        assert client.put("/api/v1/config", json={"conversation_title_model": invalid}).status_code == 400
+        assert client.get("/api/v1/config").json()["conversation_title_model"] == selection
+        assert client.put("/api/v1/config", json={"conversation_title_model": None}).status_code == 200
+        assert Config(runtime.app.state.config_manager.config_path).data["conversation_title_model"] is None
 
 
 def _stream_events(runtime, run_id: str, *, from_revision: int = 0) -> list[dict]:

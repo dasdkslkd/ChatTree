@@ -69,7 +69,7 @@ import type {
 import type { ActiveTaskRecord } from '../types/task';
 import type { AssistantAnswerItem, PlanApprovalItem, PlanQuestionItem, RunStatusItem, ToolApprovalItem, TranscriptItem, TranscriptPatch, UserMessageItem } from '../types/transcript';
 import type { WorkspaceContext } from '../types/conversation';
-import { supportsConversationTitles, type ProjectCapabilityConfig } from '../types/model';
+import { getConversationTitleModel, type ProjectCapabilityConfig } from '../types/model';
 import { useConversationStore } from '../store/conversationStore';
 import { useModelStore } from '../store/modelStore';
 import { useNavigationStore } from '../store/navigationStore';
@@ -2460,9 +2460,7 @@ export default function ChatPage() {
     let createdConversationNodeId: string | null = null;
     let titleInput = '';
     if (!conversationId) {
-      const titleProviderId = modelConfig?.conversation_title_provider;
-      const titleProvider = titleProviderId ? modelConfig?.provider[titleProviderId] : undefined;
-      if (supportsConversationTitles(titleProvider)) {
+      if (getConversationTitleModel(modelConfig)) {
         const args = slashMatch?.args.trim() ?? '';
         if (!slashCommand) titleInput = stripFileMention(val).trim();
         else if (slashCommand.dispatch_kind !== 'direct_response'

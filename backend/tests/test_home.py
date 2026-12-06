@@ -55,6 +55,23 @@ def test_default_config_uses_chattree_home(monkeypatch, tmp_path):
     assert Path(config.config_path) == configured_home / "config.json"
 
 
+def test_existing_title_provider_migrates_to_its_original_model(tmp_path):
+    from backend.core.config.config import Config
+
+    path = tmp_path / "config.json"
+    original = Config(str(path), load_from_disk=False)
+    original.data.pop("conversation_title_model")
+    original.data["conversation_title_provider"] = "my-previous-title-provider"
+    original.save()
+
+    loaded = Config(str(path))
+    expected = {"provider_id": "my-previous-title-provider", "model_id": "glm-4.7-flash"}
+    assert loaded.data["conversation_title_model"] == expected
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["conversation_title_model"] == expected
+    assert "conversation_title_provider" not in saved
+
+
 def test_existing_config_requires_complete_model_transport(tmp_path):
     from backend.core.config.config import Config
 

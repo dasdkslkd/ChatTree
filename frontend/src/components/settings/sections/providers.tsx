@@ -7,7 +7,10 @@ import { TextTooltip } from '@/components/ui/text-tooltip';
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
@@ -25,10 +28,11 @@ import { toast } from '@/utils/toast';
 import { configApi, type SubscriptionLoginHandle } from '@/api/config';
 import { getApiErrorMessage } from '@/api/errors';
 import { useModelStore } from '@/store/modelStore';
-import { CONVERSATION_TITLE_MODEL, supportsConversationTitles } from '@/types/model';
+import { getConversationTitleModel } from '@/types/model';
 import type {
   ConfigData,
   ContextWindowLimit,
+  ConversationTitleModel,
   ModelProviderConfig,
 } from '@/types/model';
 
@@ -68,6 +72,7 @@ function slugify(text: string): string {
 export function ProvidersSection() {
   const [config, setConfig] = useState<ConfigData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [savingTitleModel, setSavingTitleModel] = useState(false);
 
   // 统一编辑/新增对话框
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -83,7 +88,7 @@ export function ProvidersSection() {
   const [deletedProvider, setDeletedProvider] = useState<{
     id: string;
     config: ModelProviderConfig;
-    settings: Partial<Pick<ConfigData, 'default_provider' | 'default_model' | 'conversation_title_provider'>>;
+    settings: Partial<Pick<ConfigData, 'default_provider' | 'default_model' | 'conversation_title_model'>>;
   } | null>(null);
 
   // 订阅登录流程
@@ -167,6 +172,24 @@ export function ProvidersSection() {
     } catch {
       setConfig(c => c ? { ...c, default_model: prev } : c);
       toast.error('保存失败');
+    }
+  };
+
+  const handleTitleModelChange = async (value: string) => {
+    let selection: ConversationTitleModel | null = null;
+    if (value !== 'off') {
+      const [provider_id, model_id] = JSON.parse(value) as [string, string];
+      selection = { provider_id, model_id };
+    }
+    setSavingTitleModel(true);
+    try {
+      await configApi.update({ conversation_title_model: selection });
+      setConfig(current => current ? { ...current, conversation_title_model: selection } : current);
+      await useModelStore.getState().loadConfig({ force: true });
+    } catch (error) {
+      toast.error(getApiErrorMessage(error, '标题设置保存失败'));
+    } finally {
+      setSavingTitleModel(false);
     }
   };
 
@@ -328,6 +351,7 @@ export function ProvidersSection() {
     if (!config || editSaving) return;
     const provider = config.provider?.[providerId];
     if (!provider) return;
+    const titleModel = getConversationTitleModel(config);
     const snapshot = {
       id: providerId,
       config: {
@@ -339,8 +363,8 @@ export function ProvidersSection() {
         ...(config.default_provider === providerId
           ? { default_provider: config.default_provider, default_model: config.default_model }
           : {}),
-        ...(config.conversation_title_provider === providerId && supportsConversationTitles(provider)
-          ? { conversation_title_provider: providerId }
+        ...(titleModel?.provider_id === providerId
+          ? { conversation_title_model: titleModel }
           : {}),
       },
     };
@@ -565,8 +589,9 @@ export function ProvidersSection() {
   }
 
   const enabledProviders = getEnabledProviders();
-  const titleProviders = enabledProviders.filter((id) => supportsConversationTitles(config?.provider[id]));
-  const titleProvider = titleProviders.find((id) => id === config?.conversation_title_provider);
+  const titleProviders = enabledProviders.filter((id) => config?.provider[id]?.models?.length);
+  const titleModel = getConversationTitleModel(config);
+  const titleModelUnavailable = Boolean(config?.conversation_title_model && !titleModel);
   const providerIds = config ? Object.keys(config.provider) : [];
   const defaultProviderModels = config?.default_provider ? getVisibleProviderModels(config.default_provider) : [];
   const defaultMeta = config?.default_provider
@@ -698,37 +723,42 @@ export function ProvidersSection() {
               )}
             </div>
           )}
-          <div className="grid gap-2 border-t border-[var(--border)] pt-3 md:grid-cols-3">
-            <div className="space-y-2">
-              <Label htmlFor="conversation-title-provider" className="text-sm" style={{ color: 'var(--fg-85)' }}>自动生成对话标题</Label>
+          <div className="grid gap-3 border-t border-[var(--border)] pt-3 md:grid-cols-3">
+            <div className="min-w-0 space-y-2 md:col-span-2">
+              <Label htmlFor="conversation-title-model" className="text-sm" style={{ color: 'var(--fg-85)' }}>自动生成对话标题</Label>
               <Select
-                value={titleProvider ? `provider:${titleProvider}` : 'off'}
-                onValueChange={async (value) => {
-                  const providerId = value === 'off' ? null : value.slice('provider:'.length);
-                  try {
-                    await configApi.update({ conversation_title_provider: providerId });
-                    setConfig(current => current ? { ...current, conversation_title_provider: providerId } : current);
-                    await useModelStore.getState().loadConfig({ force: true });
-                  } catch {
-                    toast.error('标题设置保存失败');
-                  }
-                }}
+                value={titleModel ? JSON.stringify([titleModel.provider_id, titleModel.model_id])
+                  : titleModelUnavailable ? 'unavailable' : 'off'}
+                disabled={savingTitleModel || !config}
+                onValueChange={handleTitleModelChange}
               >
-                <SelectTrigger id="conversation-title-provider">
-                  <SelectValue />
+                <SelectTrigger id="conversation-title-model" className="w-full">
+                  <SelectValue>
+                    {titleModel ? `${getProviderDisplayName(titleModel.provider_id)} / ${titleModel.model_id}`
+                      : titleModelUnavailable ? '已选模型不可用' : '关闭 · 使用输入开头'}
+                  </SelectValue>
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent position="popper" align="start">
                   <SelectItem value="off">关闭 · 使用输入开头</SelectItem>
+                  {titleModelUnavailable && <SelectItem value="unavailable" disabled>已选模型不可用</SelectItem>}
+                  {titleProviders.length > 0 && <SelectSeparator />}
                   {titleProviders.map((id) => (
-                    <SelectItem key={id} value={`provider:${id}`}>{getProviderDisplayName(id)}</SelectItem>
+                    <SelectGroup key={id}>
+                      <SelectLabel>{getProviderDisplayName(id)}</SelectLabel>
+                      {config?.provider[id].models.map((model) => (
+                        <SelectItem key={model} value={JSON.stringify([id, model])}>{model}</SelectItem>
+                      ))}
+                    </SelectGroup>
                   ))}
                 </SelectContent>
               </Select>
             </div>
-            <p className="self-end text-xs leading-relaxed md:col-span-2 md:pb-1.5" style={{ color: 'var(--fg-tertiary)' }}>
+            <p className="self-end text-xs leading-relaxed" style={{ color: 'var(--fg-tertiary)' }}>
               {titleProviders.length > 0
-                ? `开启后，首条任务文本会单独发给所选提供商的 ${CONVERSATION_TITLE_MODEL}，不发送附件或历史。`
-                : `请先添加并启用智谱标准接口提供商，再加入模型 ${CONVERSATION_TITLE_MODEL}。`}
+                ? (titleModelUnavailable
+                  ? '已选标题模型不可用，请重新选择。'
+                  : '只向所选模型发送首条任务文本，不发送附件或历史。')
+                : '请先启用一个已配置模型的供应商。'}
             </p>
           </div>
         </div>
