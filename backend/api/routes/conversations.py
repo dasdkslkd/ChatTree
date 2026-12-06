@@ -1,6 +1,6 @@
 # backend/api/routes/conversations.py
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional
 import asyncio
 import logging
@@ -60,6 +60,9 @@ class ProjectHistoryDeleteRequest(BaseModel):
 
 class ConversationUpdateRequest(BaseModel):
     title: str
+
+class ConversationTitleRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
 
 class ConversationModelUpdateRequest(BaseModel):
     model_id: str
@@ -622,6 +625,15 @@ async def update_conversation(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/conversations/{conversation_id}/title/generate")
+async def generate_conversation_title(
+    conversation_id: str,
+    request: ConversationTitleRequest,
+    chat_manager: ChatManager = Depends(get_chat_manager),
+) -> dict[str, str | None]:
+    return {"title": await chat_manager.generate_conversation_title(conversation_id, request.content)}
 
 
 @router.patch("/conversations/{conversation_id}/model")

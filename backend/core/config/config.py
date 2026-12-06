@@ -27,6 +27,18 @@ DEFAULT_SUPERVISION_CONFIG = {
     'review_interval_seconds': 300,
 }
 
+CONVERSATION_TITLE_MODEL = "glm-4.7-flash"
+
+
+def supports_conversation_titles(provider: ModelProviderConfig | None) -> bool:
+    return bool(
+        provider and provider.get("enabled")
+        and (provider.get("base_url") or "").strip()
+        and (provider.get("api_key") or "").strip()
+        and not (provider.get("auth") or {}).get("subscription")
+        and CONVERSATION_TITLE_MODEL in (provider.get("models") or [])
+    )
+
 
 RetryCategory = Literal["network", "timeout", "rate_limit", "server_error"]
 RetryLimits = dict[RetryCategory, Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)] | None]
@@ -138,6 +150,7 @@ class Config:
             'default_model': '',
             'default_reasoning_effort': None,
             'default_thinking_enabled': None,
+            'conversation_title_provider': None,
             'context_window': None,
             'subagent': {'provider_id': None, 'model_id': None, 'compact_threshold': None},
             'experimental': {'supervision': dict(DEFAULT_SUPERVISION_CONFIG), 'dialogue_history_only': False},
@@ -193,6 +206,8 @@ class Config:
             providers = list(self.data['provider'].keys())
             self.data['default_provider'] = providers[0] if providers else ''
             self.data['default_model'] = ''
+        if self.data.get('conversation_title_provider') == provider_id:
+            self.data['conversation_title_provider'] = None
         self.save()
         return True
 

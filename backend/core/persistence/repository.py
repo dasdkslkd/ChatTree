@@ -84,6 +84,7 @@ class ChatRepository:
         supervised: bool = False,
         dialogue_history_only: bool = False,
     ) -> str:
+        """首次保存设置标题；已有标题只通过显式标题更新写入。"""
         with self.persistence.connect() as conn:
             cursor = conn.execute(
                 """
@@ -97,7 +98,6 @@ class ChatRepository:
                   strftime('%s', 'now'), strftime('%s', 'now')
                 )
                 ON CONFLICT(id) DO UPDATE SET
-                  title = COALESCE(NULLIF(excluded.title, ''), conversations.title),
                   provider_id = COALESCE(excluded.provider_id, conversations.provider_id),
                   model_id = COALESCE(excluded.model_id, conversations.model_id),
                   reasoning_effort = excluded.reasoning_effort,
@@ -172,6 +172,7 @@ class ChatRepository:
         multi_agent_mode: Any = _UNSET,
         workspace: Any = _UNSET,
         current_node_id: Any = _UNSET,
+        require_untitled: bool = False,
     ) -> bool:
         assignments = ["updated_at = strftime('%s', 'now')"]
         values: list[Any] = []
@@ -198,9 +199,10 @@ class ChatRepository:
                 continue
             assignments.append(f"{column} = ?")
             values.append(value)
+        title_condition = " AND title = ''" if require_untitled else ""
         with self.persistence.connect() as conn:
             cursor = conn.execute(
-                f"UPDATE conversations SET {', '.join(assignments)} WHERE id = ? AND deleted_at IS NULL",
+                f"UPDATE conversations SET {', '.join(assignments)} WHERE id = ? AND deleted_at IS NULL{title_condition}",
                 (*values, conversation_id),
             )
         return cursor.rowcount > 0

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing, contextmanager
 import json
 import os
 import shutil
@@ -27,7 +28,8 @@ from backend.core.capabilities.types import AgentDefinition, CapabilitySource
 from backend.core.chat.canonical_reader import prune_summaries_by_node, tool_history_by_node
 from backend.core.chat.chat_manager import ChatManager
 from backend.core.command_runtime import CommandExecutor
-from backend.core.config.config import Config, DEFAULT_MODEL_TRANSPORT, cfg
+from backend.core.config.config import CONVERSATION_TITLE_MODEL, Config, DEFAULT_MODEL_TRANSPORT, cfg
+from backend.core.config.types import StreamStatus
 from backend.core.model.model_manager import ModelManager
 from backend.core.persistence import (
     ChatRepository,
@@ -618,6 +620,73 @@ def _wait_finished(runtime, run_id: str, *, timeout: float = 8.0) -> dict:
         ),
         timeout=timeout,
     )
+
+@pytest.mark.parametrize(("change", "source", "expected"), [
+    ("none", "test1", "这是 test1 的固定回答。"),
+    ("rename", "test9 排查标题生成失败", None),
+    ("delete", "test1", None),
+    ("none", "test9 🚀排查标题生成失败后如何保留首条用户输入", "test9 🚀排查标题生成失败后如何保留"),
+    ("none", "test6 🚀排查标题生成失败后如何保留首条用户输入", "test6 🚀排查标题生成失败后如何保留"),
+])
+def test_generated_conversation_title_is_independent_and_only_fills_an_untitled_conversation(
+    http_v3_runtime, monkeypatch, change, source, expected,
+):
+    runtime = http_v3_runtime
+    client = runtime.client
+    cfg.data["provider"]["mock"]["models"].append(CONVERSATION_TITLE_MODEL)
+    assert client.put("/api/v1/config", json={"conversation_title_provider": "mock"}).status_code == 200
+    assert client.get("/api/v1/config").json()["conversation_title_provider"] == "mock"
+    conversation = _create_conversation(runtime, title="")
+    conversation_id = conversation["id"]
+    path = f"/api/v1/conversations/{conversation_id}"
+    repository = runtime.chat_manager.chat_repository
+    provider = runtime.chat_manager.model_manager.get_model("mock", CONVERSATION_TITLE_MODEL, is_async=True)
+    generate_stream = provider.generate_response_stream
+    title_ready = threading.Event()
+    release_title = threading.Event()
+
+    async def gate_title(*args, **kwargs):
+        assert kwargs["thinking_enabled"] is False
+        async with aclosing(generate_stream(*args, **kwargs)) as stream:
+            async for chunk in stream:
+                if chunk["status"] == StreamStatus.COMPLETE or (
+                    chunk.get("event_type") == "provider_status" and chunk["payload"]["phase"] == "retry_wait"
+                ):
+                    title_ready.set()
+                    assert await asyncio.to_thread(release_title.wait, 10)
+                yield chunk
+
+    monkeypatch.setattr(provider, "generate_response_stream", gate_title)
+    with ThreadPoolExecutor() as workers:
+        title_request = workers.submit(client.post, f"{path}/title/generate", json={"content": source})
+        try:
+            assert title_ready.wait(5)
+            if change == "none" and source == "test1":
+                started = _start_run(runtime, conversation, "test1", "title-independent")
+                assert _wait_finished(runtime, started["run_id"])["status"] == "completed"
+                assert not title_request.done()
+            elif change == "rename":
+                stale = runtime.chat_manager.get_conversation(conversation_id)
+                stale.metadata["title"] = "过期的标题"
+                assert client.patch(path, json={"title": "用户命名"}).status_code == 200
+                repository.save(stale)
+            elif change == "delete":
+                assert client.delete(path).status_code == 200
+        finally:
+            release_title.set()
+        response = title_request.result(timeout=5)
+    assert response.status_code == 200
+    assert response.json() == {"title": expected}
+    title_calls = [call for call in runtime.mock_state.snapshot()["requests"] if call["model"] == CONVERSATION_TITLE_MODEL]
+    assert len(title_calls) == 1
+    assert [message["role"] for message in title_calls[0]["messages"]] == ["system", "user"]
+    assert title_calls[0]["messages"][-1]["content"] == source
+    assert not title_calls[0]["tools"]
+    response = client.get(path)
+    if change == "delete":
+        assert response.status_code == 404
+    else:
+        assert response.json()["title"] == ("用户命名" if change == "rename" else expected)
 
 
 def _stream_events(runtime, run_id: str, *, from_revision: int = 0) -> list[dict]:

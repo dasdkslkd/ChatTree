@@ -48,6 +48,7 @@ interface ConversationActions {
   selectConversation: (id: string) => Promise<void>;
   deleteConversation: (id: string) => Promise<void>;
   updateConversationTitle: (id: string, title: string) => Promise<void>;
+  generateConversationTitle: (id: string, content: string) => Promise<void>;
   updateConversationModel: (
     id: string,
     modelId: string,
@@ -111,8 +112,7 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
             // 普通对话仍保留模型后台保存、不阻塞创建的行为。
             const ms = useModelStore.getState();
             if (ms.currentProvider && ms.currentModel) {
-              const updatedConversation = {
-                ...conversation,
+              const modelFields = {
                 model_id: ms.currentModel,
                 provider_id: ms.currentProvider,
                 reasoning_effort: ms.currentReasoningEffort,
@@ -127,15 +127,15 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
               );
               if (conversation.supervised) {
                 await saveModel;
-                conversation = updatedConversation;
+                conversation = { ...conversation, ...modelFields };
               } else {
                 void saveModel.then(() => {
                   set((state) => ({
                     conversations: state.conversations.map((item) => (
-                      item.id === conversation.id ? { ...item, ...updatedConversation } : item
+                      item.id === conversation.id ? { ...item, ...modelFields } : item
                     )),
                     currentConversation: state.currentConversation?.id === conversation.id
-                      ? { ...state.currentConversation, ...updatedConversation }
+                      ? { ...state.currentConversation, ...modelFields }
                       : state.currentConversation,
                   }));
                 }).catch(() => {
@@ -201,6 +201,19 @@ const useConversationStoreBase = create<ConversationState & ConversationActions>
               state.currentConversation?.id === id
                 ? { ...state.currentConversation, title }
                 : state.currentConversation,
+          }));
+        },
+
+        generateConversationTitle: async (id, content) => {
+          const title = await conversationApi.generateTitle(id, content);
+          if (!title) return;
+          set((state) => ({
+            conversations: state.conversations.map((item) =>
+              item.id === id && !item.title ? { ...item, title } : item
+            ),
+            currentConversation: state.currentConversation?.id === id && !state.currentConversation.title
+              ? { ...state.currentConversation, title }
+              : state.currentConversation,
           }));
         },
 

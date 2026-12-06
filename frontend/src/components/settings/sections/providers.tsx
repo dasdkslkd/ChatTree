@@ -25,6 +25,7 @@ import { toast } from '@/utils/toast';
 import { configApi, type SubscriptionLoginHandle } from '@/api/config';
 import { getApiErrorMessage } from '@/api/errors';
 import { useModelStore } from '@/store/modelStore';
+import { CONVERSATION_TITLE_MODEL, supportsConversationTitles } from '@/types/model';
 import type {
   ConfigData,
   ContextWindowLimit,
@@ -82,7 +83,7 @@ export function ProvidersSection() {
   const [deletedProvider, setDeletedProvider] = useState<{
     id: string;
     config: ModelProviderConfig;
-    defaults: Pick<ConfigData, 'default_provider' | 'default_model'> | null;
+    settings: Partial<Pick<ConfigData, 'default_provider' | 'default_model' | 'conversation_title_provider'>>;
   } | null>(null);
 
   // 订阅登录流程
@@ -334,9 +335,14 @@ export function ProvidersSection() {
         models: [...(provider.models || [])],
         hidden_models: [...(provider.hidden_models || [])],
       },
-      defaults: config.default_provider === providerId
-        ? { default_provider: config.default_provider, default_model: config.default_model }
-        : null,
+      settings: {
+        ...(config.default_provider === providerId
+          ? { default_provider: config.default_provider, default_model: config.default_model }
+          : {}),
+        ...(config.conversation_title_provider === providerId && supportsConversationTitles(provider)
+          ? { conversation_title_provider: providerId }
+          : {}),
+      },
     };
     setEditSaving(true);
     try {
@@ -357,7 +363,7 @@ export function ProvidersSection() {
     try {
       await configApi.update({
         provider_configs: { [deletedProvider.id]: deletedProvider.config },
-        ...(deletedProvider.defaults || {}),
+        ...deletedProvider.settings,
       });
       setDeletedProvider(null);
       await loadConfig();
@@ -559,6 +565,8 @@ export function ProvidersSection() {
   }
 
   const enabledProviders = getEnabledProviders();
+  const titleProviders = enabledProviders.filter((id) => supportsConversationTitles(config?.provider[id]));
+  const titleProvider = titleProviders.find((id) => id === config?.conversation_title_provider);
   const providerIds = config ? Object.keys(config.provider) : [];
   const defaultProviderModels = config?.default_provider ? getVisibleProviderModels(config.default_provider) : [];
   const defaultMeta = config?.default_provider
@@ -690,6 +698,39 @@ export function ProvidersSection() {
               )}
             </div>
           )}
+          <div className="grid gap-2 border-t border-[var(--border)] pt-3 md:grid-cols-3">
+            <div className="space-y-2">
+              <Label htmlFor="conversation-title-provider" className="text-sm" style={{ color: 'var(--fg-85)' }}>自动生成对话标题</Label>
+              <Select
+                value={titleProvider ? `provider:${titleProvider}` : 'off'}
+                onValueChange={async (value) => {
+                  const providerId = value === 'off' ? null : value.slice('provider:'.length);
+                  try {
+                    await configApi.update({ conversation_title_provider: providerId });
+                    setConfig(current => current ? { ...current, conversation_title_provider: providerId } : current);
+                    await useModelStore.getState().loadConfig({ force: true });
+                  } catch {
+                    toast.error('标题设置保存失败');
+                  }
+                }}
+              >
+                <SelectTrigger id="conversation-title-provider">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="off">关闭 · 使用输入开头</SelectItem>
+                  {titleProviders.map((id) => (
+                    <SelectItem key={id} value={`provider:${id}`}>{getProviderDisplayName(id)}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <p className="self-end text-xs leading-relaxed md:col-span-2 md:pb-1.5" style={{ color: 'var(--fg-tertiary)' }}>
+              {titleProviders.length > 0
+                ? `开启后，首条任务文本会单独发给所选提供商的 ${CONVERSATION_TITLE_MODEL}，不发送附件或历史。`
+                : `请先添加并启用智谱标准接口提供商，再加入模型 ${CONVERSATION_TITLE_MODEL}。`}
+            </p>
+          </div>
         </div>
       </div>
 

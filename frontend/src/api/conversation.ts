@@ -78,6 +78,14 @@ export const conversationApi = {
     await apiClient.patch(`/conversations/${id}`, { title });
   },
 
+  generateTitle: async (id: string, content: string): Promise<string | null> => {
+    const response = await apiClient.post<{ title: string | null }>(
+      `/conversations/${encodeURIComponent(id)}/title/generate`,
+      { content: Array.from(content).slice(0, 4000).join('') },
+    );
+    return response.data.title;
+  },
+
   updateModel: async (
     id: string,
     modelId: string,

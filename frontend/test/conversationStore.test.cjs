@@ -733,7 +733,41 @@ async function testModelInitializationPrecedesSupervisedSidebarMount() {
   }
 }
 
+async function testGeneratedTitleSurvivesDelayedModelSaveAndManualRename() {
+  const modelStore = require(modelStoreModule).useModelStore;
+  const getState = modelStore.getState;
+  const updateModel = conversationApi.updateModel;
+  try {
+    let finishModelSave;
+    const modelSave = new Promise(resolve => { finishModelSave = resolve; });
+    modelStore.getState = () => ({ ...getState(), currentModel: 'main-model', currentProvider: 'main-provider' });
+    conversationApi.updateModel = () => modelSave;
+    conversationApi.generateTitle = async () => '停止后侧栏仍显示运行';
+    conversationApi.updateTitle = async () => {};
+    createdConversation = { id: 'untitled', title: '' };
+    useConversationStore.setState({ conversations: [], currentConversation: null });
+    const store = useConversationStore.getState();
+    await store.createConversation();
+    await store.generateConversationTitle('untitled', '为什么停止后侧栏一直在转？');
+    finishModelSave();
+    await modelSave;
+    assert.equal(useConversationStore.getState().currentConversation.title, '停止后侧栏仍显示运行');
+    assert.equal(useConversationStore.getState().currentConversation.model_id, 'main-model');
+    assert.equal(useConversationStore.getState().conversations[0].title, '停止后侧栏仍显示运行');
+    await store.updateConversationTitle('untitled', '侧栏状态排查');
+    await store.generateConversationTitle('untitled', '迟到的请求');
+    assert.equal(useConversationStore.getState().currentConversation.title, '侧栏状态排查');
+    assert.equal(useConversationStore.getState().conversations[0].title, '侧栏状态排查');
+  } finally {
+    modelStore.getState = getState;
+    conversationApi.updateModel = updateModel;
+    delete conversationApi.generateTitle;
+    delete conversationApi.updateTitle;
+  }
+}
+
 async function main() {
+  await testGeneratedTitleSurvivesDelayedModelSaveAndManualRename();
   await testModelInitializationPrecedesSupervisedSidebarMount();
   await testCreateConversationRejectsOnApiFailure();
   await testDeleteConversationRejectsOnApiFailure();

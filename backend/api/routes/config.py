@@ -9,7 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from ...core.capabilities.bootstrap import build_runtime_config_with_plugin_mcp
 from ...core.agents import AgentMailbox, AgentRuntime
 from ...core.auth import subscription as sub_mod
-from ...core.config.config import Config, ModelRetryConfig, cfg, DEFAULT_SUBAGENT_CONCURRENCY_LIMIT, normalize_model_transport
+from ...core.config.config import (
+    CONVERSATION_TITLE_MODEL, Config, ModelRetryConfig, cfg,
+    DEFAULT_SUBAGENT_CONCURRENCY_LIMIT, normalize_model_transport, supports_conversation_titles,
+)
 from ...core.model.model_manager import ModelManager
 from ...core.projects import detect_tool_path, normalize_dev_environment, normalize_projects_config
 from ...core.persistence import SQLitePersistence, SQLitePlanRepository, SQLiteTaskRepository
@@ -70,6 +73,7 @@ class ConfigUpdateRequest(BaseModel):
     default_model: Optional[str] = None
     default_reasoning_effort: Optional[str] = None
     default_thinking_enabled: Optional[bool] = None
+    conversation_title_provider: Optional[str] = None
     context_window: Optional[Literal[200_000, 400_000, 600_000]] = None
     model_transport: Optional[Dict[str, float]] = None
     model_retries: Optional[ModelRetryConfig] = None
@@ -394,6 +398,11 @@ async def update_config(
     config_manager: Config = Depends(get_config_manager)
 ):
     """更新配置"""
+    if request.conversation_title_provider is not None:
+        provider_id = request.conversation_title_provider
+        provider = (request.provider_configs or {}).get(provider_id, config_manager.get_provider_config(provider_id)) or {}
+        if not supports_conversation_titles(provider):
+            raise HTTPException(status_code=400, detail=f"请选择已启用且填有地址、密钥和 {CONVERSATION_TITLE_MODEL} 的提供商")
     try:
         rebuild_runtime = (
             bool(request.provider_configs)
@@ -438,6 +447,8 @@ async def update_config(
             config_manager.data['default_reasoning_effort'] = request.default_reasoning_effort
         if 'default_thinking_enabled' in request.model_fields_set:
             config_manager.data['default_thinking_enabled'] = request.default_thinking_enabled
+        if 'conversation_title_provider' in request.model_fields_set:
+            config_manager.data['conversation_title_provider'] = request.conversation_title_provider
         if 'context_window' in request.model_fields_set:
             config_manager.data['context_window'] = request.context_window
         config_manager.save()

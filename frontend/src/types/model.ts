@@ -268,6 +268,13 @@ export interface ProjectSettingsResponse {
   config: Record<string, ProjectCapabilityConfig>;
 }
 
+export const CONVERSATION_TITLE_MODEL = 'glm-4.7-flash';
+
+export function supportsConversationTitles(provider?: ModelProviderConfig): boolean {
+  return Boolean(provider?.enabled && provider.base_url?.trim() && provider.api_key?.trim()
+    && !provider.auth?.subscription && provider.models?.includes(CONVERSATION_TITLE_MODEL));
+}
+
 // 完整配置数据
 export interface ConfigData {
   default_provider: string;
@@ -276,6 +283,7 @@ export interface ConfigData {
   default_reasoning_effort?: string | null;
   /** 默认模型的思考模式开关（null=未配置，按模型元数据默认） */
   default_thinking_enabled?: boolean | null;
+  conversation_title_provider?: string | null;
   context_window: ContextWindowLimit;
   model_transport: ModelTransportConfig;
   model_retries: ModelRetryConfig;
@@ -294,6 +302,7 @@ export interface ConfigUpdateRequest {
   default_model?: string;
   default_reasoning_effort?: string | null;
   default_thinking_enabled?: boolean | null;
+  conversation_title_provider?: string | null;
   context_window?: ContextWindowLimit;
   model_transport?: Partial<ModelTransportConfig>;
   model_retries?: Partial<ModelRetryConfig>;

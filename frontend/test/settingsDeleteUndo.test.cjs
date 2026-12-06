@@ -18,8 +18,8 @@ function testProviderDeleteUndo() {
   );
   assert.match(
     providers,
-    /\.\.\.\(deletedProvider\.defaults \|\| \{\}\)/,
-    'undo should restore the default provider and model',
+    /\.\.\.deletedProvider\.settings/,
+    'undo should restore the provider settings captured when deleting it',
   );
   assert.match(providers, /已删除「/, 'provider deletion should show inline undo feedback');
   assert.match(providers, />\s*撤销\s*</, 'provider deletion should offer undo');

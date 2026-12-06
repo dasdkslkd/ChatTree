@@ -69,7 +69,7 @@ import type {
 import type { ActiveTaskRecord } from '../types/task';
 import type { AssistantAnswerItem, PlanApprovalItem, PlanQuestionItem, RunStatusItem, ToolApprovalItem, TranscriptItem, TranscriptPatch, UserMessageItem } from '../types/transcript';
 import type { WorkspaceContext } from '../types/conversation';
-import type { ProjectCapabilityConfig } from '../types/model';
+import { supportsConversationTitles, type ProjectCapabilityConfig } from '../types/model';
 import { useConversationStore } from '../store/conversationStore';
 import { useModelStore } from '../store/modelStore';
 import { useNavigationStore } from '../store/navigationStore';
@@ -181,7 +181,7 @@ import {
   getBranchTaskContextMode,
 } from '../utils/branchMode';
 import { formatConversationTime } from '../utils/time';
-import { parseFileMention } from '../utils/fileMention';
+import { parseFileMention, stripFileMention } from '../utils/fileMention';
 
 const PROFILE_ID = getProfileContext().profileId;
 const PROFILE_LEFT_SIDEBAR_STORAGE_KEY = profileStorageKey(PROFILE_ID, LEFT_SIDEBAR_STORAGE_KEY);
@@ -225,7 +225,7 @@ export default function ChatPage() {
     conversations, currentConversation,
     currentNodeId, treeData, pendingScrollNodeId, clearPendingScroll,
     createConversation, selectConversation, deleteConversation, deleteNode, switchNode, loadConversations, loadTree,
-    clearCurrentConversation, updateConversationTitle, refreshMessages,
+    clearCurrentConversation, updateConversationTitle, generateConversationTitle, refreshMessages,
   } = useConversationStore();
   const [isPageVisible, setIsPageVisible] = useState(() => !document.hidden);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -2454,11 +2454,24 @@ export default function ChatPage() {
       image_refs: imageRefs.length > 0 ? imageRefs.map(ref => ({ filename: ref.filename, blob: ref.blob! })) : undefined,
     });
     // 新对话与附件副本都推迟到发送时才创建/上传：不导入文件就不会产生空对话。
+    const slashMatch = slashRegistry.match(val);
+    const slashCommand = slashMatch?.command ?? null;
     let createdConversationId: string | null = null;
     let createdConversationNodeId: string | null = null;
+    let titleInput = '';
     if (!conversationId) {
+      const titleProviderId = modelConfig?.conversation_title_provider;
+      const titleProvider = titleProviderId ? modelConfig?.provider[titleProviderId] : undefined;
+      if (supportsConversationTitles(titleProvider)) {
+        const args = slashMatch?.args.trim() ?? '';
+        if (!slashCommand) titleInput = stripFileMention(val).trim();
+        else if (slashCommand.dispatch_kind !== 'direct_response'
+          && !(slashCommand.name === 'goal' && ['edit', 'pause', 'resume', 'clear'].includes(args))) {
+          titleInput = stripFileMention(args).trim();
+        }
+      }
       const newConv = await createConversation({
-        title: val.slice(0, 20),
+        title: titleInput ? '' : val.slice(0, 20),
         prompt_id: promptId || undefined,
         prompt_mode: promptId ? promptMode : undefined,
         workspace: workspaceForCreateRequest(),
@@ -2492,13 +2505,14 @@ export default function ChatPage() {
       // 须用创建返回值中的 current_node_id 作父节点，否则新对话首条消息无法解析发送目标。
       conversationCurrentNodeId: createdConversationNodeId ?? currentConversation?.current_node_id,
     });
-    const slashMatch = slashRegistry.match(val);
-    const slashCommand = slashMatch?.command ?? null;
     const streamNodeId = resolveSlashStreamNodeId({
       sendNodeId,
       streamTargetPolicy: slashCommand?.stream_target_policy,
     });
     const request = sendNodeId ? buildRequest(sendNodeId) : null;
+    if (createdConversationId && request && titleInput) {
+      void generateConversationTitle(createdConversationId, titleInput).catch(() => {});
+    }
 
     if (conversationId && request && supervised) {
       // 首轮配置已在创建时保存，监督侧栏据此初始化；之后主输入框只调整执行者。
@@ -3341,7 +3355,7 @@ export default function ChatPage() {
           className="app-pane-header justify-between gap-2"
           style={{ background: 'var(--bg-surface)', borderBottom: '0.5px solid var(--border)' }}
         >
-          <span className="min-w-0 truncate font-semibold" style={{ color: 'var(--fg-secondary)' }}>{currentConversation?.title || '请选择对话'}</span>
+          <span className="min-w-0 truncate font-semibold" style={{ color: 'var(--fg-secondary)' }}>{currentConversation ? currentConversation.title || '未命名对话' : '请选择对话'}</span>
           <div className="flex items-center gap-2">
             <div className="view-toggle" role="tablist" aria-label="视图切换">
               <button
