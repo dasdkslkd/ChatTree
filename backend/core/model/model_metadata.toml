@@ -1,5 +1,5 @@
 # 模型能力元数据
-# 当前 GPT、Claude、Gemini、Qwen、DeepSeek、GLM、Kimi、MiMo 型号核对：2026-11-15。
+# 当前 GPT、Claude、Gemini、Qwen、DeepSeek、GLM、Kimi、MiMo 型号核对：2026-12-13。
 # 历史型号保留各自能力，不从新版推断。
 #
 # 运行时直接读取此仓库内置文件，不再复制到 Server Home。
@@ -11,6 +11,7 @@
 
 [sources]
 openai = "https://developers.openai.com/api/docs/models"
+openai_reasoning = "https://developers.openai.com/api/docs/guides/reasoning"
 anthropic_models = "https://platform.claude.com/docs/en/models/overview"
 anthropic_migration = "https://platform.claude.com/docs/en/models/opus-5-5/migration-guide"
 anthropic_effort = "https://platform.claude.com/docs/en/build-with-claude/effort"
@@ -19,12 +20,18 @@ gemini = "https://ai.google.dev/gemini-api/docs/models"
 gemini_thinking = "https://aistudio.google.com/docs/thinking"
 gemini_carbon = "https://aistudio.google.com/docs/whats-new-gemini-4-carbon"
 gemini_hydrogen = "https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen"
+gemini_neon = "https://aistudio.google.com/docs/models/gemini-4-neon"
 qwen = "https://www.alibabacloud.com/help/en/model-studio/text-generation-model"
 qwen_thinking = "https://www.alibabacloud.com/help/en/model-studio/deep-thinking"
+qwen_parameters = "https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions"
+qwen4_max = "https://help.aliyun.com/zh/model-studio/qwen4-max"
+qwen4_35b = "https://help.aliyun.com/zh/model-studio/qwen4-35b-a3b"
 deepseek = "https://api-docs.deepseek.com/quick_start/pricing"
 deepseek_thinking = "https://api-docs.deepseek.com/guides/thinking_mode"
 deepseek_parameters = "https://api-docs.deepseek.com/api/create-chat-completion"
 zai_glm = "https://docs.z.ai/guides/llm/glm-5.3"
+zai_glm_flash = "https://docs.z.ai/guides/vlm/glm-5.3-flash"
+zai_glm_54 = "https://docs.z.ai/guides/llm/glm-5.4"
 zai_parameters = "https://docs.z.ai/api-reference/llm/chat-completion"
 zai_model_switch = "https://docs.z.ai/devpack/latest-model"
 kimi = "https://platform.kimi.ai/docs/api/models-overview"
@@ -102,14 +109,26 @@ history_policy = "drop"
 strict = false
 controls = { thinking_style = "qwen" }
 
+[reasoning_profiles.qwen_chat_preserved]
+carrier = "chat_reasoning_content"
+history_policy = "all_assistant_messages"
+strict = false
+controls = { thinking_style = "qwen", effort_field = "reasoning_effort" }
+
+[reasoning_profiles.qwen_chat_effort]
+carrier = "chat_reasoning_content"
+history_policy = "drop"
+strict = false
+controls = { thinking_style = "qwen", effort_field = "reasoning_effort" }
+
 [reasoning_profiles.qwen_preserved_all]
 carrier = "chat_reasoning_content"
 history_policy = "all_assistant_messages"
 strict = true
 
 [[rules]]
-id = "openai-gpt-6-astra-6.1-sol"
-name_patterns = ["^gpt-6-astra(?:-.+)?$", "^gpt-6\\.1-sol(?:-.+)?$"]
+id = "openai-gpt-6-astra-sol-reasoning"
+name_patterns = ["^gpt-6(?:\\.[23])?-astra(?:-.+)?$", "^gpt-6\\.[12]-sol(?:-.+)?$"]
 protocol = "openai_responses"
 endpoint = "/responses"
 reasoning_profile = "openai_responses_native"
@@ -462,8 +481,33 @@ supports_vision = false
 thinking = { toggleable = true, default_enabled = true }
 
 [[rules]]
+id = "qwen4-max"
+# 无日期的预览别名已指向正式版，历史快照仍按预览版处理。
+name_patterns = ["^qwen4-max(?:-preview|-[0-9].*)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "qwen_chat_preserved"
+context_length = 1000000
+max_output_tokens = 262144
+supports_vision = true
+reasoning_effort = { levels = ["low", "high", "xhigh"], default = "high" }
+thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
+id = "qwen4-35b-a3b"
+name_patterns = ["^qwen4-35b-a3b(?:-[0-9].*)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "qwen_chat_effort"
+context_length = 1000000
+max_output_tokens = 262144
+supports_vision = true
+reasoning_effort = { levels = ["low", "high", "xhigh"], default = "high" }
+thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
 id = "qwen4-max-preview"
-name_patterns = ["^qwen4-max-preview(?:-[0-9].*)?$"]
+name_patterns = ["^qwen4-max-preview-[0-9].*$"]
 protocol = "openai_chat_completions"
 endpoint = "/chat/completions"
 reasoning_profile = "qwen_chat_display_only"
@@ -473,8 +517,20 @@ supports_vision = true
 thinking = { toggleable = true, default_enabled = true }
 
 [[rules]]
+id = "qwen3.8"
+name_patterns = ["^qwen3\\.8-(?:max|flash)(?:-.+)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "qwen_chat_preserved"
+context_length = 1000000
+max_output_tokens = 131072
+supports_vision = true
+reasoning_effort = { levels = ["low", "medium", "xhigh"], default = "xhigh" }
+thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
 id = "qwen3-main"
-name_patterns = ["^qwen3(?:\\.[567])?-(?:max|plus|flash)(?:-.+)?$", "^qwen3\\.8-(?:max|flash)(?:-.+)?$", "^qwen-(?:plus|flash)(?:-.+)?$"]
+name_patterns = ["^qwen3(?:\\.[567])?-(?:max|plus|flash)(?:-.+)?$", "^qwen-(?:plus|flash)(?:-.+)?$"]
 protocol = "openai_chat_completions"
 endpoint = "/chat/completions"
 reasoning_profile = "qwen_chat_display_only"
@@ -491,6 +547,18 @@ reasoning_profile = "qwen_chat_display_only"
 context_length = 131072
 supports_vision = false
 thinking = { toggleable = true, default_enabled = true }
+
+[[rules]]
+id = "glm-5.4-5.3-flash"
+name_patterns = ["^glm-5\\.(?:4|3-flashx?)(?:\\[1m\\])?(?:-.+)?$"]
+protocol = "openai_chat_completions"
+endpoint = "/chat/completions"
+reasoning_profile = "zai_preserved"
+context_length = 1000000
+max_output_tokens = 131072
+supports_vision = true
+reasoning_effort = { levels = ["low", "high", "max"], default = "max" }
+thinking = { toggleable = false, default_enabled = true }
 
 [[rules]]
 id = "glm-5.3"
@@ -571,8 +639,8 @@ reasoning_effort = { levels = ["low", "medium", "high"], default = "medium" }
 thinking = { toggleable = false, default_enabled = true }
 
 [[rules]]
-id = "gemini-4-hydrogen"
-name_patterns = ["^gemini-4-hydrogen(?:-[0-9].*)?$"]
+id = "gemini-4-hydrogen-neon"
+name_patterns = ["^gemini-4-(?:hydrogen|neon)(?:-[0-9].*)?$"]
 protocol = "gemini_generate_content"
 endpoint = "/models/{model}:generateContent"
 reasoning_profile = "gemini_signed_thought_level"

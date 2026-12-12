@@ -279,20 +279,9 @@ class OpenAICompatibleProvider(BaseProvider):
             )
 
         thinking_enabled = kwargs.pop("thinking_enabled", None)
-        profile = self.route.get("reasoning_profile") or {}
-        history_policy = str(profile.get("history_policy") or "drop")
-        if (
-            (profile.get("controls") or {}).get("thinking_style")
-            in {"zai", "kimi_keep", "mimo", "type"}
-            and thinking_enabled is False
-        ):
-            history_policy = "drop"
         body = self._build_chat_request_kwargs(
             model=model,
-            messages=self._convert_messages(
-                messages,
-                history_policy=history_policy,
-            ),
+            messages=messages,
             stream=False,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -353,21 +342,9 @@ class OpenAICompatibleProvider(BaseProvider):
                     yield chunk
                 return
 
-            profile = self.route.get("reasoning_profile") or {}
-            history_policy = str(profile.get("history_policy") or "drop")
-            if (
-                (profile.get("controls") or {}).get("thinking_style")
-                in {"zai", "kimi_keep", "mimo", "type"}
-                and thinking_enabled is False
-            ):
-                history_policy = "drop"
-            api_messages = self._convert_messages(
-                messages,
-                history_policy=history_policy,
-            )
             request_kwargs = self._build_chat_request_kwargs(
                 model=model,
-                messages=api_messages,
+                messages=messages,
                 stream=True,
                 max_tokens=max_tokens,
                 temperature=temperature,
@@ -1066,7 +1043,7 @@ class OpenAICompatibleProvider(BaseProvider):
     def _build_chat_request_kwargs(
         self,
         model: str,
-        messages: List[Dict[str, Any]],
+        messages: List[Message],
         stream: bool,
         max_tokens: Optional[int],
         temperature: Optional[float],
@@ -1077,9 +1054,15 @@ class OpenAICompatibleProvider(BaseProvider):
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[str] = None,
     ) -> Dict[str, Any]:
+        profile = self.route.get("reasoning_profile") or {}
+        controls = profile.get("controls") or {}
+        thinking_style = controls.get("thinking_style")
+        history_policy = profile.get("history_policy") or "drop"
+        if thinking_enabled is False and thinking_style in {"zai", "kimi_keep", "mimo", "type", "qwen"}:
+            history_policy = "drop"
         body: Dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": self._convert_messages(messages, history_policy=history_policy),
             "stream": stream,
             **extra_kwargs,
         }
@@ -1089,10 +1072,8 @@ class OpenAICompatibleProvider(BaseProvider):
             body["temperature"] = temperature
         if top_p is not None:
             body["top_p"] = top_p
-        controls = (self.route.get("reasoning_profile") or {}).get("controls") or {}
         if reasoning_effort and controls.get("effort_field") == "reasoning_effort":
             body["reasoning_effort"] = reasoning_effort
-        thinking_style = controls.get("thinking_style")
         if thinking_enabled is not None and thinking_style == "zai":
             body["thinking"] = {
                 "type": "enabled" if thinking_enabled else "disabled",
@@ -1108,6 +1089,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 "type": "enabled" if thinking_enabled else "disabled",
             }
         elif thinking_enabled is not None and thinking_style == "qwen":
+            if not thinking_enabled:
+                body.pop("reasoning_effort", None)
             body["extra_body"] = {
                 "enable_thinking": thinking_enabled,
                 "chat_template_kwargs": {"enable_thinking": thinking_enabled},

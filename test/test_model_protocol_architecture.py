@@ -964,7 +964,7 @@ def test_chat_reasoning_profiles_control_history_and_native_fields():
 
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("thinking_enabled", [False, True])
-@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-v4-pro", "mimo-v2.6-pro"])
+@pytest.mark.parametrize("model", ["deepseek-flash", "deepseek-v4-pro", "mimo-v2.6-pro", "qwen4-max"])
 def test_chat_models_send_controls_and_preserve_all_reasoning(streaming, thinking_enabled, model):
     from backend.core.model.model_metadata import resolve_route
 
@@ -1003,8 +1003,11 @@ def test_chat_models_send_controls_and_preserve_all_reasoning(streaming, thinkin
         assert chunks[-1]["status"] == StreamStatus.COMPLETE
     else:
         assert provider.generate_response(**kwargs)[0] == "完成"
-    assert provider.body["thinking"] == {"type": "enabled" if thinking_enabled else "disabled"}
-    if model_route["reasoning_profile"]["controls"].get("effort_field"):
+    if model == "qwen4-max":
+        assert provider._clean_payload(provider.body)["enable_thinking"] is thinking_enabled
+    else:
+        assert provider.body["thinking"] == {"type": "enabled" if thinking_enabled else "disabled"}
+    if model.startswith("deepseek") or (model == "qwen4-max" and thinking_enabled):
         assert provider.body["reasoning_effort"] == "low"
     else:
         assert "reasoning_effort" not in provider.body
@@ -1018,6 +1021,7 @@ def test_chat_models_send_controls_and_preserve_all_reasoning(streaming, thinkin
 @pytest.mark.parametrize(("model", "effort", "thinking_enabled", "expected"), [
     ("gemini-4-argon", "high", None, {"thinkingLevel": "high"}),
     ("gemini-4-carbon", "medium", None, {"thinkingLevel": "medium"}),
+    ("gemini-4-neon", "xhigh", None, {"thinkingLevel": "xhigh"}),
     ("gemini-4-hydrogen", "xhigh", None, {"thinkingLevel": "xhigh"}),
     ("gemini-3.8-flash", "medium", None, {"thinkingLevel": "medium"}),
     ("gemini-3.5-flash-lite", "minimal", None, {"thinkingLevel": "minimal"}),
