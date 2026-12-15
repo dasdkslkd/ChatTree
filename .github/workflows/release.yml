@@ -41,6 +41,8 @@ jobs:
             test/test_release_version.py \
             backend/tests/test_package_metadata.py \
             backend/tests/test_server_binary_packaging.py \
+            backend/tests/test_server_cli.py \
+            backend/tests/test_server_home_lock.py \
             backend/tests/test_server_routes.py \
             client_launcher/tests/test_app.py \
             client_launcher/tests/test_local_server.py \
@@ -154,15 +156,30 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v4
+      - name: Verify remote deployment assets
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          RELEASE_URL="$(gh release view "$GITHUB_REF_NAME" --json apiUrl --jq .apiUrl)"
+          gh api "$RELEASE_URL" \
+            --jq '.assets[] | select(.digest | test("^sha256:[0-9a-f]{64}$")) | .name' > runtime-assets.txt
+          for target in linux-x64 macos-arm64 windows-x64.exe; do
+            grep -Fx "ChatTree-Runtime-${VERSION}-${target}" runtime-assets.txt
+          done
       - name: Publish release
         shell: bash
         run: |
-          gh api \
-            --method POST \
-            "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-            -f "tag_name=$GITHUB_REF_NAME" \
-            -f "target_commitish=$GITHUB_SHA" \
-            --jq .body > release-notes.md
+          NOTES=".github/releases/$GITHUB_REF_NAME.md"
+          if [[ ! -f "$NOTES" ]]; then
+            NOTES=release-notes.md
+            gh api \
+              --method POST \
+              "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f "tag_name=$GITHUB_REF_NAME" \
+              -f "target_commitish=$GITHUB_SHA" \
+              --jq .body > "$NOTES"
+          fi
           RELEASE_FLAGS=(--latest)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             RELEASE_FLAGS=(--prerelease)
@@ -170,4 +187,4 @@ jobs:
           gh release edit "$GITHUB_REF_NAME" \
             --draft=false \
             "${RELEASE_FLAGS[@]}" \
-            --notes-file release-notes.md
+            --notes-file "$NOTES"
