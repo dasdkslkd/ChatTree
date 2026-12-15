@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend.core.subprocess_utils import subprocess_window_kwargs
 
 import backend.server_cli as server_cli
 
@@ -128,16 +127,13 @@ def test_start_spawns_detached_serve_with_log_and_json(tmp_path, monkeypatch, ca
     assert kwargs["shell"] is False
     assert kwargs["env"]["CHATTREE_HOME"] == str(tmp_path.resolve())
     assert kwargs["cwd"]
-    expected_spawn = subprocess_window_kwargs(new_process_group=True)
-    assert kwargs["creationflags"] == expected_spawn["creationflags"]
-    if "startupinfo" in expected_spawn:
-        assert kwargs["startupinfo"].dwFlags == expected_spawn["startupinfo"].dwFlags
-        assert (
-            kwargs["startupinfo"].wShowWindow
-            == expected_spawn["startupinfo"].wShowWindow
-        )
-    if "start_new_session" in expected_spawn:
-        assert kwargs["start_new_session"] is expected_spawn["start_new_session"]
+    if os.name == "nt":
+        assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
+        assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
+        assert kwargs["startupinfo"].dwFlags & subprocess.STARTF_USESHOWWINDOW
+        assert kwargs["startupinfo"].wShowWindow == subprocess.SW_HIDE
+    else:
+        assert kwargs["start_new_session"] is True
     assert (tmp_path / "logs" / "server.log").exists()
 
     payload = json.loads(capsys.readouterr().out)
