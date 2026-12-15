@@ -84,7 +84,8 @@ jobs:
         include:
           - os: windows-latest
             target: win
-          - os: ubuntu-latest
+          # 运行程序会被传到远端；构建时不能引入高于 Ubuntu 22.04 的 glibc 依赖。
+          - os: ubuntu-22.04
             target: linux
           - os: macos-latest
             target: mac
