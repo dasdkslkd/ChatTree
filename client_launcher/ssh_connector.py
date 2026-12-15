@@ -161,6 +161,8 @@ class SshServerConnector:
             trust_env=False,
             follow_redirects=False,
         )
+        # 隧道的回环请求必须直连；GitHub 下载使用系统代理，且不共享服务端会话。
+        self._release_client = httpx.AsyncClient(transport=transport)
         self._download_lock = asyncio.Lock()
         self._tunnels: dict[str, _Tunnel] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -324,6 +326,7 @@ class SshServerConnector:
                 await asyncio.to_thread(tunnel.process.wait)
         self._tunnels.clear()
         await self._client.aclose()
+        await self._release_client.aclose()
 
     def _target(self, profile: ServerProfile) -> tuple[str, int]:
         if profile.kind != "ssh" or profile.ssh is None:
@@ -511,7 +514,7 @@ class SshServerConnector:
         if status == MISSING_RUNTIME:
             await self._emit_phase(phase_callback, "remote_download")
             async with self._download_lock:
-                path, digest = await cached_runtime(self._client, self._settings.client_home, asset)
+                path, digest = await cached_runtime(self._release_client, self._settings.client_home, asset)
             await self._emit_phase(phase_callback, "remote_upload")
             await self._remote_command(
                 host, log_path, "remote_upload", install_command(asset, digest), source=path,
