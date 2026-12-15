@@ -921,6 +921,12 @@ def test_failed_in_run_compaction_resumes_without_repeating_completed_work(tmp_p
     conversation = manager.create_conversation("压缩失败恢复原阶段")
     cid = conversation.metadata["id"]
 
+    async def read_file(*args, **kwargs):
+        # 工具结果须大于本轮移除的请求时间提示，才能把净用量推过阈值。
+        return "文件正文" * 32
+
+    monkeypatch.setattr(manager.tool_manager, "execute_tool", read_file)
+
     class Provider(CompactProvider):
         closed = False
         compact_succeeds = False

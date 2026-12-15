@@ -3,7 +3,6 @@ import json
 from time import time
 from types import SimpleNamespace, MethodType
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -20,7 +19,6 @@ from backend.core.capabilities.types import (
 from backend.core.config.config import cfg
 from backend.core.config.types import StreamStatus
 from backend.core.persistence import SQLiteRunRepository
-from backend.core.prompts import types as prompt_types
 from backend.core.storage.chat_storage import ChatStorage
 from backend.core.storage.prompt_storage import PromptStorage
 from backend.core.runs import RunManager
@@ -336,9 +334,7 @@ def test_subagent_max_turns_limits_model_rounds():
 
 
 @pytest.mark.parametrize("runtime", [None, "workflow"])
-def test_subagent_refreshes_request_time_after_tools(monkeypatch, runtime):
-    now = datetime(2026, 11, 13, 23, 59, 59, tzinfo=timezone(timedelta(hours=8)))
-    monkeypatch.setattr(prompt_types, "datetime", SimpleNamespace(now=lambda: SimpleNamespace(astimezone=lambda: now)))
+def test_delegated_input_and_subagent_tool_results_do_not_send_request_time(monkeypatch, runtime):
     agent = AgentDefinition(name="worker", tools=["read"], metadata={"runtime": runtime})
     provider = FakeProvider([
         [{
@@ -351,8 +347,6 @@ def test_subagent_refreshes_request_time_after_tools(monkeypatch, runtime):
     executor, run_manager = make_executor(agent, provider)
 
     async def execute_tool(*_args, **_kwargs):
-        nonlocal now
-        now += timedelta(seconds=1)
         return "ok"
 
     monkeypatch.setattr(executor.chat_manager.tool_manager, "execute_tool", execute_tool)
@@ -364,17 +358,10 @@ def test_subagent_refreshes_request_time_after_tools(monkeypatch, runtime):
 
     asyncio.run(run())
     assert provider.call_count == 2
-    for call, expected in zip(provider.calls, ("2026-11-13 23:59:59", "2026-11-14 00:00:00")):
-        lines = [
-            line for message in call["messages"]
-            for line in str(message.get("content") or "").splitlines()
-            if line.startswith("本次请求发送时间：")
-        ]
-        assert lines == [f"本次请求发送时间：{expected} UTC+8"]
-        assert call["messages"][-1]["content"] == lines[0]
     first, second = [call["messages"] for call in provider.calls]
-    assert second[:len(first) - 1] == first[:-1]
-    assert second[-2]["tool_call_id"] == "read-1"
+    assert all((message.get("metadata") or {}).get("prompt_section") != "request_time" for message in second)
+    assert second[:len(first)] == first
+    assert second[-1]["tool_call_id"] == "read-1"
 
 
 

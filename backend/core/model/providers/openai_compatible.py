@@ -979,10 +979,14 @@ class OpenAICompatibleProvider(BaseProvider):
             await asyncio.to_thread(self._probe_chat_endpoint, str(body.get("model") or ""))
         for attempt in (0, 1):
             try:
+                headers = await asyncio.to_thread(self._headers, stream=True)
+                if stream_controller and (self.config.get("auth") or {}).get("subscription") == "chatgpt":
+                    # 订阅缓存按会话路由；模型实例由多个会话共用。
+                    headers["session-id"] = stream_controller.conversation_id
                 async for line in iter_sse_lines(
                     self._url(path),
                     self._clean_payload(body),
-                    await asyncio.to_thread(self._headers, stream=True),
+                    headers,
                     self.config,
                     ProviderHTTPError,
                     stream_controller,
@@ -1184,10 +1188,16 @@ class OpenAICompatibleProvider(BaseProvider):
                 if item.get("route_id") == self.route["route_id"]
                 and isinstance(item.get("native_payload"), dict)
             ]
-            response_input.extend(
-                deepcopy(item["native_payload"])
-                for item in sorted(native_items, key=lambda item: int(item.get("index", 0)))
-            )
+            # 同一路由的原生输出保留顺序和扩展字段，通用历史只补齐缺失项。
+            native_call_ids = set()
+            has_native_message = False
+            for item in sorted(native_items, key=lambda item: int(item.get("index", 0))):
+                payload = item["native_payload"]
+                response_input.append(deepcopy(payload))
+                if payload.get("type") == "function_call":
+                    native_call_ids.add(payload.get("call_id") or payload.get("id"))
+                elif payload.get("type") == "message":
+                    has_native_message = True
             raw_role = msg["role"]
             role = raw_role.value if hasattr(raw_role, "value") else str(raw_role)
             content = msg.get("content") or ""
@@ -1195,14 +1205,16 @@ class OpenAICompatibleProvider(BaseProvider):
 
             if role == "system":
                 role = "developer"
-            if role == "assistant" and msg.get("tool_calls"):
-                if content:
+            if role == "assistant" and (native_items or msg.get("tool_calls")):
+                if content and not has_native_message:
                     response_input.append({
                         "type": "message",
                         "role": "assistant",
                         "content": responses_content,
                     })
                 for tool_call in msg.get("tool_calls") or []:
+                    if tool_call.get("id") in native_call_ids:
+                        continue
                     fn = tool_call.get("function") or {}
                     response_input.append({
                         "type": "function_call",

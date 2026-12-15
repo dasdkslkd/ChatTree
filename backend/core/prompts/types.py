@@ -62,7 +62,7 @@ class PromptBuildRequest:
 
 
 def request_time_message() -> dict[str, Any]:
-    """仅在发送时追加时间，避免重写可缓存的历史前缀。"""
+    """仅随新用户消息发送，不写入可缓存的历史。"""
     now = datetime.now().astimezone()
     offset = now.strftime("%z")
     zone = f"UTC{offset[0]}{int(offset[1:3])}"

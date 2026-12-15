@@ -121,8 +121,10 @@ def test_consecutive_steers_preserve_tool_result_order_and_target_isolation(http
     assert terminal["status"] == "completed"
     assert [runtime.run_manager.resolved_text(record["content"]) for record in applied[1:]] == [f"echo:引导 {index}" for index in range(8)]
     assert len([record for record in records if record["record_type"] == "tool_result_committed"]) == 1
-    request = runtime.mock_state.snapshot()["requests"][-1]
-    assert any("工具真实结果" in str(message["content"]) for message in request["messages"] if message["role"] == "tool")
+    first, second = runtime.mock_state.snapshot()["requests"]
+    for request, expected_count in ((first, 1), (second, len(applied) - 1)):
+        assert sum("本次请求发送时间：" in message["content"] for message in request["messages"]) == expected_count
+    assert any("工具真实结果" in str(message["content"]) for message in second["messages"] if message["role"] == "tool")
     assert runtime.mock_state.errors == 0
 
 

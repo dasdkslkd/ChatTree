@@ -22,6 +22,7 @@ from backend.core.config.types import (
     ModelProtocol,
     ModelRoute,
     StreamChunk,
+    StreamController,
     StreamStatus,
 )
 from backend.core.model.model_manager import ModelManager
@@ -532,6 +533,7 @@ def test_stream_failure_triggers_protocol_recovery(monkeypatch):
     async def fake_iter_sse_lines(
         url, body, headers, config, error_cls, stream_controller,
     ):
+        assert "session-id" not in headers
         urls.append(url)
         if len(urls) == 1:
             raise error_cls(404, "not found", {})
@@ -548,6 +550,7 @@ def test_stream_failure_triggers_protocol_recovery(monkeypatch):
         async for event in model._iter_sse_events(
             model.route["endpoint"],
             {"model": "kimi-k3", "messages": []},
+            stream_controller=StreamController("node", "conversation"),
         ):
             events.append(event)
         return events
@@ -1048,7 +1051,7 @@ def test_gemini_request_uses_metadata_thinking_controls(model, effort, thinking_
     assert body["generationConfig"]["maxOutputTokens"] == 4096
 
 
-def test_minimal_model_state_survives_sqlite_restart(tmp_path):
+def test_responses_replay_native_items_once_after_sqlite_restart(tmp_path):
     persistence = SQLitePersistence(tmp_path / "sqlite")
     persistence.initialize()
     repository = ChatRepository(persistence)
@@ -1059,10 +1062,16 @@ def test_minimal_model_state_survives_sqlite_restart(tmp_path):
         "encrypted_content": "opaque" * 5_000,
         "unknown_provider_field": {"nested": True},
     }
+    native = [
+        payload,
+        {"type": "message", "role": "assistant", "phase": "commentary",
+         "content": [{"type": "output_text", "text": "checking"}]},
+        {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+         "name": "lookup", "arguments": "{}", "namespace": "chattree"},
+    ]
     asyncio.run(commit_records(repository, conversation_id, node_id, [
-        message_record("assistant", "", model_route_id="gateway:gpt:responses",
-                       round_index=0, model_state_items=[{"kind": "reasoning", "payload": payload}]),
-        message_record("assistant", "done", round_index=1),
+        message_record("assistant", "checking", model_route_id="gateway:gpt:responses", round_index=0,
+                       model_state_items=[{"kind": item["type"], "payload": item} for item in native]),
     ]))
 
     reopened = ChatRepository(SQLitePersistence(tmp_path / "sqlite"))
@@ -1072,8 +1081,19 @@ def test_minimal_model_state_survives_sqlite_restart(tmp_path):
         conversation_id,
         [node_id],
     )[node_id]
-    assert items[0]["native_payload"] == payload
-    assert items[0]["route_id"] == "gateway:gpt:responses"
+    adapter = OpenAICompatibleProvider({}, route("openai_responses", route_id="gateway:gpt:responses"))
+    calls = [{"id": call_id, "function": {"name": "lookup", "arguments": "{}"}} for call_id in ("call_1", "call_2")]
+    _, replay = adapter._convert_messages_to_responses_input([
+        {"role": "assistant", "content": "checking", "model_state_items": items, "tool_calls": calls},
+        {"role": "tool", "tool_call_id": "call_1", "content": "one"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "two"},
+    ])
+    assert replay == [
+        *native,
+        {"type": "function_call", "call_id": "call_2", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "one"},
+        {"type": "function_call_output", "call_id": "call_2", "output": "two"},
+    ]
 
 
 def test_gemini_native_tool_state_survives_sqlite_restart(tmp_path):

@@ -1598,11 +1598,18 @@ class ChatManager:
             )
             tool_round = 0
             model_round_index = 0
+            run_records = self.run_manager.read_records(run_id) if run_id and self.run_manager else []
             seen_run_inputs = {
-                str(record["message_id"])
-                for record in self.run_manager.read_records(run_id)
+                str(record["message_id"]) for record in run_records
                 if record["record_type"] == "message_committed"
-            } if run_id and self.run_manager else set()
+            }
+            pending_user_inputs = 0
+            if not (append_to_existing_node or suppress_user_message or hidden_user_message):
+                pending_user_inputs = sum(
+                    record["record_type"] == "message_committed"
+                    and record["role"] == "user" and record["audience"] == "both"
+                    for record in run_records
+                ) if run_id and self.run_manager else 1
             plan_guard_nudge_count = 0
             max_plan_guard_nudges = 3
 
@@ -1619,10 +1626,11 @@ class ChatManager:
                         tokens_used=tokens_used,
                     ))
                     break
-                has_run_input, last_pre_compact_message_id = await self._consume_run_inputs(
+                has_run_input, last_pre_compact_message_id, user_input_count = await self._consume_run_inputs(
                     conversation_id, new_node["id"], run_id, messages, seen_run_inputs,
                     finish=False,
                 )
+                pending_user_inputs += user_input_count
                 if has_run_input and loop_finished:
                     assistant_message_id = str(uuid.uuid4())
                     pending_terminal_chunks.clear()
@@ -1717,11 +1725,11 @@ class ChatManager:
                 input_breakdown = self._input_token_breakdown(messages, tools)
                 live_context_input_tokens = sum(input_breakdown.values())
                 if context_usage:
-                    # 已确认的上下文不再重新估算，只计入此后新增的消息和工具结果。
+                    # 按请求的净变化校准已确认用量，包括下轮不再发送的临时提示。
                     live_context_input_tokens = (
                         max(live_context_input_tokens, usage_total(context_usage))
                         if context_estimate is None
-                        else usage_total(context_usage) + max(live_context_input_tokens - context_estimate, 0)
+                        else usage_total(context_usage) + live_context_input_tokens - context_estimate
                     )
                 fresh_turn = not model_round_index and not append_to_existing_node and (dialogue_only or preview.metadata.get("supervised"))
                 current_inputs = []
@@ -1742,7 +1750,8 @@ class ChatManager:
                         target_provider=target_provider,
                         context_window=self._effective_context_window(meta.get("context_length")),
                         created_by_run_id=run_id,
-                        context_tokens=live_context_input_tokens,
+                        # 已观测到的上下文达标时仍需压缩，不能被下一次请求的粗估抵消。
+                        context_tokens=max(live_context_input_tokens, usage_total(context_usage)),
                         stream_controller=controller,
                         context_messages=[message for message in messages if message not in current_inputs] if fresh_turn else messages,
                         tools=tools,
@@ -1758,10 +1767,11 @@ class ChatManager:
                         context_estimate = 0
                         input_breakdown = self._input_token_breakdown(messages, tools)
                         live_context_input_tokens = sum(input_breakdown.values())
-                has_run_input, _ = await self._consume_run_inputs(
+                has_run_input, _, user_input_count = await self._consume_run_inputs(
                     conversation_id, new_node["id"], run_id, messages, seen_run_inputs,
                     finish=loop_finished,
                 )
+                pending_user_inputs += user_input_count
                 if has_run_input:
                     if loop_finished:
                         assistant_message_id = str(uuid.uuid4())
@@ -1778,14 +1788,22 @@ class ChatManager:
                             tokens_used=tokens_used,
                         ))
                     break
-                round_input_usage = estimated_usage(live_context_input_tokens, 0)
-                for key in ("cached_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
-                    if context_usage and key in context_usage:
-                        round_input_usage[key] = context_usage[key]
-                round_input_usage["input_tokens"] -= sum(
-                    round_input_usage.get(key, 0)
-                    for key in ("cache_creation_input_tokens", "cache_read_input_tokens")
+                request_time_messages = [Message(request_time_message()) for _ in range(pending_user_inputs)]
+                pending_user_inputs = 0
+                request_time_tokens = self._rough_token_count_for_messages(request_time_messages)
+                input_breakdown["dynamic_prompt"] += request_time_tokens
+                cache_usage = {
+                    key: context_usage[key] for key in ("cached_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+                    if context_usage and key in context_usage
+                }
+                cache_input_tokens = cache_usage.get("cache_creation_input_tokens", 0) + cache_usage.get("cache_read_input_tokens", 0)
+                live_context_input_tokens = max(
+                    live_context_input_tokens + request_time_tokens,
+                    cache_input_tokens + cache_usage.get("cached_tokens", 0),
                 )
+                round_input_usage = estimated_usage(live_context_input_tokens, 0)
+                round_input_usage.update(cache_usage)
+                round_input_usage["input_tokens"] -= cache_input_tokens
                 round_input_usage["input_breakdown"] = input_breakdown
                 provider_started = perf_counter()
                 rate_sample_started: float | None = None
@@ -1806,7 +1824,7 @@ class ChatManager:
                 ):
                     async for chunk in controller.response_until_input(provider.generate_response_stream(
                         model=target_model,
-                        messages=[*messages, Message(request_time_message())],
+                        messages=[*messages, *request_time_messages],
                         stream_controller=controller,
                         tools=tools,
                         tool_choice="auto" if tools else None,
@@ -2688,9 +2706,9 @@ class ChatManager:
     async def _consume_run_inputs(
         self, conversation_id: str, node_id: str, run_id: Optional[str],
         messages: List[Message], seen: set[str], *, finish: bool,
-    ) -> tuple[bool, Optional[str]]:
+    ) -> tuple[bool, Optional[str], int]:
         if not run_id or self.run_manager is None:
-            return False, None
+            return False, None, 0
         async with self._lock_for(conversation_id):
             records = self.run_manager.read_records(run_id)
             pending = [
@@ -2699,8 +2717,10 @@ class ChatManager:
                     or (record["record_type"] == "message_committed" and record.get("subtype") == "delegation"))
                 and record["message_id"] not in seen
             ]
+            user_input_count = 0
             for record in pending:
                 if record["record_type"] == "run_input_received":
+                    user_input_count += 1
                     payload = {key: value for key, value in record.items() if key not in {"record_type", "record_index"}}
                     await self.run_manager.append_event(run_id, canonical_run_event("message_committed", payload))
                     messages.extend(self._prepare_multimodal_messages([
@@ -2726,7 +2746,7 @@ class ChatManager:
                 record["message_id"] for record in reversed(records)
                 if record["record_type"] == "message_committed"
             )
-            return bool(pending), last_message_id
+            return bool(pending), last_message_id, user_input_count
 
     async def stop_stream(self, node_id: str) -> bool:
         """终止指定节点的流式生成（同步置位停止标志，不用 fire-and-forget task）。"""

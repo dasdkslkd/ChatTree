@@ -13,7 +13,7 @@ from backend.core.prompts import types as prompt_types
     ("override", -210, "UTC-3:30"),
     ("append", 345, "UTC+5:45"),
 ])
-def test_runtime_time_is_generated_for_each_request(monkeypatch, custom_mode, offset_minutes, expected_zone):
+def test_request_time_formats_each_new_clock_reading(monkeypatch, custom_mode, offset_minutes, expected_zone):
     now = datetime(2026, 11, 13, 23, 59, 59, tzinfo=timezone(timedelta(minutes=offset_minutes)))
     monkeypatch.setattr(prompt_types, "datetime", SimpleNamespace(now=lambda: SimpleNamespace(astimezone=lambda: now)))
     context = prompt_types.RuntimePromptContext(name="main", content="运行时上下文")

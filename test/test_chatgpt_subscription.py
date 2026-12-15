@@ -20,6 +20,7 @@ from backend.api.dependencies import get_config_manager
 from backend.api.routes import config as config_routes
 from backend.core.auth import chatgpt, subscription
 from backend.core.config.config import Config, DEFAULT_MODEL_TRANSPORT, cfg
+from backend.core.config.types import StreamController
 from backend.core.model.model_manager import ModelManager
 from backend.core.model.providers import openai_compatible
 from backend.core.model.providers.retry import classify_retry_error
@@ -206,13 +207,15 @@ def test_plan_route_request_and_function_history(account, monkeypatch):
     pc["model_transport"] = dict(DEFAULT_MODEL_TRANSPORT)
     manager = ModelManager()
     provider = manager.get_model("plan", "future-model")
-    provider.config["model_transport"].update(max_stream_retries=0)
+    provider.config["model_transport"].update(max_stream_retries=1, retry_base_delay_seconds=0)
     seen = []
     async def stream(url, body, headers, *_):
-        seen.append(deepcopy(body))
+        seen.append((headers.get("session-id"), deepcopy(body)))
         assert url == chatgpt.API_BASE + "/responses"
         assert headers["Authorization"] == "Bearer initial-access"
-        assert not {"originator", "client_version", "session-id", "ChatGPT-Account-Id"}.intersection(headers)
+        assert not {"originator", "client_version", "ChatGPT-Account-Id"}.intersection(headers)
+        if len(seen) == 1:
+            raise httpx.ConnectError("连接中断")
         output = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "完成"}]}]
         yield 'data: ' + json.dumps({"type": "response.completed", "response": {"output": output}})
     monkeypatch.setattr(openai_compatible, "iter_sse_lines", stream)
@@ -222,14 +225,17 @@ def test_plan_route_request_and_function_history(account, monkeypatch):
         {"role": "tool", "tool_call_id": "call-1", "content": "文件内容"},
     ]
     async def run():
-        return [chunk async for chunk in provider.generate_response_stream(
-            "future-model", messages, max_tokens=10, temperature=0.3,
-            tools=[{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {}}}}],
-            top_p=0.9, metadata={"ignored": True}, previous_response_id="old-response", prompt_cache_retention="24h",
-            extra_body={"store": True, "temperature": 0.8, "top_p": 0.9},
-        )]
-    chunks = asyncio.run(run())
-    body = seen[0]
+        for controller in (StreamController("n1", "a"), StreamController("n2", "b"), StreamController("n3", "a"), None):
+            chunks = [chunk async for chunk in provider.generate_response_stream(
+                "future-model", messages, stream_controller=controller, max_tokens=10, temperature=0.3,
+                tools=[{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {}}}}],
+                top_p=0.9, metadata={"ignored": True}, previous_response_id="old-response", prompt_cache_retention="24h",
+                extra_body={"store": True, "temperature": 0.8, "top_p": 0.9},
+            )]
+            assert chunks[-1]["status"] == "complete"
+    asyncio.run(run())
+    assert [session for session, _ in seen] == ["a", "a", "b", "a", None]
+    body = seen[0][1]
     assert body["store"] is False and body["stream"] is True
     assert not {"max_output_tokens", "temperature", "top_p", "metadata", "previous_response_id", "prompt_cache_retention"}.intersection(body)
     assert body["input"][0]["role"] == "developer"
@@ -237,7 +243,6 @@ def test_plan_route_request_and_function_history(account, monkeypatch):
     assert body["input"][2]["call_id"] == "call-1"
     assert body["tools"][0]["type"] == "namespace"
     assert body["tools"][0]["tools"][0]["name"] == "read_file"
-    assert chunks[-1]["status"] == "complete"
 
 
 def test_plan_sync_and_stream_errors(account, monkeypatch):

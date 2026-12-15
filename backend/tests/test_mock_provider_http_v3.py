@@ -3404,6 +3404,9 @@ def test_http_continue_reuses_stopped_run(http_v3_runtime):
     snapshot = TranscriptAssembler(runtime.persistence).snapshot(conversation["id"], run["target_node_id"])
     assert "同一运行重试完成。" in json.dumps(snapshot, ensure_ascii=False)
     assert not any(item["type"] == "run_status" for item in snapshot["items"])
+    requests = runtime.mock_state.snapshot()["requests"]
+    assert [sum("本次请求发送时间：" in message["content"] for message in request["messages"])
+            for request in requests] == [1, *([0] * (len(requests) - 1))]
     assert runtime.mock_state.errors == 0
 
 
@@ -3681,7 +3684,7 @@ def test_mock_provider_file_diffs_persist_full_snapshots_and_arguments(
     assert runtime.mock_state.errors == 0
 
 
-def test_request_time_refresh_keeps_chat_tool_loop_prefix(http_v3_runtime, monkeypatch):
+def test_request_time_follows_new_user_message_without_changing_history(http_v3_runtime, monkeypatch):
     from datetime import datetime, timedelta, timezone
     from backend.core.prompts import types as prompt_types
     from mock_provider.scripts import Content, Finish, SCENARIOS, ToolCall, VerifyToolResult
@@ -3707,9 +3710,9 @@ def test_request_time_refresh_keeps_chat_tool_loop_prefix(http_v3_runtime, monke
     assert len(requests) == 2
     first, second = [request["messages"] for request in requests]
     assert first[-1] == {"role": "system", "content": "本次请求发送时间：2026-11-14 23:59:59 UTC+8"}
-    assert second[-1] == {"role": "system", "content": "本次请求发送时间：2026-11-15 00:00:00 UTC+8"}
+    assert all("本次请求发送时间：" not in message["content"] for message in second)
     assert second[:len(first) - 1] == first[:-1]
-    assert second[-2]["role"] == "tool"
+    assert second[-1]["role"] == "tool"
     assert not any("本次请求发送时间" in json.dumps(record, ensure_ascii=False) for record in _records(runtime, run["run_id"]))
 
     followup = _start_run(
@@ -3721,6 +3724,7 @@ def test_request_time_refresh_keeps_chat_tool_loop_prefix(http_v3_runtime, monke
     requests = runtime.mock_state.snapshot()["requests"]
     assert len(requests) == 3
     third = requests[2]["messages"]
-    assert third[-1] == {"role": "system", "content": "本次请求发送时间：2026-11-15 00:00:01 UTC+8"}
+    assert third[-1] == {"role": "system", "content": "本次请求发送时间：2026-11-15 00:00:00 UTC+8"}
     assert third[:len(first) - 1] == first[:-1]
+    assert all("本次请求发送时间：" not in message["content"] for message in third[:-1])
     assert requests[2]["tools"] == requests[1]["tools"]
