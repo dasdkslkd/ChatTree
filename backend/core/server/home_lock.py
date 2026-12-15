@@ -23,7 +23,9 @@ class ServerHomeLockError(RuntimeError):
 
 
 class ServerHomeInUseError(ServerHomeLockError):
-    pass
+    def __init__(self, message: str, *, owner: dict[str, object] | None = None) -> None:
+        super().__init__(message)
+        self.owner = owner
 
 
 class ServerHomeLock:
@@ -200,5 +202,6 @@ class ServerHomeLock:
             "used by another running ChatTree Server. "
             f"CHATTREE_HOME={self.home}; lock_file={self.lock_path}; "
             f"owner({owner_text}). Stop the existing Server or choose a different "
-            "CHATTREE_HOME."
+            "CHATTREE_HOME.",
+            owner=owner,
         )

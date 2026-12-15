@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
@@ -26,25 +25,6 @@ def _require_real_ssh_host() -> str:
     host = _real_ssh_host()
     if not host:
         pytest.skip(f"set {REAL_SSH_ENV} to run real SSH E2E")
-    result = subprocess.run(
-        [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            host,
-            "chattree-server",
-            "--version",
-        ],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=10,
-    )
-    if result.returncode != 0:
-        pytest.skip(
-            f"real SSH E2E requires `ssh {host}` and remote chattree-server: "
-            f"{result.stderr.strip() or result.stdout.strip()}"
-        )
     return host
 
 

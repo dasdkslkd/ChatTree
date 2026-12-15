@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -9,11 +12,17 @@ import pytest
 
 from backend.core.server import SERVER_VERSION
 from client_launcher.models import LauncherError, ServerProfile, SshTarget
+from client_launcher.remote_runtime import install_command, runtime_asset, server_command
 from client_launcher.settings import LauncherSettings
 from client_launcher.ssh_connector import SshConnectionError, SshServerConnector, _Tunnel
 
 
 SERVER_A = "11111111-1111-4111-8111-111111111111"
+
+
+LINUX_ASSET = f"ChatTree-Runtime-{SERVER_VERSION}-linux-x64"
+PROBE = ["ssh", "-T", "gpu-box", "uname -sm"]
+VERSION = ["ssh", "-T", "gpu-box", server_command(LINUX_ASSET, "--version")]
 
 
 class FakeProcess:
@@ -84,6 +93,113 @@ def _profile(host: str = "gpu-box") -> ServerProfile:
     )
 
 
+@pytest.mark.parametrize(("platform", "suffix"), [
+    ("Linux x86_64", "linux-x64"),
+    ("Darwin arm64", "macos-arm64"),
+    ("Windows AMD64", "windows-x64.exe"),
+])
+def test_deploy_checks_release_upload_and_version_then_reuses_cache(tmp_path, platform, suffix):
+    payload = bytes(range(256))
+    name = f"ChatTree-Runtime-{SERVER_VERSION}-{suffix}"
+    digest = hashlib.sha256(payload).hexdigest()
+    installed = set()
+    downloads = []
+
+    def github(request):
+        if request.url.host == "api.github.com":
+            assert request.url.path.endswith(f"/releases/tags/v{SERVER_VERSION}")
+            return httpx.Response(200, json={
+                "tag_name": f"v{SERVER_VERSION}",
+                "assets": [{"name": name, "digest": f"sha256:{digest}"}],
+            })
+        assert str(request.url) == f"https://github.com/dasdkslkd/ChatTree/releases/download/v{SERVER_VERSION}/{name}"
+        downloads.append(name)
+        return httpx.Response(200, content=payload)
+
+    def popen(argv, stdin, **kwargs):
+        host, command = argv[-2:]
+        assert argv[:2] == ["ssh", "-T"]
+        if command == "uname -sm" and platform.startswith("Windows"):
+            return FakeProcess(1)
+        if stdin != subprocess.DEVNULL:
+            assert stdin.read() == payload
+            installed.add(host)
+            return FakeProcess(0)
+        if command == server_command(name, "--version"):
+            if host not in installed:
+                return FakeProcess(44)
+            return FakeProcess(0, output=f"chattree-server {SERVER_VERSION}")
+        return FakeProcess(0, output=platform)
+
+    async def scenario():
+        connector = SshServerConnector(
+            _settings(tmp_path), popen_factory=popen, transport=httpx.MockTransport(github),
+        )
+        for host in ["one", "two", "one"]:
+            phases = []
+            assert await connector._ensure_runtime(host, tmp_path / "ssh.log", phases.append) == name
+            assert phases == (["remote_platform", "remote_version"] if host == "one" and "two" in installed
+                              else ["remote_platform", "remote_version", "remote_download", "remote_upload", "remote_version"])
+        await connector.close()
+        assert downloads == [name]
+        assert installed == {"one", "two"}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("platform", "error"), [
+    ("Linux aarch64", "remote_platform_unsupported"),
+    ("Linux x86_64", "remote_asset_corrupt"),
+])
+def test_deployment_rejects_unsupported_or_corrupt_asset_before_upload(tmp_path, platform, error):
+    def popen(argv, **kwargs):
+        if argv == PROBE:
+            return FakeProcess(0, output=platform)
+        assert argv == VERSION
+        return FakeProcess(44)
+
+    def github(request):
+        assert platform == "Linux x86_64"
+        if request.url.host == "api.github.com":
+            return httpx.Response(200, json={
+                "tag_name": f"v{SERVER_VERSION}",
+                "assets": [{"name": LINUX_ASSET, "digest": "sha256:" + "0" * 64}],
+            })
+        return httpx.Response(200, content=b"truncated")
+
+    async def scenario():
+        connector = SshServerConnector(
+            _settings(tmp_path), popen_factory=popen, transport=httpx.MockTransport(github),
+        )
+        with pytest.raises(LauncherError) as exc:
+            await connector.connect(_profile(), None)
+        await connector.close()
+        assert exc.value.code == error
+        assert not any(path.is_file() for path in tmp_path.rglob("ChatTree-Runtime-*"))
+
+    asyncio.run(scenario())
+
+
+def test_native_shell_publishes_only_complete_runtime(tmp_path):
+    platform = {"win32": "Windows AMD64", "linux": "Linux x86_64", "darwin": "Darwin arm64"}[sys.platform]
+    name = runtime_asset(platform)
+    home = tmp_path / "remote home"
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+    payload = bytes(range(256)) * 1024
+    digest = hashlib.sha256(payload).hexdigest()
+    target = home / ".chattree" / "bin" / SERVER_VERSION / name
+    for content, status in [(payload[:50], 45), (payload, 0)]:
+        command = install_command(name, digest)
+        argv = command.split() if os.name == "nt" else ["sh", "-c", command]
+        result = subprocess.run(argv, env=env, input=content, timeout=20)
+        assert result.returncode == status
+        assert not list(target.parent.glob("*.part"))
+        assert target.exists() == (status == 0)
+    assert target.read_bytes() == payload
+    assert os.access(target, os.X_OK)
+
+
 def test_connect_starts_remote_server_then_tunnel_to_reported_port(
     tmp_path: Path,
 ):
@@ -97,7 +213,9 @@ def test_connect_starts_remote_server_then_tunnel_to_reported_port(
             assert kwargs["stdin"] is subprocess.DEVNULL
             if "-N" in argv:
                 process = FakeProcess(None)
-            elif "--version" in argv:
+            elif argv == PROBE:
+                process = FakeProcess(0, output="Linux x86_64\n")
+            elif argv == VERSION:
                 process = FakeProcess(
                     0,
                     output=f"chattree-server {SERVER_VERSION}\n",
@@ -140,23 +258,11 @@ def test_connect_starts_remote_server_then_tunnel_to_reported_port(
 
         assert connected.endpoint == "http://127.0.0.1:19081"
         assert connected.server_instance_id == SERVER_A
-        assert calls[0] == [
-            "ssh",
-            "gpu-box",
-            "chattree-server",
-            "--version",
-        ]
-        assert calls[1] == [
-            "ssh",
-            "gpu-box",
-            "chattree-server",
-            "start",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-        ]
-        assert calls[2] == [
+        assert calls[:2] == [PROBE, VERSION]
+        assert calls[2][:3] == ["ssh", "-T", "gpu-box"]
+        assert f".chattree/bin/{SERVER_VERSION}/{LINUX_ASSET}" in calls[2][-1]
+        assert "server start --host 127.0.0.1 --port 0" in calls[2][-1]
+        assert calls[3] == [
             "ssh",
             "-o",
             "ExitOnForwardFailure=yes",
@@ -165,7 +271,7 @@ def test_connect_starts_remote_server_then_tunnel_to_reported_port(
             "127.0.0.1:19081:127.0.0.1:18082",
             "gpu-box",
         ]
-        assert processes[2].terminated is True
+        assert processes[3].terminated is True
 
     asyncio.run(scenario())
 
@@ -178,7 +284,9 @@ def test_already_running_remote_start_output_is_accepted(tmp_path: Path):
             calls.append(list(argv))
             if "-N" in argv:
                 return FakeProcess(None)
-            if "--version" in argv:
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
+            if argv == VERSION:
                 return FakeProcess(
                     0,
                     output=f"chattree-server {SERVER_VERSION}\n",
@@ -214,9 +322,9 @@ def test_already_running_remote_start_output_is_accepted(tmp_path: Path):
         await connector.connect(_profile(), None)
         await connector.close()
 
-        assert len(calls) == 3
-        assert calls[1][-2:] == ["--port", "0"]
-        assert calls[2][5] == "127.0.0.1:19082:127.0.0.1:18083"
+        assert len(calls) == 4
+        assert "--port 0" in calls[2][-1]
+        assert calls[3][5] == "127.0.0.1:19082:127.0.0.1:18083"
 
     asyncio.run(scenario())
 
@@ -227,7 +335,9 @@ def test_remote_start_rejects_non_ipv4_loopback_host(tmp_path: Path):
 
         def popen(argv, **_kwargs):
             calls.append(list(argv))
-            if "--version" in argv:
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
+            if argv == VERSION:
                 return FakeProcess(
                     0,
                     output=f"chattree-server {SERVER_VERSION}\n",
@@ -249,7 +359,7 @@ def test_remote_start_rejects_non_ipv4_loopback_host(tmp_path: Path):
 
         assert exc_info.value.code == "remote_start_unsupported_host"
         assert exc_info.value.status_code == 502
-        assert len(calls) == 2
+        assert len(calls) == 3
 
     asyncio.run(scenario())
 
@@ -259,7 +369,9 @@ def test_tunnel_exit_maps_to_typed_launcher_error(tmp_path: Path):
         def popen(argv, **_kwargs):
             if "-N" in argv:
                 return FakeProcess(255, output="channel 1: open failed")
-            if "--version" in argv:
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
+            if argv == VERSION:
                 return FakeProcess(
                     0,
                     output=f"chattree-server {SERVER_VERSION}\n",
@@ -300,7 +412,9 @@ def test_transient_channel_open_failure_waits_for_remote_server(
             calls.append(list(argv))
             if "-N" in argv:
                 return FakeProcess(None)
-            if "--version" in argv:
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
+            if argv == VERSION:
                 return FakeProcess(
                     0,
                     output=f"chattree-server {SERVER_VERSION}\n",
@@ -342,7 +456,7 @@ def test_transient_channel_open_failure_waits_for_remote_server(
 
         assert connected.server_instance_id == SERVER_A
         assert attempts == 2
-        assert calls[2][5] == "127.0.0.1:19085:127.0.0.1:18085"
+        assert calls[3][5] == "127.0.0.1:19085:127.0.0.1:18085"
 
     asyncio.run(scenario())
 
@@ -350,7 +464,9 @@ def test_transient_channel_open_failure_waits_for_remote_server(
 def test_remote_start_invalid_json_is_typed_error(tmp_path: Path):
     async def scenario() -> None:
         def popen(argv, **_kwargs):
-            if "--version" in argv:
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
+            if argv == VERSION:
                 return FakeProcess(
                     0,
                     output=f"chattree-server {SERVER_VERSION}\n",
@@ -379,6 +495,8 @@ def test_remote_version_mismatch_stops_before_remote_start(tmp_path: Path):
 
         def popen(argv, **_kwargs):
             calls.append(list(argv))
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
             return FakeProcess(0, output="chattree-server 0.0.1\n")
 
         connector = SshServerConnector(
@@ -397,7 +515,7 @@ def test_remote_version_mismatch_stops_before_remote_start(tmp_path: Path):
             "required_server_version": SERVER_VERSION,
             "observed_server_version": "0.0.1",
         }
-        assert calls == [["ssh", "gpu-box", "chattree-server", "--version"]]
+        assert calls == [PROBE, VERSION]
 
     asyncio.run(scenario())
 
@@ -407,7 +525,9 @@ def test_remote_handshake_version_mismatch_is_typed_error(tmp_path: Path):
         def popen(argv, **_kwargs):
             if "-N" in argv:
                 return FakeProcess(None)
-            if "--version" in argv:
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
+            if argv == VERSION:
                 return FakeProcess(
                     0,
                     output=f"chattree-server {SERVER_VERSION}\n",
@@ -469,6 +589,8 @@ def test_remote_version_probe_failures_stop_before_remote_start(
 
         def popen(argv, **_kwargs):
             calls.append(list(argv))
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
             return FakeProcess(exit_code, output=version_output)
 
         connector = SshServerConnector(
@@ -482,7 +604,7 @@ def test_remote_version_probe_failures_stop_before_remote_start(
         await connector.close()
 
         assert exc_info.value.code == expected_code
-        assert calls == [["ssh", "gpu-box", "chattree-server", "--version"]]
+        assert calls == [PROBE, VERSION]
 
     asyncio.run(scenario())
 
@@ -490,7 +612,9 @@ def test_remote_version_probe_failures_stop_before_remote_start(
 def test_remote_version_timeout_is_typed_error(tmp_path: Path):
     async def scenario() -> None:
         def popen(argv, **_kwargs):
-            if "--version" in argv:
+            if argv == PROBE:
+                return FakeProcess(0, output="Linux x86_64\n")
+            if argv == VERSION:
                 return FakeTimeoutProcess()
             raise AssertionError("timed out remote version probe must not start")
 

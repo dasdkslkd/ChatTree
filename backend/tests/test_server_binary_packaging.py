@@ -52,6 +52,25 @@ def test_launcher_entrypoint_treats_clean_shutdown_as_success(monkeypatch):
     assert entry.main() == 0
 
 
+def test_packaged_runtime_dispatches_detached_server_child(monkeypatch):
+    from backend import server_cli
+
+    entry = _load_entry_module("chattree_launcher_entry")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "argv", ["runtime", "server", "start", "--port", "18012"])
+    child = []
+
+    def start(args):
+        child.extend(server_cli._serve_command(args.host, args.port))
+        return 0
+
+    monkeypatch.setattr(server_cli, "_start", start)
+    monkeypatch.setattr(server_cli, "_serve", lambda args: args.port)
+    assert entry.main() == 0
+    monkeypatch.setattr(sys, "argv", child)
+    assert entry.main() == 18012
+
+
 def test_pyinstaller_spec_collects_required_utf8_runtime_data():
     for spec_name in ("chattree-server.spec", "chattree-launcher.spec"):
         spec_text = (REPO_ROOT / "packaging" / spec_name).read_text(encoding="utf-8")

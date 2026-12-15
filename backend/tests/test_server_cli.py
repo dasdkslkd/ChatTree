@@ -273,29 +273,8 @@ def test_start_auto_reuses_locked_home_owner_port(
     def fail_popen(*args, **kwargs):
         raise AssertionError("start must not spawn when locked owner is ready")
 
-    lock_path = tmp_path / ".server.lock"
-    lock_path.write_bytes(
-        b"\0"
-        + json.dumps(
-            {
-                "pid": 12345,
-                "host": "127.0.0.1",
-                "port": 18020,
-                "started_at": 1,
-            }
-        ).encode("utf-8")
-    )
-
-    monkeypatch.setattr(
-        server_cli,
-        "_locked_home_owner",
-        lambda home: {
-            "pid": 12345,
-            "host": "127.0.0.1",
-            "port": 18020,
-            "started_at": 1,
-        },
-    )
+    monkeypatch.setenv("CHATTREE_SERVER_HOST", "127.0.0.1")
+    monkeypatch.setenv("CHATTREE_SERVER_PORT", "18020")
     monkeypatch.setattr(
         server_cli,
         "_probe_handshake",
@@ -307,12 +286,13 @@ def test_start_auto_reuses_locked_home_owner_port(
     )
     monkeypatch.setattr(server_cli.subprocess, "Popen", fail_popen)
 
-    result = server_cli.main(["start", "--home", str(tmp_path), "--port", "auto"])
+    with server_cli.ServerHomeLock(tmp_path):
+        result = server_cli.main(["start", "--home", str(tmp_path), "--port", "auto"])
 
     assert result == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "already_running"
-    assert payload["pid"] == 12345
+    assert payload["pid"] == os.getpid()
     assert payload["port"] == 18020
     assert payload["server_instance_id"] == "server-2"
 

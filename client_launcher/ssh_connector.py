@@ -22,6 +22,14 @@ from client_launcher.local_server import (
     PhaseCallback,
 )
 from client_launcher.models import LauncherError, ServerProfile
+from client_launcher.remote_runtime import (
+    MISSING_RUNTIME,
+    cached_runtime,
+    install_command,
+    powershell,
+    runtime_asset,
+    server_command,
+)
 from client_launcher.server_compat import (
     MIN_SERVER_VERSION,
     check_server_version,
@@ -120,14 +128,6 @@ def _classify_ssh_failure(text: str, *, phase: str) -> tuple[str, str, bool]:
         return "ssh_authentication_failed", "SSH authentication failed", False
     if "open failed" in lower or "forwarding failed" in lower:
         return "ssh_port_forward_failed", "SSH port forwarding failed", True
-    if "chattree-server" in lower and (
-        "not found" in lower or "not recognized" in lower
-    ):
-        return (
-            "remote_chattree_server_not_found",
-            "Remote chattree-server command was not found",
-            False,
-        )
     return (
         "ssh_command_failed",
         f"SSH {phase} command failed",
@@ -161,6 +161,7 @@ class SshServerConnector:
             trust_env=False,
             follow_redirects=False,
         )
+        self._download_lock = asyncio.Lock()
         self._tunnels: dict[str, _Tunnel] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -176,13 +177,14 @@ class SshServerConnector:
         lock = self._locks.setdefault(profile.id, asyncio.Lock())
         async with lock:
             await self.disconnect(profile)
-            await self._remote_version(profile, host_alias, phase_callback)
-            remote = await self._remote_start(
-                profile,
-                host_alias,
-                remote_port,
-                phase_callback,
+            log_path = self._log_path(profile.id)
+            asset = await self._ensure_runtime(host_alias, log_path, phase_callback)
+            await self._emit_phase(phase_callback, "remote_start")
+            output, _ = await self._remote_command(
+                host_alias, log_path, "remote_start",
+                server_command(asset, "start", "--host", REMOTE_SERVER_HOST, "--port", str(remote_port)),
             )
+            remote = self._parse_remote_start(output, log_path)
             tunnel = self._spawn_tunnel(profile, host_alias, remote.port)
             try:
                 self._tunnels[profile.id] = tunnel
@@ -193,6 +195,11 @@ class SshServerConnector:
                     request_id=request_id,
                     allow_timeout=True,
                 )
+                if remote.server_instance_id and remote.server_instance_id != connected.server_instance_id:
+                    raise SshConnectionError(
+                        "ssh_server_identity_mismatch", "远程服务启动后实例身份发生变化，请重新连接。",
+                        phase="handshake", retryable=True, status_code=409,
+                    )
                 await self._setup_reverse_proxy(profile, tunnel)
                 return connected
             except BaseException:
@@ -327,6 +334,11 @@ class SshServerConnector:
                 retryable=False,
                 status_code=400,
             )
+        if profile.ssh.config_host.startswith("-"):
+            raise SshConnectionError(
+                "invalid_ssh_profile", "SSH 主机别名不能以横线开头。",
+                phase="remote_platform", retryable=False, status_code=400,
+            )
         return profile.ssh.config_host, profile.ssh.remote_server_port
 
     def _spawn_tunnel(
@@ -427,124 +439,90 @@ class SshServerConnector:
         except httpx.HTTPError:
             pass
 
-    async def _remote_start(
+    async def _remote_command(
         self,
-        profile: ServerProfile,
-        host_alias: str,
-        remote_port: int,
-        phase_callback: PhaseCallback | None,
-    ) -> _RemoteStart:
-        await self._emit_phase(phase_callback, "remote_start")
-        log_path = self._log_path(profile.id)
-        argv = [
-            "ssh",
-            host_alias,
-            "chattree-server",
-            "start",
-            "--host",
-            REMOTE_SERVER_HOST,
-            "--port",
-            str(remote_port),
-        ]
-        process = self._spawn_capture(argv, log_path, phase="remote_start")
-
-        def communicate() -> tuple[str, int | None]:
-            output, _stderr = process.communicate(
-                timeout=float(self._settings.start_timeout_seconds)
-            )
-            return str(output or ""), process.poll()
-
+        host: str,
+        log_path: Path,
+        phase: str,
+        command: str,
+        *,
+        source: Path | None = None,
+        allow_missing: bool = False,
+    ) -> tuple[str, int]:
+        code, label, timeout = {
+            "remote_platform": ("remote_platform", "探测远程平台", self._settings.connect_timeout_seconds),
+            "remote_version": ("remote_server_version", "检查远程服务端版本", self._settings.start_timeout_seconds),
+            "remote_upload": ("remote_upload", "传输并安装远程服务端", 600),
+            "remote_start": ("remote_start", "启动远程服务端", self._settings.start_timeout_seconds),
+        }[phase]
+        argv = ["ssh", "-T", host, command]
+        if source is None:
+            process = self._spawn_capture(argv, log_path, phase=phase)
+        else:
+            with source.open("rb") as stream:
+                process = self._spawn_capture(argv, log_path, phase=phase, stdin=stream)
         try:
-            output, exit_code = await asyncio.to_thread(communicate)
-        except subprocess.TimeoutExpired as exc:
+            output, _ = await asyncio.to_thread(process.communicate, timeout=timeout)
+        except (subprocess.TimeoutExpired, asyncio.CancelledError) as exc:
             process.kill()
-            try:
-                output, _stderr = process.communicate(timeout=5)
-                if output:
-                    self._append_log(log_path, str(output))
-            except (subprocess.TimeoutExpired, OSError):
-                await asyncio.to_thread(process.wait)
+            await asyncio.to_thread(process.wait)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise SshConnectionError(
-                "remote_start_timeout",
-                f"Remote chattree-server start timed out; see {log_path}",
-                phase="remote_start",
-                retryable=True,
-                status_code=504,
-                details={"log_path": str(log_path)},
+                f"{code}_timeout", f"{label}超时，详见 {log_path}",
+                phase=phase, retryable=True, status_code=504, details={"log_path": str(log_path)},
             ) from exc
+        output = output or ""
         self._append_log(log_path, output)
-        if exit_code != 0:
-            tail = _read_log_tail(log_path) or output.strip()
-            code, message, retryable = _classify_ssh_failure(
-                tail,
-                phase="remote_start",
+        status = process.poll()
+        if status == 0 or (allow_missing and status == MISSING_RUNTIME):
+            return output, status
+        if phase == "remote_platform" and command == "uname -sm" and status != 255:
+            # Windows 默认登录环境没有 uname，认证和连接错误则不能重新探测。
+            return await self._remote_command(
+                host, log_path, phase, powershell('[Console]::WriteLine("Windows $env:PROCESSOR_ARCHITECTURE")'),
             )
-            raise SshConnectionError(
-                code,
-                f"{message}; see {log_path}",
-                phase="remote_start",
-                retryable=retryable,
-                details={"log_path": str(log_path), "log_tail": tail},
-            )
-        return self._parse_remote_start(output, log_path)
+        tail = output.strip()[-STARTUP_LOG_TAIL_BYTES:]
+        error, message, retryable = _classify_ssh_failure(tail, phase=phase)
+        if status != 255 or error == "ssh_command_failed":
+            error = f"{code}_failed"
+            message = f"{label}失败（退出码 {status}）"
+            if phase == "remote_upload" and status == 45:
+                message = "远程服务端文件校验失败，已取消安装"
+        raise SshConnectionError(
+            error, f"{message}，详见 {log_path}", phase=phase, retryable=retryable,
+            details={"log_path": str(log_path), "log_tail": tail},
+        )
 
-    async def _remote_version(
+    async def _ensure_runtime(
         self,
-        profile: ServerProfile,
-        host_alias: str,
+        host: str,
+        log_path: Path,
         phase_callback: PhaseCallback | None,
     ) -> str:
+        await self._emit_phase(phase_callback, "remote_platform")
+        output, _ = await self._remote_command(host, log_path, "remote_platform", "uname -sm")
+        asset = runtime_asset(output.strip().splitlines()[-1] if output.strip() else "未知")
+        version_command = server_command(asset, "--version")
         await self._emit_phase(phase_callback, "remote_version")
-        log_path = self._log_path(profile.id)
-        argv = ["ssh", host_alias, "chattree-server", "--version"]
-        process = self._spawn_capture(argv, log_path, phase="remote_version")
-
-        def communicate() -> tuple[str, int | None]:
-            output, _stderr = process.communicate(
-                timeout=float(self._settings.connect_timeout_seconds)
+        output, status = await self._remote_command(
+            host, log_path, "remote_version", version_command, allow_missing=True,
+        )
+        if status == MISSING_RUNTIME:
+            await self._emit_phase(phase_callback, "remote_download")
+            async with self._download_lock:
+                path, digest = await cached_runtime(self._client, self._settings.client_home, asset)
+            await self._emit_phase(phase_callback, "remote_upload")
+            await self._remote_command(
+                host, log_path, "remote_upload", install_command(asset, digest), source=path,
             )
-            return str(output or ""), process.poll()
-
-        try:
-            output, exit_code = await asyncio.to_thread(communicate)
-        except subprocess.TimeoutExpired as exc:
-            process.kill()
-            try:
-                output, _stderr = process.communicate(timeout=5)
-                if output:
-                    self._append_log(log_path, str(output))
-            except (subprocess.TimeoutExpired, OSError):
-                await asyncio.to_thread(process.wait)
-            raise SshConnectionError(
-                "remote_server_version_timeout",
-                f"Remote chattree-server --version timed out; see {log_path}",
-                phase="remote_version",
-                retryable=True,
-                status_code=504,
-                details={"log_path": str(log_path)},
-            ) from exc
-        self._append_log(log_path, output)
-        if exit_code != 0:
-            tail = _read_log_tail(log_path) or output.strip()
-            code, message, _retryable = _classify_ssh_failure(
-                tail,
-                phase="remote_version",
-            )
-            if code == "ssh_command_failed":
-                code = "remote_server_version_failed"
-                message = "Remote chattree-server --version failed"
-            raise SshConnectionError(
-                code,
-                f"{message}; see {log_path}",
-                phase="remote_version",
-                retryable=False,
-                details={"log_path": str(log_path), "log_tail": tail},
-            )
+            await self._emit_phase(phase_callback, "remote_version")
+            output, _ = await self._remote_command(host, log_path, "remote_version", version_command)
         version = parse_chattree_server_version(output)
         if version is None:
             raise SshConnectionError(
                 "remote_server_version_invalid",
-                f"Remote chattree-server --version returned an invalid response; see {log_path}",
+                f"远程服务端未返回有效的版本号，详见 {log_path}",
                 phase="remote_version",
                 retryable=False,
                 details={"log_path": str(log_path), "log_tail": output.strip()},
@@ -554,8 +532,7 @@ class SshServerConnector:
             raise SshConnectionError(
                 "remote_server_version_incompatible",
                 (
-                    "Remote chattree-server binary is incompatible: "
-                    f"required {MIN_SERVER_VERSION}, got {version}"
+                    f"远程程序版本为 {version}，需要 {MIN_SERVER_VERSION}。请检查远端的 {asset}。"
                 ),
                 phase="remote_version",
                 retryable=False,
@@ -565,7 +542,7 @@ class SshServerConnector:
                     "observed_server_version": check.observed_version,
                 },
             )
-        return version
+        return asset
 
     def _spawn(
         self,
@@ -623,6 +600,7 @@ class SshServerConnector:
         log_path: Path,
         *,
         phase: str,
+        stdin: Any = subprocess.DEVNULL,
     ) -> subprocess.Popen[Any]:
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -635,7 +613,7 @@ class SshServerConnector:
                 status_code=500,
             ) from exc
         kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
+            "stdin": stdin,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "shell": False,
@@ -875,8 +853,8 @@ class SshServerConnector:
             raise SshConnectionError(
                 "ssh_server_version_mismatch",
                 (
-                    "Remote Server version is incompatible: "
-                    f"minimum {MIN_SERVER_VERSION}, got {version}"
+                    f"远端仍在运行 {version}，当前客户端需要 {MIN_SERVER_VERSION}。"
+                    "请先确认远端任务已完成，停止旧服务后重新连接。"
                 ),
                 phase="handshake",
                 retryable=False,

@@ -15,7 +15,6 @@ from typing import Any, Sequence
 from backend.core.home import resolve_chattree_home
 from backend.core.perf.aggregate import summarize_events, write_reports
 from backend.core.server import (
-    SERVER_HOME_LOCK_FILENAME,
     SERVER_VERSION,
     ServerHomeInUseError,
     ServerHomeLock,
@@ -366,21 +365,13 @@ def _locked_home_owner(home: Path) -> dict[str, Any] | None:
     lock = ServerHomeLock(home)
     try:
         lock.acquire()
-    except ServerHomeInUseError:
-        return _read_lock_owner(home)
+    except ServerHomeInUseError as exc:
+        # 复用冲突时读到的持有者；Windows 上锁文件的首字节不能再读。
+        return exc.owner or {}
     finally:
         if lock.acquired:
             lock.release()
     return None
-
-
-def _read_lock_owner(home: Path) -> dict[str, Any] | None:
-    try:
-        raw = (home / SERVER_HOME_LOCK_FILENAME).read_bytes()[1:8193]
-        value = json.loads(raw.decode("utf-8"))
-    except (OSError, IndexError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    return value if isinstance(value, dict) else None
 
 
 def _owner_host(owner: dict[str, Any]) -> str | None:

@@ -263,7 +263,7 @@ async function connectProfile(profileId) {
     }
   }
   if (result.status === 200) {
-    return { serverInstanceId: result.data?.server_instance_id || null };
+    return;
   }
   if (result.status === 409 && result.data?.error) {
     throw Object.assign(new Error(result.data.error.message), {
@@ -301,7 +301,7 @@ async function connectSshHost(alias) {
     }
   }
   if (result.status === 200 && result.data) {
-    return { serverInstanceId: result.data.session?.server_instance_id || null };
+    return;
   }
   if (result.status === 409 && result.data) {
     throw Object.assign(new Error(result.data.message || result.data.error?.message || "Server already connected"), {
@@ -309,7 +309,7 @@ async function connectSshHost(alias) {
     });
   }
   const detail = result.data?.error?.message || `HTTP ${result.status}`;
-  throw new Error(`Failed to connect SSH host: ${detail}`);
+  throw new Error(detail);
 }
 
 async function getSshHosts() {
@@ -406,7 +406,6 @@ async function addTab(profileId, label, kind, alias = null, connectFn = null) {
     kind,
     alias,
     status: "disconnected",
-    serverInstanceId: null,
     view: null,
   };
   tabs[profileId] = tab;
@@ -416,9 +415,8 @@ async function addTab(profileId, label, kind, alias = null, connectFn = null) {
 
   try {
     const connect = connectFn || (() => connectProfile(profileId));
-    const result = await connect();
+    await connect();
     if (tabs[profileId] !== tab) return;
-    tab.serverInstanceId = result?.serverInstanceId || null;
     tab.status = "ready";
     emitTabsUpdated();
   } catch (err) {
@@ -464,8 +462,6 @@ async function closeTab(profileId) {
   const tab = tabs[profileId];
   if (!tab) return;
 
-  const { serverInstanceId } = tab;
-
   if (tab.view) {
     shellWindow?.contentView.removeChildView(tab.view);
     tab.view.webContents.close();
@@ -484,16 +480,8 @@ async function closeTab(profileId) {
   }
   emitTabsUpdated();
 
-  // Local Server belongs to the application session, not to its tab.
+  // 关闭远程标签只断开隧道，服务与执行中的任务由远端持有。
   if (tab.kind === "local") return;
-
-  if (serverInstanceId) {
-    await launcherApi(
-      `/client/v1/profiles/${encodeURIComponent(profileId)}/server/stop`,
-      "POST",
-      { expected_server_instance_id: serverInstanceId, timeout_seconds: 15 },
-    ).catch(() => {});
-  }
   await launcherApi(`/client/v1/profiles/${encodeURIComponent(profileId)}/disconnect`, "POST").catch(() => {});
 }
 

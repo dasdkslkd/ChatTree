@@ -26,7 +26,7 @@ function renderOverlay() {
     overlayTitle.textContent = `正在连接 ${active.label}…`;
     overlaySubtitle.textContent = active.kind === "local"
       ? "正在启动本地 Server 并完成握手，请稍候"
-      : "正在建立 SSH 隧道并握手，请稍候";
+      : "正在检查远端服务。首次连接会从 GitHub 下载并部署匹配版本，可能需要几分钟。";
     overlay.style.display = "flex";
   } else if (active.status === "error") {
     overlay.classList.add("error");
@@ -93,11 +93,12 @@ function renderSshHosts(hosts) {
     card.innerHTML = `
       <div class="icon">S</div>
       <div class="info">
-        <div class="title">${host}</div>
-        <div class="subtitle">SSH 远程连接</div>
+        <div class="title"></div>
+        <div class="subtitle">SSH 远程连接 · 自动部署服务端</div>
       </div>
       <div class="arrow">&rsaquo;</div>
     `;
+    card.querySelector(".title").textContent = host;
     card.addEventListener("click", () => {
       window.electronAPI.connectSshHost(host);
     });
